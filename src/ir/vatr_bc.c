@@ -192,7 +192,8 @@ static VbcType vbc_type_of(const VatrType *t, const VatrNode *n,
     case VATR_TYPE_U32:
     case VATR_TYPE_U64:
     case VATR_TYPE_USIZE:
-    case VATR_TYPE_PTR: return VBC_T_U64;
+    case VATR_TYPE_PTR:
+    case VATR_TYPE_ENUM: return VBC_T_U64;
     case VATR_TYPE_F32:
     case VATR_TYPE_F64: return VBC_T_F64;
     default:
@@ -271,6 +272,25 @@ static int bc_func_index(VbcCtx *c, const VatrToken *name) {
             return (int)i;
     }
     return -1;
+}
+
+/* Find the variant info of `vn` within `edef`, or NULL. */
+static const VatrEnumVariantInfo *bc_enum_variant(VbcCtx *c,
+                                                  const VatrEnumDef *edef,
+                                                  const VatrToken *vn) {
+    (void)c;
+    for (size_t i = 0; i < edef->variant_count; i++) {
+        if (edef->variants[i].name.length == vn->length &&
+            memcmp(edef->variants[i].name.start, vn->start, vn->length) == 0)
+            return &edef->variants[i];
+    }
+    return NULL;
+}
+
+/* Look up the enum def for an enum-typed resolved type, or NULL. */
+static const VatrEnumDef *bc_enum_def_of(const VatrType *t) {
+    if (!t || t->kind != VATR_TYPE_ENUM) return NULL;
+    return t->enum_def;
 }
 
 /* ------------------------------------------------------------------ */
@@ -546,6 +566,35 @@ static void emit_expr(VbcCtx *c, Buf *code, const VatrNode *e) {
         buf_u8(code, sz);
         break;
     }
+    case VATR_NODE_ENUM_CTOR: {
+        const VatrType *et = (const VatrType *)e->resolved;
+        const VatrEnumDef *edef = bc_enum_def_of(et);
+        const VatrEnumVariantInfo *vi = edef
+            ? bc_enum_variant(c, edef, &e->u.enum_ctor.variant_name) : NULL;
+        if (!edef || !vi) {
+            fail(c, e, "VM backend: unknown enum constructor");
+            return;
+        }
+        /* push payload args in order (arg0 deepest, arg{n-1} on top) */
+        for (size_t i = 0; i < e->u.enum_ctor.args.count; i++)
+            emit_expr(c, code, e->u.enum_ctor.args.items[i]);
+        if (edef->size > 255 || edef->union_offset > 255) {
+            fail(c, e, "VM backend: enum too large for the VM (max 255 bytes)");
+            return;
+        }
+        op(code, VBC_OP_NEW_ENUM);
+        uint64_t tag = (uint64_t)(vi - edef->variants);
+        buf_u8(code, (uint8_t)(tag & 0xFF));
+        buf_u8(code, (uint8_t)((tag >> 8) & 0xFF));
+        buf_u8(code, (uint8_t)edef->union_offset);
+        buf_u8(code, (uint8_t)edef->size);
+        buf_u8(code, (uint8_t)vi->payload_count);
+        for (size_t j = 0; j < vi->payload_count; j++) {
+            buf_u8(code, (uint8_t)vi->payload_offsets[j]);
+            buf_u8(code, (uint8_t)(vi->payloads[j] ? vi->payloads[j]->size : 8));
+        }
+        break;
+    }
     case VATR_NODE_FIELD:
     case VATR_NODE_SPAWN:
     case VATR_NODE_SYNC:
@@ -698,6 +747,97 @@ static void emit_stmt(VbcCtx *c, Buf *code, const VatrNode *s) {
     case VATR_NODE_CACHE_PAD:
         fail(c, s, "VM backend not supported yet (cache_line_pad)");
         break;
+
+    case VATR_NODE_MATCH: {
+        const VatrType *st = (const VatrType *)s->u.match.subject->resolved;
+        const VatrEnumDef *edef = bc_enum_def_of(st);
+        if (!edef) {
+            fail(c, s, "VM backend: match subject is not an enum");
+            break;
+        }
+        /* Store the subject pointer and tag in temporary local slots so both
+         * remain accessible for payload extraction during the arms. */
+        scope_push(c);
+        uint16_t t_ptr = c->n_locals++;
+        uint16_t t_tag = c->n_locals++;
+        if (t_tag > 255) { fail(c, s, "VM backend: too many locals"); break; }
+        emit_expr(c, code, s->u.match.subject); /* push enum ptr */
+        op(code, VBC_OP_STORE);
+        buf_u8(code, (uint8_t)t_ptr);
+        op(code, VBC_OP_LOAD);
+        buf_u8(code, (uint8_t)t_ptr);
+        op(code, VBC_OP_GET_TAG);
+        op(code, VBC_OP_STORE);
+        buf_u8(code, (uint8_t)t_tag);
+
+        size_t *jmp_at = (size_t *)vatr_arena_calloc(
+            c->m->arena, s->u.match.arms.count ? s->u.match.arms.count : 1,
+            sizeof(size_t));
+        size_t njmp = 0;
+        for (size_t i = 0; i < s->u.match.arms.count; i++) {
+            const VatrNode *arm = s->u.match.arms.items[i];
+            if (!arm->u.match_arm.is_wildcard) {
+                /* tag == const?  else skip this arm */
+                op(code, VBC_OP_LOAD);
+                buf_u8(code, (uint8_t)t_tag);
+                const VatrEnumVariantInfo *vi = bc_enum_variant(
+                    c, edef, &arm->u.match_arm.variant_name);
+                uint64_t tagv =
+                    vi ? (uint64_t)(vi - edef->variants) : (uint64_t)-1;
+                op(code, VBC_OP_PUSH_I64);
+                buf_le64(code, tagv);
+                op(code, VBC_OP_EQ);
+                size_t jz_at = code->len;
+                op(code, VBC_OP_JZ);
+                buf_le32(code, 0); /* placeholder */
+                /* bind payloads into fresh local slots */
+                scope_push(c);
+                for (size_t j = 0; j < arm->u.match_arm.bindings.count; j++) {
+                    const VatrNode *b = arm->u.match_arm.bindings.items[j];
+                    uint16_t slot = c->n_locals++;
+                    if (slot > 255) {
+                        fail(c, s, "VM backend: too many locals");
+                        break;
+                    }
+                    scope_bind(c, &b->u.ident.name, slot);
+                    const VatrEnumVariantInfo *vj =
+                        vi && j < vi->payload_count ? vi : NULL;
+                    size_t off = (vj && edef)
+                                     ? edef->union_offset + vj->payload_offsets[j]
+                                     : 0;
+                    size_t sz = (vj && vj->payloads[j])
+                                    ? vj->payloads[j]->size
+                                    : 8;
+                    op(code, VBC_OP_LOAD);
+                    buf_u8(code, (uint8_t)t_ptr);
+                    op(code, VBC_OP_GET_PAYLOAD);
+                    buf_u8(code, (uint8_t)j);
+                    buf_u8(code, (uint8_t)off);
+                    buf_u8(code, (uint8_t)sz);
+                    op(code, VBC_OP_STORE);
+                    buf_u8(code, (uint8_t)slot);
+                }
+                emit_block(c, code, arm->u.match_arm.body);
+                scope_pop(c);
+                jmp_at[njmp++] = code->len;
+                op(code, VBC_OP_JMP);
+                buf_le32(code, 0); /* placeholder, patched to match.end */
+                buf_patch_s32(code, jz_at + 1,
+                              (int32_t)(code->len - (jz_at + 4)));
+            } else {
+                /* wildcard arm: always taken when reached */
+                emit_block(c, code, arm->u.match_arm.body);
+                jmp_at[njmp++] = code->len;
+                op(code, VBC_OP_JMP);
+                buf_le32(code, 0);
+            }
+        }
+        size_t end = code->len;
+        for (size_t i = 0; i < njmp; i++)
+            buf_patch_s32(code, jmp_at[i] + 1, (int32_t)(end - (jmp_at[i] + 4)));
+        scope_pop(c);
+        break;
+    }
 
     default:
         fail(c, s, "VM backend not supported yet (statement)");

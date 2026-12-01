@@ -33,6 +33,8 @@ const char *vatr_token_kind_name(VatrTokenKind kind) {
     case VATR_TOK_KW_TRUE: return "kw_true";
     case VATR_TOK_KW_FALSE: return "kw_false";
     case VATR_TOK_KW_EXTERN: return "kw_extern";
+    case VATR_TOK_KW_ENUM: return "kw_enum";
+    case VATR_TOK_KW_MATCH: return "kw_match";
     case VATR_TOK_PLUS: return "plus";
     case VATR_TOK_MINUS: return "minus";
     case VATR_TOK_STAR: return "star";
@@ -55,6 +57,7 @@ const char *vatr_token_kind_name(VatrTokenKind kind) {
     case VATR_TOK_SHR: return "shr";
     case VATR_TOK_ASSIGN: return "assign";
     case VATR_TOK_ARROW: return "arrow";
+    case VATR_TOK_FATARROW: return "fatarrow";
     case VATR_TOK_COLONCOLON: return "coloncolon";
     case VATR_TOK_DOT: return "dot";
     case VATR_TOK_DOTDOT: return "dotdot";
@@ -102,6 +105,8 @@ static const KeywordEntry kKeywords[] = {
     {"true", VATR_TOK_KW_TRUE},
     {"false", VATR_TOK_KW_FALSE},
     {"extern", VATR_TOK_KW_EXTERN},
+    {"enum", VATR_TOK_KW_ENUM},
+    {"match", VATR_TOK_KW_MATCH},
 };
 
 VatrTokenKind vatr_keyword_from_ident(const char *start, size_t len) {

@@ -42,12 +42,14 @@ typedef enum VatrTypeKind {
     VATR_TYPE_PTR,
     VATR_TYPE_ARRAY,
     VATR_TYPE_STRUCT,
+    VATR_TYPE_ENUM,
 
     VATR_TYPE_KIND_COUNT
 } VatrTypeKind;
 
 typedef struct VatrType VatrType;
 typedef struct VatrStructDef VatrStructDef;
+typedef struct VatrEnumDef VatrEnumDef;
 
 struct VatrType {
     VatrTypeKind kind;
@@ -56,6 +58,7 @@ struct VatrType {
     VatrType *elem;        /* pointee for PTR, element for ARRAY */
     size_t array_len;      /* element count for ARRAY */
     VatrStructDef *struct_def; /* definition for STRUCT */
+    VatrEnumDef *enum_def;     /* definition for ENUM */
 };
 
 /* One resolved struct field with its computed offset and size. */
@@ -81,6 +84,33 @@ struct VatrStructDef {
     uint64_t pack_decl;
 };
 
+/* One resolved enum variant: name + payload field types + the sequential
+ * (struct-style) layout of its payload tuple. */
+typedef struct VatrEnumVariantInfo {
+    VatrToken name;
+    VatrType **payloads;
+    size_t payload_count;
+    size_t payload_size;   /* sequential struct size of the payload tuple */
+    size_t payload_align;  /* sequential struct alignment */
+    size_t *payload_offsets; /* byte offset of each field within the tuple */
+} VatrEnumVariantInfo;
+
+/* A resolved enum definition with its computed layout. The enum is stored as a
+ * tagged union: an `i32 tag` followed by a payload union sized/aligned to the
+ * largest variant's payload tuple. */
+struct VatrEnumDef {
+    VatrToken name;
+    VatrType *self_type;   /* the enum's own VatrType */
+    VatrEnumVariantInfo *variants;
+    size_t variant_count;
+    size_t tag_size;     /* 4 (i32 tag) */
+    size_t union_offset; /* byte offset of the payload union */
+    size_t union_size;   /* max payload tuple size over variants (0 if none) */
+    size_t union_align;  /* max payload tuple alignment */
+    size_t size;         /* total enum size */
+    size_t align;        /* final alignment */
+};
+
 /* A resolved function / kernel signature. */
 typedef struct VatrFuncSig {
     VatrToken name;
@@ -100,6 +130,8 @@ typedef struct VatrTypeResult {
     size_t warning_count;
     VatrStructDef **structs; /* all struct defs, in declaration order */
     size_t struct_count;
+    VatrEnumDef **enums; /* all enum defs, in declaration order */
+    size_t enum_count;
     VatrFuncSig *functions; /* all function/kernel sigs */
     size_t function_count;
 } VatrTypeResult;

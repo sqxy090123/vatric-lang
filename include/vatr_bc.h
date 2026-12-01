@@ -87,6 +87,10 @@ typedef enum {
     VBC_OP_DEREF = 0x2A,     /* u8 size      ptr      -> value               */
     VBC_OP_STOREF = 0x2B,    /* u8 size      ptr,val  -> (store)             */
     VBC_OP_CALL_NATIVE = 0x2C, /* u16 id u8 nargs u8 rettype args -> ret     */
+    VBC_OP_NEW_ENUM = 0x2D,  /* tag u16, unoff u8, total u8, n u8,
+                                n * (off u8, sz u8)  payloads -> ptr         */
+    VBC_OP_GET_TAG = 0x2E,   /* -            ptr      -> tag(i64)             */
+    VBC_OP_GET_PAYLOAD = 0x2F, /* field u8, byteoff u8, sz u8  ptr -> value   */
 } VbcOp;
 
 /* Registered C natives exposed to Vatric FFI. The VM only supports these

@@ -9,6 +9,7 @@ const char *vatr_node_kind_name(VatrNodeKind kind) {
     case VATR_NODE_FUNC: return "func";
     case VATR_NODE_KERNEL: return "kernel";
     case VATR_NODE_STRUCT: return "struct";
+    case VATR_NODE_ENUM_DECL: return "enum";
     case VATR_NODE_LET: return "let";
     case VATR_NODE_IF: return "if";
     case VATR_NODE_WHILE: return "while";
@@ -17,8 +18,11 @@ const char *vatr_node_kind_name(VatrNodeKind kind) {
     case VATR_NODE_PARALLEL_FOR: return "parallel_for";
     case VATR_NODE_BLOCK: return "block";
     case VATR_NODE_EXPR_STMT: return "expr_stmt";
+    case VATR_NODE_MATCH: return "match";
     case VATR_NODE_STRUCT_FIELD: return "field";
     case VATR_NODE_CACHE_PAD: return "cache_line_pad";
+    case VATR_NODE_ENUM_VARIANT: return "enum_variant";
+    case VATR_NODE_MATCH_ARM: return "match_arm";
     case VATR_NODE_PARAM: return "param";
     case VATR_NODE_TYPE_IDENT: return "type_ident";
     case VATR_NODE_TYPE_PTR: return "type_ptr";
@@ -31,6 +35,7 @@ const char *vatr_node_kind_name(VatrNodeKind kind) {
     case VATR_NODE_BINARY: return "binary";
     case VATR_NODE_UNARY: return "unary";
     case VATR_NODE_CALL: return "call";
+    case VATR_NODE_ENUM_CTOR: return "enum_ctor";
     case VATR_NODE_FIELD: return "field_access";
     case VATR_NODE_INDEX: return "index";
     case VATR_NODE_SPAWN: return "spawn";
@@ -167,6 +172,19 @@ static void dump_node(FILE *out, const VatrNode *n, int depth) {
         }
         dump_list(out, &n->u.strukt.fields, depth + 1);
         break;
+    case VATR_NODE_ENUM_DECL:
+        fputs("enum ", out);
+        dump_lexeme(out, &n->u.enum_decl.name);
+        fputc('\n', out);
+        for (size_t vi = 0; vi < n->u.enum_decl.variants.count; vi++) {
+            VatrNode *v = n->u.enum_decl.variants.items[vi];
+            dump_indent(out, depth + 1);
+            fputs("variant ", out);
+            dump_lexeme(out, &v->u.enum_variant.name);
+            fputc('\n', out);
+            dump_list(out, &v->u.enum_variant.payloads, depth + 2);
+        }
+        break;
     case VATR_NODE_LET:
         fputs(n->u.let.is_const ? "const " : "var ", out);
         dump_lexeme(out, &n->u.let.name);
@@ -222,6 +240,25 @@ static void dump_node(FILE *out, const VatrNode *n, int depth) {
         fputs("expr_stmt\n", out);
         dump_node(out, n->u.expr_stmt.expr, depth + 1);
         break;
+    case VATR_NODE_MATCH:
+        fputs("match\n", out);
+        dump_node(out, n->u.match.subject, depth + 1);
+        for (size_t ai = 0; ai < n->u.match.arms.count; ai++) {
+            VatrNode *arm = n->u.match.arms.items[ai];
+            dump_indent(out, depth + 1);
+            if (arm->u.match_arm.is_wildcard) {
+                fputs("arm _\n", out);
+            } else {
+                fputs("arm ", out);
+                dump_lexeme(out, &arm->u.match_arm.enum_name);
+                fputs("::", out);
+                dump_lexeme(out, &arm->u.match_arm.variant_name);
+                fputc('\n', out);
+                dump_list(out, &arm->u.match_arm.bindings, depth + 2);
+            }
+            dump_node(out, arm->u.match_arm.body, depth + 2);
+        }
+        break;
     case VATR_NODE_STRUCT_FIELD:
         fputs(n->u.struct_field.access == VATR_ACCESS_PRIVATE
                   ? "field private " : "field ", out);
@@ -274,6 +311,14 @@ static void dump_node(FILE *out, const VatrNode *n, int depth) {
         fputs("call\n", out);
         dump_node(out, n->u.call.callee, depth + 1);
         dump_list(out, &n->u.call.args, depth + 1);
+        break;
+    case VATR_NODE_ENUM_CTOR:
+        fputs("enum_ctor ", out);
+        dump_lexeme(out, &n->u.enum_ctor.enum_name);
+        fputs("::", out);
+        dump_lexeme(out, &n->u.enum_ctor.variant_name);
+        fputc('\n', out);
+        dump_list(out, &n->u.enum_ctor.args, depth + 1);
         break;
     case VATR_NODE_FIELD:
         fprintf(out, "field_access %s\n", n->u.field.via_arrow ? "->" : ".");

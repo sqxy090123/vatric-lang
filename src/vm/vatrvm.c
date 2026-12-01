@@ -262,6 +262,9 @@ static const char *op_name(uint8_t op) {
     case VBC_OP_DEREF: return "DEREF";
     case VBC_OP_STOREF: return "STOREF";
     case VBC_OP_CALL_NATIVE: return "CALL_NATIVE";
+    case VBC_OP_NEW_ENUM: return "NEW_ENUM";
+    case VBC_OP_GET_TAG: return "GET_TAG";
+    case VBC_OP_GET_PAYLOAD: return "GET_PAYLOAD";
     default: return "?";
     }
 }
@@ -708,6 +711,73 @@ int vatr_vm_run(const VatrVm *vm, int trace, int64_t *ret, VatrError *err) {
             }
             if (rt != VBC_T_VOID) PUSH(res);
             pc += 5;
+            break;
+        }
+
+        case VBC_OP_NEW_ENUM: {
+            uint16_t tag; uint8_t uoff, total, n;
+            size_t o = pc + 1;
+            if (rd_u8(code, code_len, &o, &((uint8_t *)&tag)[0])) VM_FAIL("truncated NEW_ENUM");
+            if (rd_u8(code, code_len, &o, &((uint8_t *)&tag)[1])) VM_FAIL("truncated NEW_ENUM");
+            if (rd_u8(code, code_len, &o, &uoff)) VM_FAIL("truncated NEW_ENUM");
+            if (rd_u8(code, code_len, &o, &total)) VM_FAIL("truncated NEW_ENUM");
+            if (rd_u8(code, code_len, &o, &n)) VM_FAIL("truncated NEW_ENUM");
+            if (n > 16) VM_FAIL("enum ctor: too many payloads");
+            if ((size_t)n > sp) VM_FAIL("enum ctor: stack underflow");
+            uint8_t poff[16], psz[16];
+            for (uint8_t i = 0; i < n; i++) {
+                if (rd_u8(code, code_len, &o, &poff[i])) VM_FAIL("truncated NEW_ENUM");
+                if (rd_u8(code, code_len, &o, &psz[i])) VM_FAIL("truncated NEW_ENUM");
+            }
+            uint64_t payloads[16];
+            for (uint8_t i = 0; i < n; i++) payloads[n - 1 - i] = stack[--sp];
+            if (total == 0) VM_FAIL("enum ctor: zero size");
+            uint8_t *p = (uint8_t *)malloc(total);
+            if (!p) VM_FAIL("enum ctor: malloc failed");
+            uint32_t t = (uint32_t)tag;
+            memcpy(p, &t, 4);
+            for (uint8_t i = 0; i < n; i++) {
+                uint8_t sz = psz[i];
+                if (sz != 1 && sz != 2 && sz != 4 && sz != 8) {
+                    free(p); VM_FAIL("enum ctor: invalid payload size %u", (unsigned)sz);
+                }
+                if ((size_t)uoff + poff[i] + sz > total) {
+                    free(p); VM_FAIL("enum ctor: payload out of bounds");
+                }
+                memcpy(p + uoff + poff[i], &payloads[i], sz);
+            }
+            reg_add(&ctx, (uintptr_t)p, total);
+            PUSH((uint64_t)(uintptr_t)p);
+            pc += 6 + 2 * n;
+            break;
+        }
+        case VBC_OP_GET_TAG: {
+            uint64_t p; POP1(p);
+            if (!reg_contains(&ctx, (uintptr_t)p, 4))
+                VM_FAIL("enum tag read out of bounds (0x%llX)",
+                        (unsigned long long)p);
+            uint32_t t; memcpy(&t, (void *)(uintptr_t)p, 4);
+            PUSH((uint64_t)t);
+            pc += 1;
+            break;
+        }
+        case VBC_OP_GET_PAYLOAD: {
+            uint8_t field, byteoff, sz;
+            size_t o = pc + 1;
+            if (rd_u8(code, code_len, &o, &field)) VM_FAIL("truncated GET_PAYLOAD");
+            if (rd_u8(code, code_len, &o, &byteoff)) VM_FAIL("truncated GET_PAYLOAD");
+            if (rd_u8(code, code_len, &o, &sz)) VM_FAIL("truncated GET_PAYLOAD");
+            (void)field;
+            uint64_t p; POP1(p);
+            if (sz != 1 && sz != 2 && sz != 4 && sz != 8)
+                VM_FAIL("invalid payload size %u", (unsigned)sz);
+            if (!reg_contains(&ctx, (uintptr_t)p, (size_t)byteoff + sz))
+                VM_FAIL("enum payload out of bounds (0x%llX, off %u, size %u)",
+                        (unsigned long long)p, (unsigned)byteoff, (unsigned)sz);
+            uint64_t v = 0;
+            memcpy(&v, (uint8_t *)(uintptr_t)p + byteoff, sz);
+            PUSH(v);
+            pc += 4;
             break;
         }
 

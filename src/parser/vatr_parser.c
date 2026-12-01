@@ -228,6 +228,8 @@ static VatrNode *parse_block(Parser *p);
 static VatrNode *parse_item(Parser *p);
 static VatrNode *parse_stmt(Parser *p);
 static VatrNode *parse_postfix(Parser *p);
+static VatrNode *parse_match(Parser *p);
+static VatrNode *parse_enum(Parser *p);
 
 /* --- expressions (precedence climbing, explicit per-level functions) -- */
 
@@ -262,6 +264,29 @@ static VatrNode *parse_primary(Parser *p) {
     }
     case VATR_TOK_IDENTIFIER: {
         advance(p);
+        /* `EnumName::Variant(args...)` -- enum constructor expression. */
+        if (check(p, VATR_TOK_COLONCOLON)) {
+            advance(p);
+            const VatrToken *variant = expect(p, VATR_TOK_IDENTIFIER);
+            VatrNode *n = new_node(p, VATR_NODE_ENUM_CTOR, t);
+            n->u.enum_ctor.enum_name = *t;
+            n->u.enum_ctor.variant_name =
+                variant ? *variant : (VatrToken){0};
+            n->u.enum_ctor.args.count = 0;
+            n->u.enum_ctor.args.cap = 0;
+            n->u.enum_ctor.args.items = NULL;
+            if (check(p, VATR_TOK_LPAREN)) {
+                advance(p);
+                if (!check(p, VATR_TOK_RPAREN)) {
+                    do {
+                        VatrNode *a = parse_expr(p);
+                        if (a) vatr_node_list_push(p->arena, &n->u.enum_ctor.args, a);
+                    } while (accept(p, VATR_TOK_COMMA));
+                }
+                expect(p, VATR_TOK_RPAREN);
+            }
+            return n;
+        }
         VatrNode *n = new_node(p, VATR_NODE_IDENT, t);
         n->u.ident.name = *t;
         return n;
@@ -708,6 +733,7 @@ static VatrNode *parse_stmt(Parser *p) {
     case VATR_TOK_KW_FOR: return parse_for(p);
     case VATR_TOK_KW_RETURN: return parse_return(p);
     case VATR_TOK_KW_PARALLEL_FOR: return parse_parallel_for(p);
+    case VATR_TOK_KW_MATCH: return parse_match(p);
     case VATR_TOK_LBRACE: return parse_block(p);
     case VATR_TOK_SEMI: advance(p); return NULL;
     default:
@@ -876,9 +902,99 @@ static VatrNode *parse_kernel(Parser *p) {
     return n;
 }
 
+static VatrNode *parse_match_arm(Parser *p) {
+    const VatrToken *t = cur(p);
+    VatrNode *arm = new_node(p, VATR_NODE_MATCH_ARM, t);
+    if (check(p, VATR_TOK_IDENTIFIER) && is_lexeme(cur(p), "_")) {
+        /* wildcard arm: `_ => { ... }` */
+        advance(p);
+        arm->u.match_arm.is_wildcard = 1;
+    } else if (check(p, VATR_TOK_IDENTIFIER)) {
+        /* `Enum::Variant(b0, b1, ...) => { ... }` */
+        const VatrToken *en = expect(p, VATR_TOK_IDENTIFIER);
+        arm->u.match_arm.enum_name = *en;
+        if (!expect(p, VATR_TOK_COLONCOLON)) { synchronize(p); return arm; }
+        const VatrToken *vn = expect(p, VATR_TOK_IDENTIFIER);
+        arm->u.match_arm.variant_name = vn ? *vn : (VatrToken){0};
+        if (accept(p, VATR_TOK_LPAREN)) {
+            if (!check(p, VATR_TOK_RPAREN)) {
+                do {
+                    const VatrToken *bt = expect(p, VATR_TOK_IDENTIFIER);
+                    if (bt) {
+                        VatrNode *b = new_node(p, VATR_NODE_IDENT, bt);
+                        b->u.ident.name = *bt;
+                        vatr_node_list_push(p->arena, &arm->u.match_arm.bindings, b);
+                    }
+                } while (accept(p, VATR_TOK_COMMA));
+            }
+            expect(p, VATR_TOK_RPAREN);
+        }
+    } else {
+        parse_error(p, t, "expected a match arm pattern");
+        synchronize(p);
+        return arm;
+    }
+    if (!expect(p, VATR_TOK_FATARROW)) { synchronize(p); return arm; }
+    arm->u.match_arm.body = parse_block(p);
+    return arm;
+}
+
+/* `match (subject) { Enum::Variant(a, b) => { ... } _ => { ... } }` -- arms are
+ * newline-separated (no required separators). */
+static VatrNode *parse_match(Parser *p) {
+    const VatrToken *t = expect(p, VATR_TOK_KW_MATCH);
+    if (!t) return NULL;
+    VatrNode *n = new_node(p, VATR_NODE_MATCH, t);
+    if (!expect(p, VATR_TOK_LPAREN)) return n;
+    n->u.match.subject = parse_expr(p);
+    expect(p, VATR_TOK_RPAREN);
+    if (!expect(p, VATR_TOK_LBRACE)) return n;
+    while (cur_kind(p) != VATR_TOK_RBRACE && cur_kind(p) != VATR_TOK_EOF) {
+        size_t before = p->pos;
+        VatrNode *arm = parse_match_arm(p);
+        if (arm) vatr_node_list_push(p->arena, &n->u.match.arms, arm);
+        if (p->pos == before) advance(p); /* guarantee progress */
+    }
+    expect(p, VATR_TOK_RBRACE);
+    return n;
+}
+
+/* `enum Name { VARIANT(type0, type1), OTHER }` -- tagged-union declaration. */
+static VatrNode *parse_enum(Parser *p) {
+    const VatrToken *t = expect(p, VATR_TOK_KW_ENUM);
+    if (!t) return NULL;
+    const VatrToken *name = expect(p, VATR_TOK_IDENTIFIER);
+    VatrNode *n = new_node(p, VATR_NODE_ENUM_DECL, t);
+    n->u.enum_decl.name = name ? *name : (VatrToken){0};
+    if (name) parser_add_type_name(p, name); /* an enum is a type */
+    if (!expect(p, VATR_TOK_LBRACE)) return n;
+    while (cur_kind(p) != VATR_TOK_RBRACE && cur_kind(p) != VATR_TOK_EOF) {
+        const VatrToken *vt = cur(p);
+        VatrNode *v = new_node(p, VATR_NODE_ENUM_VARIANT, vt);
+        v->u.enum_variant.name = *expect(p, VATR_TOK_IDENTIFIER);
+        v->u.enum_variant.payloads.count = 0;
+        v->u.enum_variant.payloads.cap = 0;
+        v->u.enum_variant.payloads.items = NULL;
+        if (accept(p, VATR_TOK_LPAREN)) {
+            if (!check(p, VATR_TOK_RPAREN)) {
+                do {
+                    VatrNode *pt = parse_type(p);
+                    if (pt) vatr_node_list_push(p->arena, &v->u.enum_variant.payloads, pt);
+                } while (accept(p, VATR_TOK_COMMA));
+            }
+            expect(p, VATR_TOK_RPAREN);
+        }
+        vatr_node_list_push(p->arena, &n->u.enum_decl.variants, v);
+        if (!accept(p, VATR_TOK_COMMA)) break;
+    }
+    expect(p, VATR_TOK_RBRACE);
+    return n;
+}
+
 static VatrNode *parse_item(Parser *p) {
     switch (cur_kind(p)) {
     case VATR_TOK_KW_STRUCT: return parse_struct(p);
+    case VATR_TOK_KW_ENUM: return parse_enum(p);
     case VATR_TOK_KW_KERNEL: return parse_kernel(p);
     case VATR_TOK_KW_EXTERN: return parse_extern(p);
     case VATR_TOK_KW_PUBLIC:

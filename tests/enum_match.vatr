@@ -1,0 +1,50 @@
+/* Enum with payloads + pattern matching (multi-payload variants). */
+
+enum TokenKind {
+    INT(i64),
+    FLOAT(f64),
+    IDENT(byte*),
+    ADD,
+    SUB,
+    RANGE(i64, i64)
+}
+
+i64 describe(TokenKind tk) {
+    match (tk) {
+        TokenKind::INT(v) => {
+            return v * 2;
+        }
+        TokenKind::FLOAT(x) => {
+            return 100;
+        }
+        TokenKind::IDENT(s) => {
+            return 7;
+        }
+        TokenKind::ADD => {
+            return 1;
+        }
+        TokenKind::SUB => {
+            return 2;
+        }
+        TokenKind::RANGE(lo, hi) => {
+            return lo + hi;
+        }
+        _ => {
+            return 0;
+        }
+    }
+}
+
+i64 main() {
+    TokenKind a = TokenKind::INT(21);
+    TokenKind b = TokenKind::RANGE(3, 4);
+    TokenKind c = TokenKind::ADD;
+    TokenKind d = TokenKind::FLOAT(2.5);
+    TokenKind e = TokenKind::IDENT("hello");
+    TokenKind f = TokenKind::SUB;
+
+    var r = describe(a) + describe(b) + describe(c) + describe(d)
+          + describe(e) + describe(f);
+    __vatr_print("enum_match done");
+    return r;
+}

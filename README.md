@@ -154,6 +154,36 @@ public int main() {
 
 - `&x` 取变量地址，`*p` 解引用（可读可写），`p[i]` 等价于 `*(p + i)`。
 
+## 枚举与模式匹配（带载荷）
+
+`enum` 声明带载荷的枚举，变体可含多个载荷字段（如 `RANGE(i64, i64)`），支持无载荷变体（如 `ADD`）。
+
+```vatr
+enum TokenKind {
+    INT(i64),
+    FLOAT(f64),
+    IDENT(byte*),
+    ADD,
+    SUB,
+    RANGE(i64, i64)
+}
+
+i64 describe(TokenKind tk) {
+    match (tk) {
+        TokenKind::INT(v)   => { return v * 2; }
+        TokenKind::RANGE(lo, hi) => { return lo + hi; }
+        TokenKind::ADD       => { return 1; }
+        _                    => { return 0; }
+    }
+}
+```
+
+- `E::Variant(args)` 构造枚举；`match (e) { E::Variant(binds) => { ... }, _ => { ... } }` 按 tag 分派。
+- 内存布局：`i32 tag` + 对齐填充 + 载荷 union；union 大小/对齐由载荷字段最多的变体按顺序计算。
+  `--dump-layout` 输出每个变体的 tag、载荷偏移与大小。
+- `_` 通配臂必须最后，匹配任意 tag。
+- 类型检查：match subject 必须为枚举、变体必须存在、绑定数与载荷数一致、载荷类型匹配，违规即编译报错。
+
 ## GPU 支持（骨架）
 
 `--emit-cuda` 识别顶层 `kernel` 定义，不做 LLVM IR 代码生成，而是：
@@ -185,8 +215,8 @@ vatrvm --trace prog.vatbc                       # 逐指令打印 [PC: 0xXXXX] O
 ```
 
 - 64 位栈机：值栈 65536 槽、调用深度上限 1024。
-- 指令：算术/比较（有符号/无符号/浮点双 opcode）、`LOAD/STORE/DUP/POP`、`JMP/JZ/JNZ`、`CALL/RET/RETV`、字面量 `PUSH_I64/PUSH_U64/PUSH_F64/PUSH_STR`、指针 `ADDR/DEREF/STOREF`、`CALL_NATIVE`。
-- 支持：数值/字符串字面量、`let/var/const`、`if/else`、`while`、`for`（编译期转为 `if`+`JMP`）、函数调用（含递归）、整数/浮点算术与比较、指针解引用/取址、FFI（`puts`/`malloc`/`free`/`__vatr_print`）。
+- 指令：算术/比较（有符号/无符号/浮点双 opcode）、`LOAD/STORE/DUP/POP`、`JMP/JZ/JNZ`、`CALL/RET/RETV`、字面量 `PUSH_I64/PUSH_U64/PUSH_F64/PUSH_STR`、指针 `ADDR/DEREF/STOREF`、`CALL_NATIVE`、枚举 `NEW_ENUM/GET_TAG/GET_PAYLOAD`。
+- 支持：数值/字符串字面量、`let/var/const`、`if/else`、`while`、`for`（编译期转为 `if`+`JMP`）、函数调用（含递归）、整数/浮点算术与比较、指针解引用/取址、FFI（`puts`/`malloc`/`free`/`__vatr_print`）、带载荷枚举与模式匹配。
 - 暂不支持：struct、数组、`parallel_for/spawn/sync`、GPU kernel —— 编译期报 `VM backend not supported yet`。
 - 运行时安全：除 0、栈溢出、调用深度超限、非法 Opcode、越界跳转、指针越界/悬垂解引用均打印 `VM Runtime Error` 并退出，绝不触发宿主机 SEGV。
 - 与 LLVM 后端一致性：同一程序在两个后端的退出码一致（e2e 校验）。

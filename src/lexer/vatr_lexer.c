@@ -366,6 +366,7 @@ static void lex_operator(Lexer *lx) {
         break;
     case '=':
         if (peek(lx) == '=') { advance(lx); push_token(lx, VATR_TOK_EQEQ, start, line, col); }
+        else if (peek(lx) == '>') { advance(lx); push_token(lx, VATR_TOK_FATARROW, start, line, col); }
         else push_token(lx, VATR_TOK_ASSIGN, start, line, col);
         break;
     case '!':

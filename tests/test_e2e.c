@@ -521,6 +521,11 @@ static void vm_backend_check(const char *vatricc, const char *vatrvm,
         CHECK(err && strstr(err, "out of bounds") != NULL);
         free(err);
     }
+
+    /* 10) Enums with payloads + pattern matching (multi-payload variants):
+     * both AOT and VM compute 159 and print the same line. */
+    ffi_run_pair(vatricc, vatrvm, fixtures, tmp_dir, "enum_match",
+                 "enum_match done\n", 159);
 }
 
 int main(int argc, char **argv) {

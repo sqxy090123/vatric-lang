@@ -35,6 +35,7 @@ typedef enum VatrNodeKind {
     VATR_NODE_FUNC,
     VATR_NODE_KERNEL,
     VATR_NODE_STRUCT,
+    VATR_NODE_ENUM_DECL,
 
     /* statements */
     VATR_NODE_LET,
@@ -45,10 +46,13 @@ typedef enum VatrNodeKind {
     VATR_NODE_PARALLEL_FOR,
     VATR_NODE_BLOCK,
     VATR_NODE_EXPR_STMT,
+    VATR_NODE_MATCH,
 
     /* struct body elements */
     VATR_NODE_STRUCT_FIELD,
     VATR_NODE_CACHE_PAD,
+    VATR_NODE_ENUM_VARIANT,
+    VATR_NODE_MATCH_ARM,
 
     /* parameters */
     VATR_NODE_PARAM,
@@ -67,6 +71,7 @@ typedef enum VatrNodeKind {
     VATR_NODE_BINARY,
     VATR_NODE_UNARY,
     VATR_NODE_CALL,
+    VATR_NODE_ENUM_CTOR,
     VATR_NODE_FIELD,
     VATR_NODE_INDEX,
     VATR_NODE_SPAWN,
@@ -123,6 +128,39 @@ typedef struct {
     int has_layout;
     VatrNodeList fields;
 } VatrStructNode;
+
+/* One enum variant: `NAME(T0, T1, ...)` or bare `NAME`. */
+typedef struct {
+    VatrToken name;
+    VatrNodeList payloads; /* type nodes; 0 or more */
+} VatrEnumVariantNode;
+
+typedef struct {
+    VatrToken name;
+    VatrNodeList variants; /* VatrEnumVariantNode */
+} VatrEnumDeclNode;
+
+/* One match arm: `Enum::Variant(a, b) => { ... }`, `Enum::Variant => { ... }`,
+ * or the wildcard `_ => { ... }`. */
+typedef struct {
+    int is_wildcard;        /* 1 for the `_` arm */
+    VatrToken enum_name;    /* enum type name (valid when !is_wildcard) */
+    VatrToken variant_name; /* variant name (valid when !is_wildcard) */
+    VatrNodeList bindings;  /* IDENT nodes, one per payload field */
+    VatrNode *body;         /* VATR_NODE_BLOCK */
+} VatrMatchArmNode;
+
+typedef struct {
+    VatrNode *subject; /* the value being matched */
+    VatrNodeList arms; /* VatrMatchArmNode */
+} VatrMatchNode;
+
+/* `EnumName::Variant(args...)` constructor expression. */
+typedef struct {
+    VatrToken enum_name;
+    VatrToken variant_name;
+    VatrNodeList args; /* payload argument expressions */
+} VatrEnumCtorNode;
 
 typedef struct {
     VatrToken name;
@@ -267,6 +305,7 @@ struct VatrNode {
         VatrFuncNode func;
         VatrKernelNode kernel;
         VatrStructNode strukt;
+        VatrEnumDeclNode enum_decl;
         VatrLetNode let;
         VatrIfNode if_stmt;
         VatrWhileNode while_stmt;
@@ -275,8 +314,11 @@ struct VatrNode {
         VatrParallelForNode parallel_for;
         VatrBlockNode block;
         VatrExprStmtNode expr_stmt;
+        VatrMatchNode match;
         VatrStructFieldNode struct_field;
         VatrCachePadNode cache_pad;
+        VatrEnumVariantNode enum_variant;
+        VatrMatchArmNode match_arm;
         VatrParamNode param;
         VatrTypeIdentNode type_ident;
         VatrTypePtrNode type_ptr;
@@ -289,6 +331,7 @@ struct VatrNode {
         VatrBinaryNode binary;
         VatrUnaryNode unary;
         VatrCallNode call;
+        VatrEnumCtorNode enum_ctor;
         VatrFieldNode field;
         VatrIndexNode index;
         VatrSpawnNode spawn;

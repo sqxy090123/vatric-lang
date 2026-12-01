@@ -50,6 +50,8 @@ typedef enum VatrTokenKind {
     VATR_TOK_KW_TRUE,
     VATR_TOK_KW_FALSE,
     VATR_TOK_KW_EXTERN,
+    VATR_TOK_KW_ENUM,
+    VATR_TOK_KW_MATCH,
 
     /* Operators / punctuation */
     VATR_TOK_PLUS,
@@ -74,6 +76,7 @@ typedef enum VatrTokenKind {
     VATR_TOK_SHR,    /* >>  right shift */
     VATR_TOK_ASSIGN,
     VATR_TOK_ARROW,
+    VATR_TOK_FATARROW, /* =>  match arm separator */
     VATR_TOK_COLONCOLON,
     VATR_TOK_DOT,
     VATR_TOK_DOTDOT, /* .. inclusive range */

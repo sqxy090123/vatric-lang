@@ -23,6 +23,13 @@ typedef struct StructEntry {
     size_t *field_elem; /* LLVM body element index per real field */
 } StructEntry;
 
+/* A lowered enum: a packed LLVM struct `{ i32 tag, ...pad..., [union x i8] }`. */
+typedef struct EnumEntry {
+    const VatrEnumDef *def;
+    LLVMTypeRef llvm;
+    int union_elem; /* LLVM body element index of the union byte array, -1 if none */
+} EnumEntry;
+
 typedef struct Bind {
     VatrToken name;
     LLVMValueRef alloca; /* stack slot for the variable */
@@ -49,6 +56,9 @@ typedef struct CG {
 
     StructEntry *structs;
     size_t struct_n, struct_cap;
+
+    EnumEntry *enums;
+    size_t enum_n, enum_cap;
 
     const VatrType *cur_ret; /* return type of the function being built */
     LLVMValueRef cur_fn;     /* function currently being built */
@@ -193,6 +203,48 @@ static void build_struct_body(CG *cg, StructEntry *se) {
     memcpy(se->field_elem, field_elem, def->field_count * sizeof(size_t));
 }
 
+static EnumEntry *get_enum_entry(CG *cg, const VatrEnumDef *def) {
+    for (size_t i = 0; i < cg->enum_n; i++) {
+        if (cg->enums[i].def == def) return &cg->enums[i];
+    }
+    if (cg->enum_n == cg->enum_cap) {
+        size_t nc = cg->enum_cap ? cg->enum_cap * 2 : 8;
+        cg->enums = (EnumEntry *)vatr_arena_calloc(cg->scratch, nc,
+                                                   sizeof(EnumEntry));
+        cg->enum_cap = nc;
+    }
+    EnumEntry *ee = &cg->enums[cg->enum_n++];
+    memset(ee, 0, sizeof(*ee));
+    ee->def = def;
+    ee->union_elem = -1;
+    ee->llvm = LLVMStructCreateNamed(cg->ctx, tok_cstr(cg, &def->name));
+    return ee;
+}
+
+static void build_enum_body(CG *cg, EnumEntry *ee) {
+    const VatrEnumDef *def = ee->def;
+    LLVMTypeRef i8 = LLVMInt8TypeInContext(cg->ctx);
+    LLVMTypeRef i32 = LLVMInt32TypeInContext(cg->ctx);
+    LLVMTypeRef elems[8];
+    size_t n = 0;
+    size_t cur = 0;
+    elems[n++] = i32; /* tag */
+    cur = def->tag_size;
+    if (def->union_offset > cur) {
+        elems[n++] = LLVMArrayType(i8, def->union_offset - cur);
+        cur = def->union_offset;
+    }
+    if (def->union_size > 0) {
+        ee->union_elem = (int)n;
+        elems[n++] = LLVMArrayType(i8, def->union_size);
+        cur = def->union_offset + def->union_size;
+    }
+    if (def->size > cur) {
+        elems[n++] = LLVMArrayType(i8, def->size - cur);
+    }
+    LLVMStructSetBody(ee->llvm, elems, (unsigned)n, 1 /* packed */);
+}
+
 static LLVMTypeRef type_of(CG *cg, const VatrType *t) {
     if (!t) return LLVMInt8TypeInContext(cg->ctx); /* fallback */
     switch (t->kind) {
@@ -218,6 +270,12 @@ static LLVMTypeRef type_of(CG *cg, const VatrType *t) {
         StructEntry *se = get_struct_entry(cg, t->struct_def);
         build_struct_body(cg, se);
         return se->llvm;
+    }
+    case VATR_TYPE_ENUM: {
+        if (!t->enum_def) return LLVMInt8TypeInContext(cg->ctx);
+        EnumEntry *ee = get_enum_entry(cg, t->enum_def);
+        build_enum_body(cg, ee);
+        return ee->llvm;
     }
     default: return LLVMInt8TypeInContext(cg->ctx);
     }
@@ -272,6 +330,145 @@ static LLVMValueRef as_cond(CG *cg, LLVMValueRef v) {
 
 static LLVMValueRef gen_expr(CG *cg, Scope *scope, const VatrNode *node);
 static LLVMValueRef gen_lvalue(CG *cg, Scope *scope, const VatrNode *node);
+static void gen_block(CG *cg, Scope *parent, const VatrNode *block);
+static int current_block_terminated(CG *cg);
+
+/* Find the variant info (or NULL) of `vn` within `edef`. */
+static const VatrEnumVariantInfo *enum_variant_info(CG *cg,
+                                                    const VatrEnumDef *edef,
+                                                    const VatrToken *vn) {
+    (void)cg;
+    for (size_t i = 0; i < edef->variant_count; i++) {
+        if (name_eq(&edef->variants[i].name, vn)) return &edef->variants[i];
+    }
+    return NULL;
+}
+
+/* Bitcast a pointer to the enum storage `base` to the byte offset `byte_off`
+ * and further to a pointer to `ft`. Used to read/write a payload field. */
+static LLVMValueRef enum_field_ptr(CG *cg, LLVMValueRef base, size_t byte_off,
+                                   const VatrType *ft) {
+    LLVMTypeRef i8 = LLVMInt8TypeInContext(cg->ctx);
+    LLVMValueRef p0 = LLVMBuildBitCast(cg->b, base, LLVMPointerType(i8, 0), "");
+    LLVMValueRef idx = LLVMConstInt(LLVMInt32TypeInContext(cg->ctx),
+                                    (uint64_t)byte_off, 0);
+    LLVMValueRef pp = LLVMBuildGEP2(cg->b, i8, p0, &idx, 1, "");
+    return LLVMBuildBitCast(cg->b, pp,
+                            LLVMPointerType(type_of(cg, ft), 0), "");
+}
+
+/* Build an enum value `Enum::Variant(a, b, ...)`: a packed struct whose tag is
+ * the variant index and whose payload fields are written into the union. */
+static LLVMValueRef gen_enum_ctor(CG *cg, Scope *scope, const VatrNode *node) {
+    const VatrType *et = (const VatrType *)node->resolved;
+    LLVMTypeRef lt = type_of(cg, et);
+    const VatrEnumDef *edef = et ? et->enum_def : NULL;
+    if (!edef) {
+        cg_error(cg, node, "codegen: enum constructor has no enum type");
+        return LLVMConstNull(lt);
+    }
+    const VatrEnumVariantInfo *vi = enum_variant_info(
+        cg, edef, &node->u.enum_ctor.variant_name);
+    if (!vi) {
+        cg_error(cg, node, "codegen: unknown enum variant");
+        return LLVMConstNull(lt);
+    }
+    LLVMValueRef slot = LLVMBuildAlloca(cg->b, lt, "");
+    LLVMValueRef tagptr = LLVMBuildStructGEP2(cg->b, lt, slot, 0, "");
+    LLVMValueRef tagv = LLVMConstInt(LLVMInt32TypeInContext(cg->ctx),
+                                     (uint64_t)(vi - edef->variants), 0);
+    LLVMBuildStore(cg->b, tagv, tagptr);
+
+    size_t n = node->u.enum_ctor.args.count;
+    for (size_t i = 0; i < n; i++) {
+        const VatrNode *a = node->u.enum_ctor.args.items[i];
+        LLVMValueRef pv = gen_expr(cg, scope, a);
+        pv = cast_value(cg, pv, (const VatrType *)a->resolved, vi->payloads[i]);
+        size_t off = edef->union_offset + vi->payload_offsets[i];
+        LLVMValueRef pp = enum_field_ptr(cg, slot, off, vi->payloads[i]);
+        LLVMBuildStore(cg->b, pv, pp);
+    }
+    return LLVMBuildLoad2(cg->b, lt, slot, "");
+}
+
+/* `match (subj) { Enum::V(a, b) => { ... } _ => { ... } }` lowers to a switch
+ * on the tag. Payload bindings are loaded from the subject's union slot. */
+static void gen_match(CG *cg, Scope *scope, const VatrNode *node) {
+    const VatrType *st = (const VatrType *)node->u.match.subject->resolved;
+    if (!st || st->kind != VATR_TYPE_ENUM) return; /* already a type error */
+    const VatrEnumDef *edef = st->enum_def;
+    LLVMTypeRef lt = type_of(cg, st);
+    LLVMTypeRef i32 = LLVMInt32TypeInContext(cg->ctx);
+
+    /* evaluate subject once into a temp slot so payloads can be read from it */
+    LLVMValueRef subj = gen_expr(cg, scope, node->u.match.subject);
+    LLVMValueRef slot = LLVMBuildAlloca(cg->b, lt, "");
+    LLVMBuildStore(cg->b, subj, slot);
+    LLVMValueRef tagptr = LLVMBuildStructGEP2(cg->b, lt, slot, 0, "");
+    LLVMValueRef tag = LLVMBuildLoad2(cg->b, i32, tagptr, "");
+
+    LLVMValueRef fn = LLVMGetBasicBlockParent(LLVMGetInsertBlock(cg->b));
+    size_t n = node->u.match.arms.count;
+    LLVMBasicBlockRef *arm_b = (LLVMBasicBlockRef *)vatr_arena_calloc(
+        cg->scratch, n ? n : 1, sizeof(LLVMBasicBlockRef));
+    for (size_t i = 0; i < n; i++) {
+        char nm[32];
+        snprintf(nm, sizeof(nm), "match.arm.%zu", i);
+        arm_b[i] = LLVMAppendBasicBlockInContext(cg->ctx, fn, nm);
+    }
+    LLVMBasicBlockRef merge_b =
+        LLVMAppendBasicBlockInContext(cg->ctx, fn, "match.end");
+
+    /* determine the default block (wildcard arm) and count switch cases */
+    size_t wildcard = (size_t)-1;
+    size_t ncases = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (node->u.match.arms.items[i]->u.match_arm.is_wildcard) wildcard = i;
+        else ncases++;
+    }
+    LLVMBasicBlockRef defb = (wildcard != (size_t)-1) ? arm_b[wildcard]
+                                                      : merge_b;
+    LLVMValueRef sw = LLVMBuildSwitch(cg->b, tag, defb, (unsigned)ncases);
+    for (size_t i = 0; i < n; i++) {
+        const VatrNode *arm = node->u.match.arms.items[i];
+        if (arm->u.match_arm.is_wildcard) continue;
+        const VatrEnumVariantInfo *vi = enum_variant_info(
+            cg, edef, &arm->u.match_arm.variant_name);
+        if (!vi) continue;
+        uint64_t tagv = (uint64_t)(vi - edef->variants);
+        LLVMAddCase(sw, LLVMConstInt(i32, tagv, 0), arm_b[i]);
+    }
+
+    for (size_t i = 0; i < n; i++) {
+        const VatrNode *arm = node->u.match.arms.items[i];
+        LLVMPositionBuilderAtEnd(cg->b, arm_b[i]);
+        Scope child;
+        memset(&child, 0, sizeof(child));
+        child.parent = scope;
+        if (!arm->u.match_arm.is_wildcard) {
+            const VatrEnumVariantInfo *vi = enum_variant_info(
+                cg, edef, &arm->u.match_arm.variant_name);
+            if (vi) {
+                for (size_t j = 0; j < vi->payload_count; j++) {
+                    const VatrNode *b = arm->u.match_arm.bindings.items[j];
+                    const VatrType *bt = vi->payloads[j];
+                    LLVMValueRef pp = enum_field_ptr(
+                        cg, slot, edef->union_offset + vi->payload_offsets[j],
+                        bt);
+                    LLVMValueRef bv = LLVMBuildLoad2(cg->b, type_of(cg, bt), pp,
+                                                     "");
+                    LLVMValueRef bslot = LLVMBuildAlloca(cg->b, type_of(cg, bt),
+                                                         "");
+                    LLVMBuildStore(cg->b, bv, bslot);
+                    scope_declare(cg, &child, &b->u.ident.name, bslot);
+                }
+            }
+        }
+        gen_block(cg, &child, arm->u.match_arm.body);
+        if (!current_block_terminated(cg)) LLVMBuildBr(cg->b, merge_b);
+    }
+    LLVMPositionBuilderAtEnd(cg->b, merge_b);
+}
 
 static uint64_t tok_to_u64(const VatrToken *t) {
     const char *s = t->start;
@@ -826,6 +1023,25 @@ static void collect_idents(CG *cg, CapturedList *cl, const VatrNode *node,
         for (size_t i = 0; i < node->u.call.args.count; i++)
             collect_idents(cg, cl, node->u.call.args.items[i], ds);
         return;
+    case VATR_NODE_ENUM_CTOR:
+        for (size_t i = 0; i < node->u.enum_ctor.args.count; i++)
+            collect_idents(cg, cl, node->u.enum_ctor.args.items[i], ds);
+        return;
+    case VATR_NODE_MATCH:
+        collect_idents(cg, cl, node->u.match.subject, ds);
+        ds_push(ds, cg->scratch);
+        for (size_t i = 0; i < node->u.match.arms.count; i++) {
+            const VatrNode *arm = node->u.match.arms.items[i];
+            if (!arm->u.match_arm.is_wildcard) {
+                for (size_t j = 0; j < arm->u.match_arm.bindings.count; j++) {
+                    const VatrNode *b = arm->u.match_arm.bindings.items[j];
+                    ds_declare(ds, &b->u.ident.name, cg->scratch);
+                }
+            }
+            collect_idents(cg, cl, arm->u.match_arm.body, ds);
+        }
+        ds_pop(ds);
+        return;
     case VATR_NODE_FIELD:
         collect_idents(cg, cl, node->u.field.base, ds);
         return;
@@ -1260,6 +1476,7 @@ static LLVMValueRef gen_expr(CG *cg, Scope *scope, const VatrNode *node) {
     case VATR_NODE_BINARY: return gen_binary(cg, scope, node);
     case VATR_NODE_UNARY: return gen_unary(cg, scope, node);
     case VATR_NODE_CALL: return gen_call(cg, scope, node);
+    case VATR_NODE_ENUM_CTOR: return gen_enum_ctor(cg, scope, node);
     case VATR_NODE_FIELD: {
         LLVMValueRef p = gen_lvalue(cg, scope, node);
         if (!p) return LLVMConstNull(type_of(cg, (const VatrType *)node->resolved));
@@ -1417,6 +1634,9 @@ static void gen_stmt(CG *cg, Scope *scope, const VatrNode *node) {
     case VATR_NODE_PARALLEL_FOR:
         gen_parallel_for(cg, scope, node);
         break;
+    case VATR_NODE_MATCH:
+        gen_match(cg, scope, node);
+        break;
     case VATR_NODE_BLOCK:
         gen_block(cg, scope, node);
         break;
@@ -1543,6 +1763,10 @@ static void build_module(CG *cg) {
     /* pass 1: create all struct types (so type_of can resolve them) */
     for (size_t i = 0; i < tr->struct_count; i++) {
         (void)get_struct_entry(cg, tr->structs[i]);
+    }
+    /* pass 1b: create all enum types (tagged unions) */
+    for (size_t i = 0; i < tr->enum_count; i++) {
+        (void)get_enum_entry(cg, tr->enums[i]);
     }
 
     /* pass 2: function signatures (declarations first for forward refs) */

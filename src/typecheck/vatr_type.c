@@ -25,6 +25,10 @@ struct TypeChecker {
     size_t struct_count;
     size_t struct_cap;
 
+    VatrEnumDef **enums;
+    size_t enum_count;
+    size_t enum_cap;
+
     VatrFuncSig *funcs;
     size_t func_count;
     size_t func_cap;
@@ -183,6 +187,8 @@ static int types_equal(const VatrType *a, const VatrType *b) {
         return types_equal(a->elem, b->elem) && a->array_len == b->array_len;
     case VATR_TYPE_STRUCT:
         return a->struct_def == b->struct_def;
+    case VATR_TYPE_ENUM:
+        return a->enum_def == b->enum_def;
     default:
         return 1;
     }
@@ -194,6 +200,23 @@ static VatrStructDef *find_struct(TC *tc, const VatrToken *name) {
         if (tok_eq(&tc->structs[i]->name, name)) return tc->structs[i];
     }
     return NULL;
+}
+
+/* Look up an enum def by name. */
+static VatrEnumDef *find_enum(TC *tc, const VatrToken *name) {
+    for (size_t i = 0; i < tc->enum_count; i++) {
+        if (tok_eq(&tc->enums[i]->name, name)) return tc->enums[i];
+    }
+    return NULL;
+}
+
+/* Find the variant index (its tag value) of `variant` within `edef`. Returns
+ * (size_t)-1 when the variant does not belong to the enum. */
+static size_t enum_variant_tag(VatrEnumDef *edef, const VatrToken *variant) {
+    for (size_t i = 0; i < edef->variant_count; i++) {
+        if (tok_eq(&edef->variants[i].name, variant)) return i;
+    }
+    return (size_t)-1;
 }
 
 static VatrFuncSig *find_func(TC *tc, const VatrToken *name) {
@@ -236,6 +259,8 @@ static VatrType *resolve_type(TC *tc, const VatrNode *node) {
         if (p) return p;
         VatrStructDef *d = find_struct(tc, nm);
         if (d) return d->self_type;
+        VatrEnumDef *e = find_enum(tc, nm);
+        if (e) return e->self_type;
         type_error(tc, node, "unknown type '%.*s'", (int)nm->length, nm->start);
         return mk_type(tc, VATR_TYPE_INVALID, 0, 1);
     }
@@ -356,6 +381,61 @@ static void compute_layout(TC *tc, const VatrNode *struct_node,
 
     def->align = struct_align;
     def->size = round_up(offset, struct_align);
+}
+
+/* ======================================================================= */
+/* Enum layout computation                                                 */
+/* ======================================================================= */
+
+/*
+ * Compute the tagged-union layout for an enum:
+ *   tag (i32) @ 0, padding, then a payload union whose size/alignment is
+ * derived from the largest variant's payload tuple (computed in order). The
+ * union alignment is never smaller than the tag's (4 bytes).
+ */
+static void compute_enum_layout(TC *tc, const VatrNode *enum_node,
+                                VatrEnumDef *def) {
+    size_t max_payload_size = 0;
+    size_t max_payload_align = 1;
+
+    for (size_t i = 0; i < enum_node->u.enum_decl.variants.count; i++) {
+        const VatrNode *vn = enum_node->u.enum_decl.variants.items[i];
+        VatrEnumVariantInfo *vi = &def->variants[i];
+        vi->name = vn->u.enum_variant.name;
+        size_t n = vn->u.enum_variant.payloads.count;
+        vi->payload_count = n;
+        vi->payloads =
+            (VatrType **)vatr_arena_calloc(tc->arena, n ? n : 1,
+                                           sizeof(VatrType *));
+        vi->payload_offsets =
+            (size_t *)vatr_arena_calloc(tc->arena, n ? n : 1, sizeof(size_t));
+
+        size_t off = 0;
+        size_t al = 1;
+        for (size_t j = 0; j < n; j++) {
+            VatrType *pt =
+                resolve_type(tc, vn->u.enum_variant.payloads.items[j]);
+            vi->payloads[j] = pt;
+            size_t pa = pt ? pt->align : 1;
+            off = round_up(off, pa);
+            vi->payload_offsets[j] = off;
+            off += pt ? pt->size : 0;
+            if (pa > al) al = pa;
+        }
+        vi->payload_size = off;
+        vi->payload_align = al;
+        if (vi->payload_size > max_payload_size) max_payload_size = vi->payload_size;
+        if (vi->payload_align > max_payload_align) max_payload_align = vi->payload_align;
+    }
+
+    def->tag_size = 4; /* i32 tag */
+    def->union_align = max_payload_align < 4 ? 4 : max_payload_align;
+    def->union_offset = round_up(def->tag_size, def->union_align);
+    def->union_size = max_payload_size;
+    def->align = def->union_align;
+    def->size = round_up(def->union_offset + def->union_size, def->align);
+    def->self_type->size = def->size;
+    def->self_type->align = def->align;
 }
 
 /* ======================================================================= */
@@ -818,6 +898,44 @@ static VatrType *check_index(TC *tc, Scope *scope, const VatrNode *node) {
     return type_of_primitive(tc, VATR_TYPE_INVALID, 0);
 }
 
+static VatrType *check_enum_ctor(TC *tc, Scope *scope, const VatrNode *node) {
+    const VatrToken *en = &node->u.enum_ctor.enum_name;
+    const VatrToken *vn = &node->u.enum_ctor.variant_name;
+    VatrEnumDef *edef = find_enum(tc, en);
+    if (!edef) {
+        type_error(tc, node, "unknown enum '%.*s'", (int)en->length, en->start);
+        return type_of_primitive(tc, VATR_TYPE_INVALID, 0);
+    }
+    size_t tag = enum_variant_tag(edef, vn);
+    if (tag == (size_t)-1) {
+        type_error(tc, node, "enum '%.*s' has no variant '%.*s'",
+                   (int)en->length, en->start, (int)vn->length, vn->start);
+        return edef->self_type;
+    }
+    const VatrEnumVariantInfo *vi = &edef->variants[tag];
+    if (node->u.enum_ctor.args.count != vi->payload_count) {
+        type_error(tc, node,
+                   "variant '%.*s::%.*s' expects %zu payload(s), got %zu",
+                   (int)en->length, en->start, (int)vn->length, vn->start,
+                   vi->payload_count, node->u.enum_ctor.args.count);
+        return edef->self_type;
+    }
+    for (size_t i = 0; i < node->u.enum_ctor.args.count; i++) {
+        VatrType *at =
+            check_expr(tc, scope, node->u.enum_ctor.args.items[i]);
+        VatrType *pt = vi->payloads[i];
+        if (at && pt &&
+            !compatible(tc, pt, at, node->u.enum_ctor.args.items[i])) {
+            type_error(tc, node,
+                       "payload %zu of '%.*s::%.*s' expects '%.*s', got '%.*s'",
+                       i, (int)en->length, en->start, (int)vn->length, vn->start,
+                       (int)pt->kind, vatr_type_kind_name(pt->kind),
+                       (int)at->kind, vatr_type_kind_name(at->kind));
+        }
+    }
+    return edef->self_type;
+}
+
 static VatrType *check_expr_inner(TC *tc, Scope *scope, const VatrNode *node) {
     if (!node) return type_of_primitive(tc, VATR_TYPE_INVALID, 0);
     switch (node->kind) {
@@ -850,6 +968,7 @@ static VatrType *check_expr_inner(TC *tc, Scope *scope, const VatrNode *node) {
     case VATR_NODE_CALL: return check_call(tc, scope, node);
     case VATR_NODE_FIELD: return check_field(tc, scope, node);
     case VATR_NODE_INDEX: return check_index(tc, scope, node);
+    case VATR_NODE_ENUM_CTOR: return check_enum_ctor(tc, scope, node);
     case VATR_NODE_SPAWN: {
         /* `spawn call` starts a thread running `call`; the value is an opaque
          * handle (i64) used by `sync` to join the thread. The spawned call may
@@ -885,6 +1004,64 @@ static VatrType *check_expr(TC *tc, Scope *scope, const VatrNode *node) {
 
 static void check_stmt(TC *tc, Scope *scope, VatrType *ret_type,
                        const VatrNode *node);
+static void check_block(TC *tc, Scope *parent, VatrType *ret_type,
+                        const VatrNode *block);
+
+static void check_match(TC *tc, Scope *scope, VatrType *ret_type,
+                        const VatrNode *node) {
+    VatrType *st = check_expr(tc, scope, node->u.match.subject);
+    if (!st) return;
+    if (st->kind != VATR_TYPE_ENUM) {
+        type_error(tc, node, "match subject must be an enum, got '%.*s'",
+                   (int)st->kind, vatr_type_kind_name(st->kind));
+        return;
+    }
+    VatrEnumDef *edef = st->enum_def;
+    for (size_t i = 0; i < node->u.match.arms.count; i++) {
+        const VatrNode *arm = node->u.match.arms.items[i];
+        Scope child;
+        memset(&child, 0, sizeof(child));
+        child.parent = scope;
+        if (!arm->u.match_arm.is_wildcard) {
+            const VatrToken *en = &arm->u.match_arm.enum_name;
+            const VatrToken *vn = &arm->u.match_arm.variant_name;
+            if (!tok_eq(en, &edef->name)) {
+                type_error(tc, arm,
+                           "arm pattern '%.*s::%.*s' does not match subject "
+                           "enum '%.*s'",
+                           (int)en->length, en->start, (int)vn->length, vn->start,
+                           (int)edef->name.length, edef->name.start);
+            }
+            size_t tag = enum_variant_tag(edef, vn);
+            if (tag == (size_t)-1) {
+                type_error(tc, arm, "enum '%.*s' has no variant '%.*s'",
+                           (int)edef->name.length, edef->name.start,
+                           (int)vn->length, vn->start);
+            } else {
+                const VatrEnumVariantInfo *vi = &edef->variants[tag];
+                if (arm->u.match_arm.bindings.count != vi->payload_count) {
+                    type_error(tc, arm,
+                               "arm '%.*s::%.*s' must bind %zu payload(s), "
+                               "got %zu",
+                               (int)en->length, en->start, (int)vn->length,
+                               vn->start, vi->payload_count,
+                               arm->u.match_arm.bindings.count);
+                } else {
+                    for (size_t j = 0; j < vi->payload_count; j++) {
+                        const VatrNode *b = arm->u.match_arm.bindings.items[j];
+                        declare(tc, &child, &b->u.ident.name, vi->payloads[j], 0);
+                    }
+                }
+            }
+        }
+        if (arm->u.match_arm.body) {
+            if (arm->u.match_arm.body->kind == VATR_NODE_BLOCK)
+                check_block(tc, &child, ret_type, arm->u.match_arm.body);
+            else
+                check_stmt(tc, &child, ret_type, arm->u.match_arm.body);
+        }
+    }
+}
 
 static void check_block(TC *tc, Scope *parent, VatrType *ret_type,
                         const VatrNode *block) {
@@ -1043,6 +1220,9 @@ static void check_stmt(TC *tc, Scope *scope, VatrType *ret_type,
     case VATR_NODE_BLOCK:
         check_block(tc, scope, ret_type, node);
         break;
+    case VATR_NODE_MATCH:
+        check_match(tc, scope, ret_type, node);
+        break;
     case VATR_NODE_EXPR_STMT:
         (void)check_expr(tc, scope, node->u.expr_stmt.expr);
         break;
@@ -1172,6 +1352,35 @@ VatrTypeResult vatr_typecheck(const VatrNode *program, VatrArena *arena,
         def->self_type->align = def->align;
     }
 
+    /* pass 2.5: register enum names + resolve variants + compute layouts */
+    for (size_t i = 0; i < items->count; i++) {
+        const VatrNode *n = items->items[i];
+        if (n->kind != VATR_NODE_ENUM_DECL) continue;
+        if (find_enum(&tc, &n->u.enum_decl.name)) {
+            type_error(&tc, n, "duplicate enum '%.*s'",
+                       (int)n->u.enum_decl.name.length,
+                       n->u.enum_decl.name.start);
+            continue;
+        }
+        if (tc.enum_count == tc.enum_cap) {
+            size_t nc = tc.enum_cap ? tc.enum_cap * 2 : 8;
+            tc.enums = (VatrEnumDef **)grow(&tc, tc.enums, tc.enum_count, nc,
+                                            sizeof(VatrEnumDef *));
+            tc.enum_cap = nc;
+        }
+        VatrEnumDef *def = (VatrEnumDef *)vatr_arena_calloc(
+            tc.arena, 1, sizeof(VatrEnumDef));
+        def->name = n->u.enum_decl.name;
+        def->variant_count = n->u.enum_decl.variants.count;
+        def->variants = (VatrEnumVariantInfo *)vatr_arena_calloc(
+            tc.arena, def->variant_count ? def->variant_count : 1,
+            sizeof(VatrEnumVariantInfo));
+        def->self_type = mk_type(&tc, VATR_TYPE_ENUM, 0, 1);
+        def->self_type->enum_def = def;
+        compute_enum_layout(&tc, n, def);
+        tc.enums[tc.enum_count++] = def;
+    }
+
     /* pass 3: function/kernel signatures */
     for (size_t i = 0; i < items->count; i++) {
         const VatrNode *n = items->items[i];
@@ -1257,6 +1466,8 @@ VatrTypeResult vatr_typecheck(const VatrNode *program, VatrArena *arena,
     res.warning_count = tc.warning_count;
     res.structs = tc.structs;
     res.struct_count = tc.struct_count;
+    res.enums = tc.enums;
+    res.enum_count = tc.enum_count;
     res.functions = tc.funcs;
     res.function_count = tc.func_count;
     return res;
@@ -1272,6 +1483,25 @@ void vatr_type_dump_layout(FILE *out, const VatrTypeResult *res) {
             fprintf(out, "  field \"%.*s\" offset=%zu size=%zu\n",
                     (int)fi->name.length, fi->name.start, fi->offset,
                     fi->size);
+        }
+    }
+    for (size_t i = 0; i < res->enum_count; i++) {
+        const VatrEnumDef *d = res->enums[i];
+        fprintf(out, "enum \"%.*s\" size=%zu align=%zu\n",
+                (int)d->name.length, d->name.start, d->size, d->align);
+        fprintf(out, "  tag offset=0 size=%zu\n", d->tag_size);
+        fprintf(out, "  union offset=%zu size=%zu align=%zu\n",
+                d->union_offset, d->union_size, d->union_align);
+        for (size_t j = 0; j < d->variant_count; j++) {
+            const VatrEnumVariantInfo *vi = &d->variants[j];
+            fprintf(out, "  variant \"%.*s\" tag=%zu payload_size=%zu\n",
+                    (int)vi->name.length, vi->name.start, j,
+                    vi->payload_size);
+            for (size_t k = 0; k < vi->payload_count; k++) {
+                fprintf(out, "    payload[%zu] offset=%zu size=%zu\n", k,
+                        vi->payload_offsets[k],
+                        vi->payloads[k] ? vi->payloads[k]->size : 0);
+            }
         }
     }
 }
@@ -1296,6 +1526,7 @@ const char *vatr_type_kind_name(VatrTypeKind kind) {
     case VATR_TYPE_PTR: return "ptr";
     case VATR_TYPE_ARRAY: return "array";
     case VATR_TYPE_STRUCT: return "struct";
+    case VATR_TYPE_ENUM: return "enum";
     default: return "?";
     }
 }
