@@ -113,6 +113,7 @@ typedef struct {
     VatrToken name;
     VatrNodeList params;
     VatrNode *body; /* VATR_NODE_BLOCK */
+    VatrAccess access; /* public/private */
 } VatrKernelNode;
 
 typedef struct {

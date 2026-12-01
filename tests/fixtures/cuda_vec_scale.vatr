@@ -1,0 +1,7 @@
+public kernel vec_scale(float* src, float* dst, float s, int n) {
+    parallel_for i in 0..n {
+        dst[i] = src[i] * s;
+    }
+}
+
+void main() { }

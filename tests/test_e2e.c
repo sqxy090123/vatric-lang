@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/wait.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 static int g_failures = 0;
@@ -170,6 +171,167 @@ static void ir_parallel_marker_check(const char *vatricc, const char *fixtures) 
     free(ir);
 }
 
+/* Read a whole file into a malloc'd NUL-terminated string (NULL on error). */
+static char *read_whole(const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return NULL; }
+    long sz = ftell(f);
+    if (sz < 0 || fseek(f, 0, SEEK_SET) != 0) { fclose(f); return NULL; }
+    char *b = malloc((size_t)sz + 1);
+    if (!b) { fclose(f); return NULL; }
+    size_t n = fread(b, 1, (size_t)sz, f);
+    fclose(f);
+    b[n] = '\0';
+    return b;
+}
+
+/* Task 6: --emit-cuda must generate a .cu file (__global__ + thread-index
+ * mapping + boundary check) and a host skeleton (cudaMalloc/cudaMemcpy/
+ * <<<>>>/cudaDeviceSynchronize/cudaFree). No GPU is needed; we only verify
+ * the generated source. */
+static void cuda_emit_check(const char *vatricc, const char *fixtures,
+                            const char *tmp_dir) {
+    /* vector add */
+    {
+        char src[2048], prefix[2048], cu[4096], host[4096];
+        snprintf(src, sizeof(src), "%s/cuda_vec_add.vatr", fixtures);
+        snprintf(prefix, sizeof(prefix), "%s/cu_va", tmp_dir);
+        snprintf(cu, sizeof(cu), "%s.cu", prefix);
+        snprintf(host, sizeof(host), "%s_host.c", prefix);
+        const char *args[] = {vatricc, src, "--emit-cuda", "-o", prefix, NULL};
+        CHECK_EQ(run_cmd(args, 1), 0);
+        char *c = read_whole(cu), *h = read_whole(host);
+        CHECK(c && strstr(c, "__global__ void vec_add"));
+        CHECK(c && strstr(c, "blockIdx.x"));
+        CHECK(c && strstr(c, "threadIdx.x"));
+        CHECK(c && strstr(c, "if (i < (n))"));
+        CHECK(c && strstr(c, "b[i] = (a[i] * 2.0)"));
+        CHECK(h && strstr(h, "cudaMalloc"));
+        CHECK(h && strstr(h, "cudaMemcpy"));
+        CHECK(h && strstr(h, "cudaMemcpyHostToDevice"));
+        CHECK(h && strstr(h, "vec_add<<<grid, block>>>"));
+        CHECK(h && strstr(h, "cudaDeviceSynchronize"));
+        CHECK(h && strstr(h, "cudaMemcpyDeviceToHost"));
+        CHECK(h && strstr(h, "cudaFree"));
+        free(c);
+        free(h);
+    }
+    /* vector scale */
+    {
+        char src[2048], prefix[2048], cu[4096], host[4096];
+        snprintf(src, sizeof(src), "%s/cuda_vec_scale.vatr", fixtures);
+        snprintf(prefix, sizeof(prefix), "%s/cu_vs", tmp_dir);
+        snprintf(cu, sizeof(cu), "%s.cu", prefix);
+        snprintf(host, sizeof(host), "%s_host.c", prefix);
+        const char *args[] = {vatricc, src, "--emit-cuda", "-o", prefix, NULL};
+        CHECK_EQ(run_cmd(args, 1), 0);
+        char *c = read_whole(cu), *h = read_whole(host);
+        CHECK(c && strstr(c, "__global__ void vec_scale"));
+        CHECK(c && strstr(c, "dst[i] = (src[i] * s)"));
+        CHECK(h && strstr(h, "vec_scale<<<grid, block>>>"));
+        CHECK(h && strstr(h, "cudaMalloc((void**)&d_src"));
+        CHECK(h && strstr(h, "cudaMalloc((void**)&d_dst"));
+        CHECK(h && strstr(h, "cudaMemcpy(dst, d_dst"));
+        free(c);
+        free(h);
+    }
+}
+
+/* Syntax-check generated CUDA/host source with a host C++ compiler and a
+ * minimal cuda_runtime shim (no GPU/nvcc needed). The kernel launch
+ * `<<<grid, block>>>` is the only CUDA-only construct in the host file; it is
+ * elided so a plain g++ can validate the surrounding C syntax. */
+/* Elide the CUDA launch `<<<grid, block>>>` so a plain C++ compiler can
+ * syntax-check the host skeleton. Returns a malloc'd transformed copy. */
+static char *elide_cuda_launch(const char *src) {
+    static const char *needle = "<<<grid, block>>>";
+    size_t nl = strlen(needle);
+    size_t len = strlen(src);
+    char *out = malloc(len + 1);
+    if (!out) return NULL;
+    size_t o = 0;
+    for (size_t i = 0; i < len;) {
+        if (i + nl <= len && memcmp(src + i, needle, nl) == 0) {
+            i += nl; /* skip */
+            continue;
+        }
+        out[o++] = src[i++];
+    }
+    out[o] = '\0';
+    return out;
+}
+
+static void cuda_syntax_check(const char *vatricc, const char *fixtures,
+                              const char *tmp_dir) {
+    char shimdir[2048], shim[4096];
+    snprintf(shimdir, sizeof(shimdir), "%s/cuda_shim", tmp_dir);
+    snprintf(shim, sizeof(shim), "%s/cuda_runtime.h", shimdir);
+    mkdir(shimdir, 0755);
+    FILE *f = fopen(shim, "wb");
+    CHECK(f != NULL);
+    if (f) {
+        fputs("#ifndef SHIM_CUDA_RUNTIME_H\n"
+              "#define SHIM_CUDA_RUNTIME_H\n"
+              "#include <stddef.h>\n"
+              "#define __global__\n"
+              "#define __host__\n"
+              "#define __device__\n"
+              "typedef struct { unsigned int x, y, z; } dim3;\n"
+              "static dim3 blockIdx, blockDim, threadIdx;\n"
+              "typedef int cudaError_t;\n"
+              "typedef enum { cudaMemcpyHostToDevice = 0,\n"
+              "               cudaMemcpyDeviceToHost = 1 } cudaMemcpyKind;\n"
+              "static inline cudaError_t cudaMalloc(void **p, size_t s) "
+              "{ (void)s; *p = 0; return 0; }\n"
+              "static inline cudaError_t cudaFree(void *p) { (void)p; return 0; }\n"
+              "static inline cudaError_t cudaMemcpy(void *d, const void *s,\n"
+              "    size_t n, cudaMemcpyKind k) "
+              "{ (void)d; (void)s; (void)n; (void)k; return 0; }\n"
+              "static inline cudaError_t cudaDeviceSynchronize(void) "
+              "{ return 0; }\n"
+              "#endif\n", f);
+        fclose(f);
+    }
+
+    /* vector add: syntax-check both generated files */
+    {
+        char src[2048], prefix[2048], cu[4096], host[4096];
+        snprintf(src, sizeof(src), "%s/cuda_vec_add.vatr", fixtures);
+        snprintf(prefix, sizeof(prefix), "%s/cu_va2", tmp_dir);
+        snprintf(cu, sizeof(cu), "%s.cu", prefix);
+        snprintf(host, sizeof(host), "%s_host.c", prefix);
+        const char *args[] = {vatricc, src, "--emit-cuda", "-o", prefix, NULL};
+        CHECK_EQ(run_cmd(args, 1), 0);
+
+        /* kernel: g++ -fsyntax-only with the shim (absolute path for execv) */
+        const char *cc[] = {"/usr/bin/g++", "-fsyntax-only", "-I", shimdir,
+                            cu, NULL};
+        CHECK_EQ(run_cmd(cc, 1), 0);
+
+        /* host: elide launch, then syntax-check */
+        char *hc = read_whole(host);
+        CHECK(hc != NULL);
+        if (hc) {
+            char *tr = elide_cuda_launch(hc);
+            CHECK(tr != NULL);
+            char host_cpp[4096];
+            snprintf(host_cpp, sizeof(host_cpp), "%s_host.cpp", prefix);
+            FILE *w = fopen(host_cpp, "wb");
+            CHECK(w != NULL);
+            if (w) {
+                fputs(tr ? tr : hc, w);
+                fclose(w);
+            }
+            const char *cc2[] = {"/usr/bin/g++", "-fsyntax-only", "-I",
+                                 shimdir, host_cpp, NULL};
+            CHECK_EQ(run_cmd(cc2, 1), 0);
+            free(tr);
+            free(hc);
+        }
+    }
+}
+
 /* Task B perf smoke test: compile pf_perf.vatr to an object, link the C
  * driver that allocates 10M elements and compares parallel_fill against a
  * serial baseline (correctness + multicore speedup). */
@@ -226,6 +388,10 @@ int main(int argc, char **argv) {
     expect_run(vatricc, fixtures, "pf_start", tmp_dir, 0);
     expect_run(vatricc, fixtures, "spawn_sync", tmp_dir, 0);
     parallel_perf_check(vatricc, fixtures, tmp_dir);
+
+    /* task 6: --emit-cuda generates CUDA + host skeleton (no GPU needed) */
+    cuda_emit_check(vatricc, fixtures, tmp_dir);
+    cuda_syntax_check(vatricc, fixtures, tmp_dir);
 
     /* negative: non-integer parallel_for range must not compile */
     expect_compile_fail(vatricc, fixtures, "pf_neg_float", tmp_dir);

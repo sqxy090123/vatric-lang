@@ -1,0 +1,5 @@
+public kernel vec_add(float* a, float* b, int n) {
+    parallel_for i in 0..n { b[i] = a[i] * 2.0; }
+}
+
+void main() { }

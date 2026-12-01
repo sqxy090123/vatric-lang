@@ -144,6 +144,44 @@ static void test_kernel(void) {
     VatrNode *p = k->u.kernel.params.items[0];
     CHECK_EQ(p->u.param.type->kind, VATR_NODE_TYPE_PTR);
     check_type_ident(p->u.param.type->u.type_ptr.pointee, "u64");
+    CHECK_EQ(k->u.kernel.access, VATR_ACCESS_PUBLIC);
+    CHECK_EQ(c.par.error_count, 0);
+    pctx_free(&c);
+}
+
+static void test_kernel_access(void) {
+    PCtx c = parse_str("public kernel vec_add(float* a, float* b, int n) {}");
+    VatrNode *k = item(&c, 0);
+    CHECK_EQ(k->kind, VATR_NODE_KERNEL);
+    CHECK_EQ(k->u.kernel.access, VATR_ACCESS_PUBLIC);
+    check_lexeme(&k->u.kernel.name, "vec_add");
+    CHECK_EQ(k->u.kernel.params.count, 3);
+    /* postfix pointer `float*` must be parsed as a pointer type */
+    CHECK_EQ(k->u.kernel.params.items[0]->u.param.type->kind,
+             VATR_NODE_TYPE_PTR);
+    check_type_ident(k->u.kernel.params.items[0]->u.param.type->u.type_ptr
+                         .pointee,
+                     "float");
+    CHECK_EQ(k->u.kernel.params.items[1]->u.param.type->kind,
+             VATR_NODE_TYPE_PTR);
+    check_type_ident(k->u.kernel.params.items[1]->u.param.type->u.type_ptr
+                         .pointee,
+                     "float");
+    CHECK_EQ(c.par.error_count, 0);
+    pctx_free(&c);
+}
+
+static void test_postfix_ptr_func_param(void) {
+    /* `float*` (postfix) is accepted in ordinary functions too */
+    PCtx c = parse_str("void f(float* p) { }");
+    VatrNode *f = item(&c, 0);
+    CHECK_EQ(f->kind, VATR_NODE_FUNC);
+    CHECK_EQ(f->u.func.params.count, 1);
+    CHECK_EQ(f->u.func.params.items[0]->u.param.type->kind,
+             VATR_NODE_TYPE_PTR);
+    check_type_ident(f->u.func.params.items[0]->u.param.type->u.type_ptr
+                         .pointee,
+                     "float");
     CHECK_EQ(c.par.error_count, 0);
     pctx_free(&c);
 }
@@ -557,6 +595,8 @@ int main(void) {
         test_func_private,
         test_func_params_types,
         test_kernel,
+        test_kernel_access,
+        test_postfix_ptr_func_param,
         test_struct_layout_full,
         test_struct_layout_align_only,
         test_struct_layout_pack_only,

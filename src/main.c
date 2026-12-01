@@ -2,6 +2,7 @@
 #include "vatr_arena.h"
 #include "vatr_ast.h"
 #include "vatr_codegen.h"
+#include "vatr_cuda.h"
 #include "vatr_error.h"
 #include "vatr_hir.h"
 #include "vatr_lexer.h"
@@ -25,6 +26,8 @@ static void print_usage(const char *prog) {
                     "compile to object file\n", prog);
     fprintf(stderr, "       %s <file.vatr> -emit-llvm             "
                     "print LLVM IR\n", prog);
+    fprintf(stderr, "       %s <file.vatr> --emit-cuda [-o <prefix>] "
+                    "generate CUDA + host skeleton\n", prog);
     fprintf(stderr, "       %s <file.vatr> [-emit-obj|-o <output>] "
                     "[--relax-types]  (enable implicit widening)\n", prog);
 }
@@ -93,6 +96,7 @@ static int link_with_cc(const char *obj_path, const char *out_path) {
 /* Compile a parsed program to an object or executable. */
 static int compile(const char *path, const char *src, size_t len,
                    const char *out_path, int emit_object, int relax_types) {
+    (void)path;
     VatrArena *arena = vatr_arena_create(0);
     int rc = 1;
 
@@ -157,7 +161,88 @@ done:
     return rc;
 }
 
+/* Write `buf` of `len` bytes to `path`. Returns 0 on success. */
+static int write_whole_file(const char *path, const char *buf, size_t len) {
+    FILE *f = fopen(path, "wb");
+    if (!f) return 1;
+    size_t n = fwrite(buf, 1, len, f);
+    int ok = (n == len) && (fclose(f) == 0);
+    return ok ? 0 : 1;
+}
+
+/* Derive a file prefix from an input path by stripping the extension. */
+static void derive_prefix(const char *in_path, char *out, size_t cap) {
+    const char *dot = strrchr(in_path, '.');
+    size_t n = dot ? (size_t)(dot - in_path) : strlen(in_path);
+    if (n >= cap) n = cap - 1;
+    memcpy(out, in_path, n);
+    out[n] = '\0';
+}
+
+/* Emit CUDA + host skeleton source files from a parsed program. */
+static int emit_cuda_files(const char *src, size_t len, const char *prefix,
+                           int relax_types) {
+    VatrArena *arena = vatr_arena_create(0);
+    int rc = 1;
+
+    VatrLexResult lex = vatr_lex(src, len, arena);
+    for (size_t i = 0; i < lex.error_count; ++i) print_error(&lex.errors[i]);
+    if (lex.error_count > 0) goto done;
+
+    VatrParseResult par = vatr_parse(lex.tokens, lex.token_count, arena);
+    for (size_t i = 0; i < par.error_count; ++i) print_error(&par.errors[i]);
+    if (par.error_count > 0 || !par.program) goto done;
+
+    VatrTypeOptions topts;
+    memset(&topts, 0, sizeof(topts));
+    topts.relax_types = relax_types;
+    VatrTypeResult tr = vatr_typecheck(par.program, arena, &topts);
+    for (size_t i = 0; i < tr.error_count; ++i) print_error(&tr.errors[i]);
+    for (size_t i = 0; i < tr.warning_count; ++i) print_error(&tr.warnings[i]);
+    if (tr.error_count > 0) goto done;
+
+    VatrCudaResult res;
+    VatrError cerr;
+    if (vatr_cuda_emit(par.program, arena, &res, &cerr) != 0) {
+        print_error(&cerr);
+        goto done;
+    }
+
+    char cu_path[2048], host_path[2048];
+    snprintf(cu_path, sizeof(cu_path), "%s.cu", prefix);
+    snprintf(host_path, sizeof(host_path), "%s_host.c", prefix);
+    if (write_whole_file(cu_path, res.cu_source, strlen(res.cu_source)) != 0) {
+        VatrError e;
+        vatr_error_set(&e, VATR_ERR_IO_OPEN_FAILED, 0, 0,
+                       "cannot write '%s'", cu_path);
+        print_error(&e);
+        free(res.cu_source);
+        free(res.host_source);
+        goto done;
+    }
+    if (write_whole_file(host_path, res.host_source,
+                         strlen(res.host_source)) != 0) {
+        VatrError e;
+        vatr_error_set(&e, VATR_ERR_IO_OPEN_FAILED, 0, 0,
+                       "cannot write '%s'", host_path);
+        print_error(&e);
+        free(res.cu_source);
+        free(res.host_source);
+        goto done;
+    }
+    fprintf(stderr, "wrote %s (%zu kernel%s)\n", cu_path, res.kernel_count,
+            res.kernel_count == 1 ? "" : "s");
+    fprintf(stderr, "wrote %s\n", host_path);
+    free(res.cu_source);
+    free(res.host_source);
+    rc = 0;
+done:
+    vatr_arena_destroy(arena);
+    return rc;
+}
+
 static int dump_layout(const char *path, const char *src, size_t len) {
+    (void)path;
     VatrArena *arena = vatr_arena_create(0);
     int had_errors = 0;
     VatrLexResult lex = vatr_lex(src, len, arena);
@@ -238,10 +323,10 @@ int main(int argc, char **argv) {
         return rc;
     }
 
-    /* compile mode: <input> [-emit-obj|-emit-llvm] [-o output] */
+    /* compile mode: <input> [-emit-obj|-emit-llvm|--emit-cuda] [-o output] */
     const char *path = mode;
     const char *out_path = NULL;
-    int emit_object = 0, emit_ir = 0, relax_types = 0;
+    int emit_object = 0, emit_ir = 0, emit_cuda = 0, relax_types = 0;
     for (int i = 2; i < argc; ++i) {
         if (strcmp(argv[i], "-o") == 0 && i + 1 < argc) {
             out_path = argv[++i];
@@ -249,6 +334,8 @@ int main(int argc, char **argv) {
             emit_object = 1;
         } else if (strcmp(argv[i], "-emit-llvm") == 0) {
             emit_ir = 1;
+        } else if (strcmp(argv[i], "--emit-cuda") == 0) {
+            emit_cuda = 1;
         } else if (strcmp(argv[i], "--relax-types") == 0) {
             relax_types = 1;
         } else {
@@ -295,6 +382,27 @@ int main(int argc, char **argv) {
             }
         }
         vatr_arena_destroy(arena);
+        free(src);
+        return rc;
+    }
+
+    if (emit_cuda) {
+        size_t len = 0;
+        char *src = read_whole_file(path, &len);
+        if (!src) {
+            VatrError e;
+            vatr_error_set(&e, VATR_ERR_IO_OPEN_FAILED, 0, 0,
+                           "cannot open file '%s'", path);
+            print_error(&e);
+            return 1;
+        }
+        char prefix[1024];
+        if (out_path) {
+            snprintf(prefix, sizeof(prefix), "%s", out_path);
+        } else {
+            derive_prefix(path, prefix, sizeof(prefix));
+        }
+        int rc = emit_cuda_files(src, len, prefix, relax_types);
         free(src);
         return rc;
     }

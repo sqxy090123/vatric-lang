@@ -31,6 +31,7 @@ add_library(vatric_core STATIC
     src/typecheck/vatr_type.c
     src/ir/vatr_hir.c
     src/backend/vatr_codegen.c
+    src/backend/vatr_cuda.c
 )
 target_include_directories(vatric_core PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include ${LLVM_INCLUDE_DIR})

@@ -1,0 +1,126 @@
+# Vatric
+
+挖矿负载自举语言 Vatric：一个从词法/语法/类型检查到 LLVM 后端（C11、LLVM-C API）的完整编译器。
+
+## 构建
+
+依赖：`llvm-config-14`（头文件 `/usr/lib/llvm-14/include`、库 `-lLLVM-14`）、C11、CMake。
+
+```bash
+cmake -S . -B build
+cmake --build build
+ctest --test-dir build   # 运行全部测试
+```
+
+## 命令行用法
+
+```
+vatricc <file.vatr> -o <output>            # 编译为可执行文件
+vatricc <file.vatr> -emit-obj -o <output>  # 编译为对象文件
+vatricc <file.vatr> -emit-llvm             # 打印 LLVM IR
+vatricc <file.vatr> --emit-cuda            # 生成 CUDA 代码（GPU 骨架，见下）
+vatricc <file.vatr> --dump-tokens          # 打印 token 流
+vatricc <file.vatr> --dump-ast             # 打印 AST
+vatricc <file.vatr> --dump-layout          # 打印 struct 布局
+```
+
+### `--relax-types`
+
+默认（严格模式）下类型检查只允许**字面量**的上下文推导（如 `u64 x = 0;`、`return 0;`），
+并严格禁止一切隐式窄化（大转小报错，两种模式都报错）。
+
+启用 `--relax-types` 后额外放行**非字面量**的隐式加宽（例如把 `i32` 变量赋值给 `u64`），
+编译期插入 `SExt`/`ZExt` 扩展指令。无论哪种模式，隐式窄化一律报错。
+
+```
+# strict: 报错（i32 变量不能隐式赋给 u64）
+i32 x = 5; u64 y = x;
+
+# relax: 通过，y 被扩展为 u64
+vatricc file.vatr --relax-types -o exe
+```
+
+## 语法概览
+
+源文件后缀为 `.vatr`。
+
+### 类型
+
+- 基础类型：`i8/i16/i32/i64`、`u8/u16/u32/u64`、`f32/f64`、`bool`、`void`
+- 别名：`int` → `i32`、`float` → `f32`
+- 指针：前缀写法 `*i64 p`（非后缀）
+- 数组：`[i64; 100] arr;`（非 `i64 arr[100]`）
+- 复合：`struct S layout(align=8) { public u64 a; }`
+
+### 变量
+
+```
+i64 a = 10;          # 显式类型
+var b = 20;          # 类型推断（默认 i32）
+const float PI = 3.14;
+```
+
+`var` 必须有初始化器；`const` 绑定不可变（等价于 `is_mut = !is_const`）。
+
+### 函数
+
+```
+[public/private] ret_type name(param_type param_name) { ... }
+```
+
+- `void main() { ... }` / `i32 main() { ... }` 为入口
+- 顶层函数可带 `public`/`private`（访问控制仅解析并记录，不强制）
+
+### 控制流
+
+- `if (cond) { } else { }` / `while (cond) { }` —— 条件必须加圆括号，块体必须加花括号
+
+### 并行原语（CPU，pthread）
+
+- `parallel_for i in 0..N { ... }` —— 降级为 M 个 pthread（M = clamp(CPU 核数, 1, 16)，按 N 封顶），
+  每线程处理连续 chunk，主线程 join。循环变量默认为 `i64`（字面量边界时），可累加进 `i64` 标量。
+- `spawn call_expr` —— 创建 pthread，返回不透明 `i64` handle
+- `sync handle` —— 调 `pthread_join` 等待 handle 对应线程结束
+
+示例：
+
+```
+i64 work(i64 x) { return x * 2; }
+
+i32 main() {
+    [i64; 100] arr;
+    parallel_for k in 0..100 { arr[k] = k; }   # 并行填充，每个线程写不同位置
+
+    i64 h = spawn work(21);   # 创建线程，h 是 handle
+    sync h;                    # 等待
+    return 0;
+}
+```
+
+> 注意：`parallel_for` 体内若写同一共享标量（如 `t = t + k`）会数据竞争，应让各线程写**不相交**位置。
+
+## GPU 支持（骨架）
+
+`--emit-cuda` 识别顶层 `kernel` 定义，不做 LLVM IR 代码生成，而是：
+
+1. 生成一个 `.cu` 文件，内含对应的 `__global__` 函数，把 `parallel_for` 映射为 CUDA 线程索引：
+   `int i = blockIdx.x * blockDim.x + threadIdx.x;` 配合边界检查 `if (i < n)`。
+2. 生成 host 端 C 调用骨架：`cudaMalloc`、`cudaMemcpy(H2D)`、`<<<grid, block>>>` 启动、
+   `cudaDeviceSynchronize`、`cudaMemcpy(D2H)`、`cudaFree`。
+
+当前仅做**代码生成骨架**，不负责运行时的 GPU 调度优化，也不依赖本机 GPU（测试环境无 GPU 时只需校验生成的代码语法）。
+
+示例：
+
+```
+public kernel vec_add(float* a, float* b, int n) {
+    parallel_for i in 0..n { b[i] = a[i] * 2.0; }
+}
+```
+
+## 测试
+
+- `tests/test_lexer.c`、`tests/test_parser.c`、`tests/test_typecheck.c`：单元测试
+- `tests/test_e2e.c`：端到端（编译 + 运行 fixture，含 `--relax-types`、`--emit-cuda`、并行原语、性能冒烟）
+
+运行：`ctest --test-dir build`

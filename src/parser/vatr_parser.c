@@ -495,22 +495,23 @@ static VatrNode *parse_expr(Parser *p) { return parse_assign(p); }
 
 static VatrNode *parse_type(Parser *p) {
     const VatrToken *t = cur(p);
+    VatrNode *n = NULL;
     switch (cur_kind(p)) {
     case VATR_TOK_STAR: {
         advance(p);
-        VatrNode *n = new_node(p, VATR_NODE_TYPE_PTR, t);
+        n = new_node(p, VATR_NODE_TYPE_PTR, t);
         n->u.type_ptr.pointee = parse_type(p);
-        return n;
+        break;
     }
     case VATR_TOK_LBRACKET: {
         advance(p);
-        VatrNode *n = new_node(p, VATR_NODE_TYPE_ARRAY, t);
+        n = new_node(p, VATR_NODE_TYPE_ARRAY, t);
         n->u.type_array.elem = parse_type(p);
         n->u.type_array.size = NULL;
         expect(p, VATR_TOK_SEMI);
         n->u.type_array.size = parse_expr(p);
         expect(p, VATR_TOK_RBRACKET);
-        return n;
+        break;
     }
     case VATR_TOK_KW_VOID:
     case VATR_TOK_KW_INT:
@@ -520,15 +521,26 @@ static VatrNode *parse_type(Parser *p) {
          * stored as TYPE_IDENT so the type resolver maps the lexeme. */
         VatrToken id = *cur(p);
         advance(p);
-        VatrNode *n = new_node(p, VATR_NODE_TYPE_IDENT, &id);
+        n = new_node(p, VATR_NODE_TYPE_IDENT, &id);
         n->u.type_ident.name = id;
-        return n;
+        break;
     }
     default:
         parse_error(p, t, "type");
         synchronize(p);
         return NULL;
     }
+    /* Postfix pointer: `float* x` / `float** x`. Consume any trailing `*`
+     * so the C-style spelling from kernel signatures is accepted in addition
+     * to the prefix spelling `*float x`. */
+    while (check(p, VATR_TOK_STAR)) {
+        const VatrToken *pt = cur(p);
+        advance(p);
+        VatrNode *ptr = new_node(p, VATR_NODE_TYPE_PTR, pt);
+        ptr->u.type_ptr.pointee = n;
+        n = ptr;
+    }
+    return n;
 }
 
 /* --- parameters ------------------------------------------------------- */
@@ -824,11 +836,15 @@ static VatrNode *parse_func(Parser *p) {
 }
 
 static VatrNode *parse_kernel(Parser *p) {
+    VatrAccess access = VATR_ACCESS_PUBLIC;
+    if (check(p, VATR_TOK_KW_PUBLIC)) { advance(p); }
+    else if (check(p, VATR_TOK_KW_PRIVATE)) { access = VATR_ACCESS_PRIVATE; advance(p); }
     const VatrToken *t = expect(p, VATR_TOK_KW_KERNEL);
     if (!t) return NULL;
     const VatrToken *name = expect(p, VATR_TOK_IDENTIFIER);
     VatrNode *n = new_node(p, VATR_NODE_KERNEL, t);
     n->u.kernel.name = name ? *name : (VatrToken){0};
+    n->u.kernel.access = access;
     n->u.kernel.body = NULL;
     if (!expect(p, VATR_TOK_LPAREN)) return n;
     parse_params(p, &n->u.kernel.params);
@@ -841,6 +857,10 @@ static VatrNode *parse_item(Parser *p) {
     switch (cur_kind(p)) {
     case VATR_TOK_KW_STRUCT: return parse_struct(p);
     case VATR_TOK_KW_KERNEL: return parse_kernel(p);
+    case VATR_TOK_KW_PUBLIC:
+    case VATR_TOK_KW_PRIVATE:
+        if (peek_kind(p, 1) == VATR_TOK_KW_KERNEL) return parse_kernel(p);
+        return parse_func(p);
     default:
         /* Anything else at top level is a function declaration. */
         return parse_func(p);
