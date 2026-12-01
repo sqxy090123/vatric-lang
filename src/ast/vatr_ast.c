@@ -10,6 +10,7 @@ const char *vatr_node_kind_name(VatrNodeKind kind) {
     case VATR_NODE_KERNEL: return "kernel";
     case VATR_NODE_STRUCT: return "struct";
     case VATR_NODE_ENUM_DECL: return "enum";
+    case VATR_NODE_USE: return "use";
     case VATR_NODE_LET: return "let";
     case VATR_NODE_IF: return "if";
     case VATR_NODE_WHILE: return "while";
@@ -36,6 +37,7 @@ const char *vatr_node_kind_name(VatrNodeKind kind) {
     case VATR_NODE_UNARY: return "unary";
     case VATR_NODE_CALL: return "call";
     case VATR_NODE_ENUM_CTOR: return "enum_ctor";
+    case VATR_NODE_SCOPED_REF: return "scoped_ref";
     case VATR_NODE_FIELD: return "field_access";
     case VATR_NODE_INDEX: return "index";
     case VATR_NODE_SPAWN: return "spawn";
@@ -185,6 +187,15 @@ static void dump_node(FILE *out, const VatrNode *n, int depth) {
             dump_list(out, &v->u.enum_variant.payloads, depth + 2);
         }
         break;
+    case VATR_NODE_USE:
+        fputs(n->u.use.is_builtin ? "use_builtin " : "use ", out);
+        dump_lexeme(out, &n->u.use.path);
+        if (n->u.use.alias.length > 0) {
+            fputs(" as ", out);
+            dump_lexeme(out, &n->u.use.alias);
+        }
+        fputc('\n', out);
+        break;
     case VATR_NODE_LET:
         fputs(n->u.let.is_const ? "const " : "var ", out);
         dump_lexeme(out, &n->u.let.name);
@@ -319,6 +330,17 @@ static void dump_node(FILE *out, const VatrNode *n, int depth) {
         dump_lexeme(out, &n->u.enum_ctor.variant_name);
         fputc('\n', out);
         dump_list(out, &n->u.enum_ctor.args, depth + 1);
+        break;
+    case VATR_NODE_SCOPED_REF:
+        fputs("scoped_ref ", out);
+        for (size_t i = 0; i < n->u.scoped_ref.prefix.count; i++) {
+            dump_lexeme(out, &n->u.scoped_ref.prefix.items[i]->u.ident.name);
+            fputs("::", out);
+        }
+        dump_lexeme(out, &n->u.scoped_ref.name);
+        if (n->u.scoped_ref.has_args) fputs("(...)", out);
+        fputc('\n', out);
+        dump_list(out, &n->u.scoped_ref.args, depth + 1);
         break;
     case VATR_NODE_FIELD:
         fprintf(out, "field_access %s\n", n->u.field.via_arrow ? "->" : ".");

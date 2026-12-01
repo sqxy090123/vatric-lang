@@ -1,0 +1,31 @@
+/* Anti-cheat: nested control flow (match > while > if) so the AST dump must
+ * show strictly increasing indentation (0/2/4) for the nested blocks. */
+
+enum Kind { A, B, C }
+
+i64 main() {
+    i64 i = 0;
+    i64 acc = 0;
+    match (Kind::A) {
+        Kind::A => {
+            while (i < 3) {
+                if (i == 1) {
+                    acc = acc + 7;
+                } else {
+                    acc = acc + 1;
+                }
+                i = i + 1;
+            }
+        }
+        Kind::B => {
+            acc = 0;
+        }
+        Kind::C => {
+            acc = 0;
+        }
+        _ => {
+            acc = 0;
+        }
+    }
+    return acc;
+}

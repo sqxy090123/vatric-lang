@@ -33,6 +33,7 @@ struct TypeChecker {
     size_t func_count;
     size_t func_cap;
 
+    const VatrModuleRegistry *modules; /* `use` imports; NULL for one file */
     int relax_types; /* --relax-types: allow implicit non-literal widening */
 };
 
@@ -226,6 +227,65 @@ static VatrFuncSig *find_func(TC *tc, const VatrToken *name) {
     return NULL;
 }
 
+/* --- module registry lookups ------------------------------------------- */
+
+/* Look up an imported module entry by its `as` alias. */
+static const VatrModuleEntry *find_module(TC *tc, const VatrToken *alias) {
+    if (!tc->modules) return NULL;
+    for (size_t i = 0; i < tc->modules->count; i++) {
+        if (tok_eq(&tc->modules->entries[i].alias, alias))
+            return &tc->modules->entries[i];
+    }
+    return NULL;
+}
+
+static int module_has(const VatrToken *arr, size_t n, const VatrToken *name) {
+    for (size_t i = 0; i < n; i++) if (tok_eq(&arr[i], name)) return 1;
+    return 0;
+}
+
+static int module_exports_func(const VatrModuleEntry *m, const VatrToken *n) {
+    return module_has(m->exports.funcs, m->exports.n_funcs, n);
+}
+static int module_exports_enum(const VatrModuleEntry *m, const VatrToken *n) {
+    return module_has(m->exports.enums, m->exports.n_enums, n);
+}
+static int module_exports_struct(const VatrModuleEntry *m, const VatrToken *n) {
+    return module_has(m->exports.structs, m->exports.n_structs, n);
+}
+
+/* Build the mangled token `m->prefix + name` (arena-allocated). */
+static VatrToken mangle_tok(TC *tc, const VatrModuleEntry *m,
+                            const VatrToken *name) {
+    size_t pl = strlen(m->prefix), nl = name->length;
+    char *buf = (char *)vatr_arena_alloc(tc->arena, pl + nl + 1);
+    if (!buf) return *name;
+    memcpy(buf, m->prefix, pl);
+    memcpy(buf + pl, name->start, nl);
+    buf[pl + nl] = '\0';
+    VatrToken t = *name;
+    t.start = buf;
+    t.length = (uint32_t)(pl + nl);
+    t.str_value = NULL;
+    t.str_length = 0;
+    return t;
+}
+
+/* Find a struct/enum type exported by a module, or NULL. */
+static VatrType *module_type(TC *tc, const VatrModuleEntry *m,
+                             const VatrToken *name) {
+    VatrToken mangled = mangle_tok(tc, m, name);
+    if (module_exports_struct(m, name)) {
+        VatrStructDef *sd = find_struct(tc, &mangled);
+        if (sd) return sd->self_type;
+    }
+    if (module_exports_enum(m, name)) {
+        VatrEnumDef *ed = find_enum(tc, &mangled);
+        if (ed) return ed->self_type;
+    }
+    return NULL;
+}
+
 static VatrType *resolve_type(TC *tc, const VatrNode *node);
 
 /* Resolve a primitive type name, or NULL if it is not a primitive. */
@@ -277,6 +337,30 @@ static VatrType *resolve_type(TC *tc, const VatrNode *node) {
         t->elem = elem;
         t->array_len = (size_t)len;
         if (elem) t->size = elem->size * (size_t)len;
+        return t;
+    }
+    case VATR_NODE_SCOPED_REF: {
+        /* `module::TypeName` -- a struct/enum type imported from a module. */
+        const VatrNodeList *pre = &node->u.scoped_ref.prefix;
+        if (pre->count != 1) {
+            type_error(tc, node, "invalid scoped type reference");
+            return mk_type(tc, VATR_TYPE_INVALID, 0, 1);
+        }
+        const VatrToken *mod = &pre->items[0]->u.ident.name;
+        const VatrToken *name = &node->u.scoped_ref.name;
+        const VatrModuleEntry *m = find_module(tc, mod);
+        if (!m) {
+            type_error(tc, node, "unknown module '%.*s'",
+                       (int)mod->length, mod->start);
+            return mk_type(tc, VATR_TYPE_INVALID, 0, 1);
+        }
+        VatrType *t = module_type(tc, m, name);
+        if (!t) {
+            type_error(tc, node, "module '%.*s' has no exported type '%.*s'",
+                       (int)mod->length, mod->start,
+                       (int)name->length, name->start);
+            return mk_type(tc, VATR_TYPE_INVALID, 0, 1);
+        }
         return t;
     }
     default:
@@ -936,6 +1020,89 @@ static VatrType *check_enum_ctor(TC *tc, Scope *scope, const VatrNode *node) {
     return edef->self_type;
 }
 
+/* Resolve a parser-produced `a::b[::c...][(args)]` reference. The parser cannot
+ * tell enum constructors (`TokenKind::INT(5)`), module calls
+ * (`mem::arena_alloc(x)`) and module-qualified constructors
+ * (`types::Color::Red`) apart, so this pass decides and rewrites the node into
+ * either an enum constructor (VATR_NODE_ENUM_CTOR) or a plain call to a
+ * mangled identifier (VATR_NODE_CALL) that the backends already handle. */
+static VatrType *check_scoped_ref(TC *tc, Scope *scope, const VatrNode *node) {
+    VatrNode *n = (VatrNode *)node;
+    const VatrNodeList *pre = &n->u.scoped_ref.prefix;
+    const VatrToken name_tok = n->u.scoped_ref.name;
+    const VatrNodeList args_tok = n->u.scoped_ref.args;
+    const int has_args = n->u.scoped_ref.has_args;
+    VatrToken p0_tok = {0};
+    VatrToken p1_tok = {0};
+    if (pre->count >= 1) p0_tok = pre->items[0]->u.ident.name;
+    if (pre->count >= 2) p1_tok = pre->items[1]->u.ident.name;
+
+    /* Plain enum constructor: `EnumName::Variant[(args)]` where the single
+     * prefix is a locally-known enum type. */
+    if (pre->count == 1) {
+        if (find_enum(tc, &p0_tok)) {
+            n->kind = VATR_NODE_ENUM_CTOR;
+            n->u.enum_ctor.enum_name = p0_tok;
+            n->u.enum_ctor.variant_name = name_tok;
+            n->u.enum_ctor.args = args_tok;
+            return check_enum_ctor(tc, scope, n);
+        }
+        const VatrModuleEntry *m = find_module(tc, &p0_tok);
+        if (m) {
+            if (has_args) {
+                /* module function call: `module::fn(args)` */
+                if (!module_exports_func(m, &name_tok)) {
+                    type_error(tc, node,
+                               "module '%.*s' has no function '%.*s'",
+                               (int)p0_tok.length, p0_tok.start,
+                               (int)name_tok.length, name_tok.start);
+                    for (size_t i = 0; i < args_tok.count; i++)
+                        (void)check_expr(tc, scope, args_tok.items[i]);
+                    return type_of_primitive(tc, VATR_TYPE_INVALID, 0);
+                }
+                VatrToken mangled = mangle_tok(tc, m, &name_tok);
+                VatrNode *callee = vatr_node_new(tc->arena, VATR_NODE_IDENT,
+                                                 node->line, node->col);
+                callee->u.ident.name = mangled;
+                n->kind = VATR_NODE_CALL;
+                n->u.call.callee = callee;
+                n->u.call.args = args_tok;
+                return check_call(tc, scope, n);
+            }
+            /* no args: a bare module type reference is not a value here */
+            type_error(tc, node,
+                       "'%.*s::%.*s' is a type, not a value",
+                       (int)p0_tok.length, p0_tok.start,
+                       (int)name_tok.length, name_tok.start);
+            return type_of_primitive(tc, VATR_TYPE_INVALID, 0);
+        }
+        type_error(tc, node, "unknown scoped name '%.*s'",
+                   (int)p0_tok.length, p0_tok.start);
+        return type_of_primitive(tc, VATR_TYPE_INVALID, 0);
+    }
+
+    /* Module-qualified enum constructor: `module::EnumName::Variant[(args)]`. */
+    if (pre->count == 2) {
+        const VatrModuleEntry *m = find_module(tc, &p0_tok);
+        if (!m || !module_exports_enum(m, &p1_tok)) {
+            type_error(tc, node,
+                       "module '%.*s' has no enum '%.*s'",
+                       (int)p0_tok.length, p0_tok.start,
+                       (int)p1_tok.length, p1_tok.start);
+            return type_of_primitive(tc, VATR_TYPE_INVALID, 0);
+        }
+        VatrToken mangled = mangle_tok(tc, m, &p1_tok);
+        n->kind = VATR_NODE_ENUM_CTOR;
+        n->u.enum_ctor.enum_name = mangled;
+        n->u.enum_ctor.variant_name = name_tok;
+        n->u.enum_ctor.args = args_tok;
+        return check_enum_ctor(tc, scope, n);
+    }
+
+    type_error(tc, node, "invalid scoped reference (too many '::')");
+    return type_of_primitive(tc, VATR_TYPE_INVALID, 0);
+}
+
 static VatrType *check_expr_inner(TC *tc, Scope *scope, const VatrNode *node) {
     if (!node) return type_of_primitive(tc, VATR_TYPE_INVALID, 0);
     switch (node->kind) {
@@ -969,6 +1136,7 @@ static VatrType *check_expr_inner(TC *tc, Scope *scope, const VatrNode *node) {
     case VATR_NODE_FIELD: return check_field(tc, scope, node);
     case VATR_NODE_INDEX: return check_index(tc, scope, node);
     case VATR_NODE_ENUM_CTOR: return check_enum_ctor(tc, scope, node);
+    case VATR_NODE_SCOPED_REF: return check_scoped_ref(tc, scope, node);
     case VATR_NODE_SPAWN: {
         /* `spawn call` starts a thread running `call`; the value is an opaque
          * handle (i64) used by `sync` to join the thread. The spawned call may
@@ -1025,6 +1193,28 @@ static void check_match(TC *tc, Scope *scope, VatrType *ret_type,
         if (!arm->u.match_arm.is_wildcard) {
             const VatrToken *en = &arm->u.match_arm.enum_name;
             const VatrToken *vn = &arm->u.match_arm.variant_name;
+            /* A module-qualified arm `module::Enum::Variant` names the enum
+             * through an import; resolve it to the mangled enum name. */
+            VatrToken en_mangled;
+            if (arm->u.match_arm.module.length > 0) {
+                const VatrModuleEntry *m =
+                    find_module(tc, &arm->u.match_arm.module);
+                if (!m) {
+                    type_error(tc, arm, "unknown module '%.*s'",
+                               (int)arm->u.match_arm.module.length,
+                               arm->u.match_arm.module.start);
+                    en_mangled = *en;
+                } else if (!module_exports_enum(m, en)) {
+                    type_error(tc, arm, "module '%.*s' has no enum '%.*s'",
+                               (int)arm->u.match_arm.module.length,
+                               arm->u.match_arm.module.start,
+                               (int)en->length, en->start);
+                    en_mangled = *en;
+                } else {
+                    en_mangled = mangle_tok(tc, m, en);
+                }
+                en = &en_mangled;
+            }
             if (!tok_eq(en, &edef->name)) {
                 type_error(tc, arm,
                            "arm pattern '%.*s::%.*s' does not match subject "
@@ -1297,6 +1487,7 @@ VatrTypeResult vatr_typecheck(const VatrNode *program, VatrArena *arena,
     memset(&tc, 0, sizeof(tc));
     tc.arena = arena;
     tc.relax_types = opts && opts->relax_types;
+    tc.modules = opts ? opts->modules : NULL;
 
     const VatrNodeList *items = &program->u.program.items;
 

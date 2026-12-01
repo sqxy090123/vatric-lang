@@ -36,6 +36,7 @@ typedef enum VatrNodeKind {
     VATR_NODE_KERNEL,
     VATR_NODE_STRUCT,
     VATR_NODE_ENUM_DECL,
+    VATR_NODE_USE,
 
     /* statements */
     VATR_NODE_LET,
@@ -72,6 +73,7 @@ typedef enum VatrNodeKind {
     VATR_NODE_UNARY,
     VATR_NODE_CALL,
     VATR_NODE_ENUM_CTOR,
+    VATR_NODE_SCOPED_REF,
     VATR_NODE_FIELD,
     VATR_NODE_INDEX,
     VATR_NODE_SPAWN,
@@ -135,15 +137,38 @@ typedef struct {
     VatrNodeList payloads; /* type nodes; 0 or more */
 } VatrEnumVariantNode;
 
+/* `use "path.vatr" [as alias];` top-level import. `path` is the STRING token
+ * for a file, or an IDENT token for a system/builtin module (`<stdio>`).
+ * `alias` is empty when no `as` is given. `is_builtin` is set for the
+ * `<name>` system form. */
+typedef struct {
+    VatrToken path;   /* STRING token (file) or IDENT token (system) */
+    VatrToken alias;  /* empty when no alias */
+    int is_builtin;   /* 1 for `use <stdio>;` system modules */
+} VatrUseNode;
+
+/* A scoped reference `a::b[::c...][(args)]` produced by the parser. The
+ * prefix is the chain of identifiers before the final name. The type checker
+ * resolves it into either an enum constructor (VATR_NODE_ENUM_CTOR) or a
+ * module-qualified call (VATR_NODE_CALL with a mangled identifier). */
+typedef struct {
+    VatrNodeList prefix;  /* IDENT nodes, e.g. [mem] or [types, Color] */
+    VatrToken name;       /* final identifier */
+    VatrNodeList args;    /* call args when has_args, else empty */
+    int has_args;         /* 1 when `(args)` follows the name */
+} VatrScopedRefNode;
+
 typedef struct {
     VatrToken name;
     VatrNodeList variants; /* VatrEnumVariantNode */
 } VatrEnumDeclNode;
 
 /* One match arm: `Enum::Variant(a, b) => { ... }`, `Enum::Variant => { ... }`,
- * or the wildcard `_ => { ... }`. */
+ * or the wildcard `_ => { ... }`. When the enum lives in an imported module the
+ * pattern is written `module::Enum::Variant` and `module` holds the alias. */
 typedef struct {
     int is_wildcard;        /* 1 for the `_` arm */
+    VatrToken module;       /* module alias (empty for a local enum) */
     VatrToken enum_name;    /* enum type name (valid when !is_wildcard) */
     VatrToken variant_name; /* variant name (valid when !is_wildcard) */
     VatrNodeList bindings;  /* IDENT nodes, one per payload field */
@@ -306,6 +331,7 @@ struct VatrNode {
         VatrKernelNode kernel;
         VatrStructNode strukt;
         VatrEnumDeclNode enum_decl;
+        VatrUseNode use;
         VatrLetNode let;
         VatrIfNode if_stmt;
         VatrWhileNode while_stmt;
@@ -332,6 +358,7 @@ struct VatrNode {
         VatrUnaryNode unary;
         VatrCallNode call;
         VatrEnumCtorNode enum_ctor;
+        VatrScopedRefNode scoped_ref;
         VatrFieldNode field;
         VatrIndexNode index;
         VatrSpawnNode spawn;

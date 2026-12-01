@@ -1,0 +1,7 @@
+/* Cross-module fixture: a tagged enum exported for use by main.vatr. */
+
+enum Color {
+    Red,
+    Green,
+    Blue
+}

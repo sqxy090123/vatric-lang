@@ -287,7 +287,15 @@ static LLVMTypeRef type_of(CG *cg, const VatrType *t) {
 
 static LLVMValueRef cast_value(CG *cg, LLVMValueRef v, const VatrType *from,
                                const VatrType *to) {
-    if (!from || !to || from->kind == to->kind) return v;
+    if (!from || !to) return v;
+    if (from->kind == to->kind) {
+        /* Pointer-to-pointer with a different pointee (e.g. `void* -> i64*`)
+         * still needs a bitcast even though both kinds are PTR. */
+        if (from->kind == VATR_TYPE_PTR && from->elem != to->elem) {
+            return LLVMBuildBitCast(cg->b, v, type_of(cg, to), "");
+        }
+        return v;
+    }
     if (from->kind == VATR_TYPE_VOID || to->kind == VATR_TYPE_VOID) return v;
     LLVMTypeRef tt = type_of(cg, to);
 

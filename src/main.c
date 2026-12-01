@@ -7,6 +7,7 @@
 #include "vatr_error.h"
 #include "vatr_hir.h"
 #include "vatr_lexer.h"
+#include "vatr_module.h"
 #include "vatr_parser.h"
 #include "vatr_token.h"
 #include "vatr_type.h"
@@ -80,6 +81,33 @@ static void print_error(const VatrError *e) {
             vatr_error_kind_name(e->kind), e->message);
 }
 
+/* A loaded module graph plus the merged program and the type options that
+ * carry the module registry. The graph must outlive the options, so both are
+ * returned together. */
+typedef struct {
+    VatrModuleGraph graph;
+    VatrNode *program;
+    VatrTypeOptions topts;
+    int ok;
+} LoadedProgram;
+
+/* Load `path` and all its transitive `use` imports, printing any load errors.
+ * Fills `out`; the type options inside it reference the graph in the same
+ * struct, so the caller must keep `out` alive for the whole compilation. */
+static int load_program(const char *path, VatrArena *arena, int relax_types,
+                        LoadedProgram *out) {
+    memset(out, 0, sizeof(*out));
+    out->graph = vatr_module_load(path, arena);
+    for (size_t i = 0; i < out->graph.error_count; ++i)
+        print_error(&out->graph.errors[i]);
+    if (out->graph.error_count > 0) return 0;
+    out->program = out->graph.merged_program;
+    out->topts.relax_types = relax_types;
+    out->topts.modules = &out->graph.registry;
+    out->ok = 1;
+    return 1;
+}
+
 /* Run the system C compiler to link an object file into an executable.
  * Uses execv (no shell) so the user-supplied output path is never interpreted
  * by a shell. Returns the child exit status. */
@@ -99,22 +127,13 @@ static int link_with_cc(const char *obj_path, const char *out_path) {
 /* Compile a parsed program to an object or executable. */
 static int compile(const char *path, const char *src, size_t len,
                    const char *out_path, int emit_object, int relax_types) {
-    (void)path;
+    (void)src; (void)len;
     VatrArena *arena = vatr_arena_create(0);
     int rc = 1;
 
-    VatrLexResult lex = vatr_lex(src, len, arena);
-    for (size_t i = 0; i < lex.error_count; ++i) print_error(&lex.errors[i]);
-    if (lex.error_count > 0) goto done;
+    LoadedProgram lp; if (!load_program(path, arena, relax_types, &lp)) goto done;
 
-    VatrParseResult par = vatr_parse(lex.tokens, lex.token_count, arena);
-    for (size_t i = 0; i < par.error_count; ++i) print_error(&par.errors[i]);
-    if (par.error_count > 0 || !par.program) goto done;
-
-    VatrTypeOptions topts;
-    memset(&topts, 0, sizeof(topts));
-    topts.relax_types = relax_types;
-    VatrHir hir = vatr_hir_build(par.program, arena, &topts);
+    VatrHir hir = vatr_hir_build(lp.program, arena, &lp.topts);
     for (size_t i = 0; i < hir.types.error_count; ++i)
         print_error(&hir.types.errors[i]);
     for (size_t i = 0; i < hir.types.warning_count; ++i)
@@ -182,31 +201,22 @@ static void derive_prefix(const char *in_path, char *out, size_t cap) {
     out[n] = '\0';
 }
 
-/* Emit CUDA + host skeleton source files from a parsed program. */
-static int emit_cuda_files(const char *src, size_t len, const char *prefix,
+/* Emit CUDA + host skeleton source files from a loaded program. */
+static int emit_cuda_files(const char *path, const char *prefix,
                            int relax_types) {
     VatrArena *arena = vatr_arena_create(0);
     int rc = 1;
 
-    VatrLexResult lex = vatr_lex(src, len, arena);
-    for (size_t i = 0; i < lex.error_count; ++i) print_error(&lex.errors[i]);
-    if (lex.error_count > 0) goto done;
+    LoadedProgram lp; if (!load_program(path, arena, relax_types, &lp)) goto done;
 
-    VatrParseResult par = vatr_parse(lex.tokens, lex.token_count, arena);
-    for (size_t i = 0; i < par.error_count; ++i) print_error(&par.errors[i]);
-    if (par.error_count > 0 || !par.program) goto done;
-
-    VatrTypeOptions topts;
-    memset(&topts, 0, sizeof(topts));
-    topts.relax_types = relax_types;
-    VatrTypeResult tr = vatr_typecheck(par.program, arena, &topts);
+    VatrTypeResult tr = vatr_typecheck(lp.program, arena, &lp.topts);
     for (size_t i = 0; i < tr.error_count; ++i) print_error(&tr.errors[i]);
     for (size_t i = 0; i < tr.warning_count; ++i) print_error(&tr.warnings[i]);
     if (tr.error_count > 0) goto done;
 
     VatrCudaResult res;
     VatrError cerr;
-    if (vatr_cuda_emit(par.program, arena, &res, &cerr) != 0) {
+    if (vatr_cuda_emit(lp.program, arena, &res, &cerr) != 0) {
         print_error(&cerr);
         goto done;
     }
@@ -244,25 +254,15 @@ done:
     return rc;
 }
 
-/* Compile a parsed program to VBC bytecode (.vatbc) for the VM backend. */
-static int compile_to_bc(const char *path, const char *src, size_t len,
-                         const char *out_path, int relax_types) {
-    (void)path;
+/* Compile a loaded program to VBC bytecode (.vatbc) for the VM backend. */
+static int compile_to_bc(const char *path, const char *out_path,
+                         int relax_types) {
     VatrArena *arena = vatr_arena_create(0);
     int rc = 1;
 
-    VatrLexResult lex = vatr_lex(src, len, arena);
-    for (size_t i = 0; i < lex.error_count; ++i) print_error(&lex.errors[i]);
-    if (lex.error_count > 0) goto done;
+    LoadedProgram lp; if (!load_program(path, arena, relax_types, &lp)) goto done;
 
-    VatrParseResult par = vatr_parse(lex.tokens, lex.token_count, arena);
-    for (size_t i = 0; i < par.error_count; ++i) print_error(&par.errors[i]);
-    if (par.error_count > 0 || !par.program) goto done;
-
-    VatrTypeOptions topts;
-    memset(&topts, 0, sizeof(topts));
-    topts.relax_types = relax_types;
-    VatrHir hir = vatr_hir_build(par.program, arena, &topts);
+    VatrHir hir = vatr_hir_build(lp.program, arena, &lp.topts);
     for (size_t i = 0; i < hir.types.error_count; ++i)
         print_error(&hir.types.errors[i]);
     for (size_t i = 0; i < hir.types.warning_count; ++i)
@@ -289,39 +289,30 @@ done:
 }
 
 static int dump_layout(const char *path, const char *src, size_t len) {
-    (void)path;
+    (void)src; (void)len;
     VatrArena *arena = vatr_arena_create(0);
     int had_errors = 0;
-    VatrLexResult lex = vatr_lex(src, len, arena);
-    for (size_t i = 0; i < lex.error_count; ++i) {
-        print_error(&lex.errors[i]);
+    LoadedProgram lp; if (!load_program(path, arena, 0, &lp)) { vatr_arena_destroy(arena); return 1; }
+    if (!lp.ok) { vatr_arena_destroy(arena); return 1; }
+    VatrTypeResult tr = vatr_typecheck(lp.program, arena, &lp.topts);
+    for (size_t i = 0; i < tr.error_count; ++i) {
+        print_error(&tr.errors[i]);
         had_errors = 1;
     }
-    VatrParseResult par = vatr_parse(lex.tokens, lex.token_count, arena);
-    for (size_t i = 0; i < par.error_count; ++i) print_error(&par.errors[i]);
-    had_errors = had_errors || par.error_count > 0;
-    if (par.program && par.error_count == 0) {
-        VatrTypeResult tr = vatr_typecheck(par.program, arena, NULL);
-        for (size_t i = 0; i < tr.error_count; ++i) {
-            print_error(&tr.errors[i]);
-            had_errors = 1;
-        }
-        for (size_t i = 0; i < tr.warning_count; ++i)
-            print_error(&tr.warnings[i]);
-        vatr_type_dump_layout(stdout, &tr);
-    }
+    for (size_t i = 0; i < tr.warning_count; ++i)
+        print_error(&tr.warnings[i]);
+    vatr_type_dump_layout(stdout, &tr);
     vatr_arena_destroy(arena);
     return had_errors ? 1 : 0;
 }
 
-static int dump_ast(const char *src, size_t len) {
+static int dump_ast(const char *path, const char *src, size_t len) {
+    (void)src; (void)len;
     VatrArena *arena = vatr_arena_create(0);
     int had_errors = 0;
-    VatrLexResult lex = vatr_lex(src, len, arena);
-    VatrParseResult par = vatr_parse(lex.tokens, lex.token_count, arena);
-    vatr_ast_dump(stdout, par.program);
-    for (size_t i = 0; i < par.error_count; ++i) print_error(&par.errors[i]);
-    had_errors = par.error_count > 0;
+    LoadedProgram lp; if (!load_program(path, arena, 0, &lp)) { vatr_arena_destroy(arena); return 1; }
+    if (!lp.ok) { vatr_arena_destroy(arena); return 1; }
+    vatr_ast_dump(stdout, lp.program);
     vatr_arena_destroy(arena);
     return had_errors ? 1 : 0;
 }
@@ -364,7 +355,7 @@ int main(int argc, char **argv) {
         }
         int rc;
         if (strcmp(mode, "--dump-layout") == 0) rc = dump_layout(path, src, len);
-        else if (strcmp(mode, "--dump-ast") == 0) rc = dump_ast(src, len);
+        else if (strcmp(mode, "--dump-ast") == 0) rc = dump_ast(path, src, len);
         else rc = dump_tokens(src, len);
         free(src);
         return rc;
@@ -411,13 +402,9 @@ int main(int argc, char **argv) {
         }
         VatrArena *arena = vatr_arena_create(0);
         int rc = 1;
-        VatrLexResult lex = vatr_lex(src, len, arena);
-        VatrParseResult par = vatr_parse(lex.tokens, lex.token_count, arena);
-        if (!par.error_count && par.program) {
-            VatrTypeOptions topts;
-            memset(&topts, 0, sizeof(topts));
-            topts.relax_types = relax_types;
-            VatrHir hir = vatr_hir_build(par.program, arena, &topts);
+        LoadedProgram lp;
+        if (load_program(path, arena, relax_types, &lp)) {
+            VatrHir hir = vatr_hir_build(lp.program, arena, &lp.topts);
             for (size_t i = 0; i < hir.types.error_count; ++i)
                 print_error(&hir.types.errors[i]);
             if (hir.types.error_count == 0) {
@@ -453,7 +440,7 @@ int main(int argc, char **argv) {
         } else {
             derive_prefix(path, prefix, sizeof(prefix));
         }
-        int rc = emit_cuda_files(src, len, prefix, relax_types);
+        int rc = emit_cuda_files(path, prefix, relax_types);
         free(src);
         return rc;
     }
@@ -476,7 +463,7 @@ int main(int argc, char **argv) {
             derive_prefix(path, prefix, sizeof(prefix));
             snprintf(bc_path, sizeof(bc_path), "%s.vatbc", prefix);
         }
-        int rc = compile_to_bc(path, src, len, bc_path, relax_types);
+        int rc = compile_to_bc(path, bc_path, relax_types);
         free(src);
         return rc;
     }

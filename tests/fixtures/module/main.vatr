@@ -1,0 +1,21 @@
+/* Cross-module fixture: uses types.vatr (enum) and math.vatr (functions)
+ * through aliases, exercising module function calls, module-qualified enum
+ * constructors and module-qualified match arms. */
+
+use "types.vatr" as types;
+use "math.vatr" as math;
+
+i64 main() {
+    types::Color c = types::Color::Red;
+    var sq = math::square(5);   /* 25 */
+    var half = math::half(sq);  /* 12 */
+    i64 bonus = 0;
+    match (c) {
+        types::Color::Red => { bonus = 3; }
+        types::Color::Green => { bonus = 2; }
+        types::Color::Blue => { bonus = 1; }
+        _ => { bonus = 0; }
+    }
+    __vatr_print("module cross done");
+    return sq + half + bonus;   /* 25 + 12 + 3 = 40 */
+}

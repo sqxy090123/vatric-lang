@@ -184,6 +184,67 @@ i64 describe(TokenKind tk) {
 - `_` 通配臂必须最后，匹配任意 tag。
 - 类型检查：match subject 必须为枚举、变体必须存在、绑定数与载荷数一致、载荷类型匹配，违规即编译报错。
 
+## 多文件模块（`use` 导入 + `::` 作用域解析）
+
+一个 `.vatr` 文件可通过 `use` 导入其它文件，实现跨文件符号复用：
+
+```vatr
+/* math.vatr */
+i64 square(i64 x) { return x * x; }
+
+/* types.vatr */
+enum Color { Red, Green, Blue }
+
+/* main.vatr */
+use "math.vatr" as math;
+use "types.vatr" as types;
+
+i64 main() {
+    types::Color c = types::Color::Red;  /* 模块限定的枚举构造 */
+    var s = math::square(5);             /* 模块函数调用 */
+    match (c) {
+        types::Color::Red   => { return s + 3; }
+        types::Color::Green => { return s + 2; }
+        types::Color::Blue  => { return s + 1; }
+        _                   => { return 0; }
+    }
+}
+```
+
+- `use "path/file.vatr" as alias;` 以别名导入；省略 `as alias` 时把导入文件的公开项直接并入当前命名空间。
+- 作用域解析：`alias::fn(args)` 调用模块函数、`alias::Enum::Variant` 构造模块内枚举、`alias::TypeName` 引用模块内类型。
+- 符号粉碎（mangling）：别名模块的公开项重命名为 `alias$name`（如 `math$square`、`types$Color`），避免跨文件同名冲突；无别名导入不 mangling。
+- 循环依赖检测：`A 导入 B 且 B 导入 A` 编译期报 `circular use`。
+- 内部引用重写：模块内对自身符号（函数/结构体/枚举/类型/枚举构造/调用）的引用随导入一并重命名。
+
+### 标准库（手写 Vatric）
+
+`stdlib/` 下提供以 `use` 导入的基础库（C 风格自由函数 + `self` 首参）：
+
+- `stdlib/memory.vatr`：`Arena`（`data: byte*`、`length/capacity: u64`）；`arena_new` / `arena_alloc` / `arena_free`，容量不足时 `malloc` 翻倍并循环拷贝。
+- `stdlib/dynamic_array.vatr`：`VecInt`（`data: i64*`、`length/capacity: u64`）；`vec_new` / `vec_push` / `vec_get` / `vec_len` / `vec_free`。
+
+```vatr
+use "../../stdlib/dynamic_array.vatr" as vec;
+
+i64 vec_sum() {
+    var v = vec::vec_new();
+    i64 i = 0;
+    while (i < 1000) {
+        vec::vec_push(&v, (i * i) % 100);   /* 动态构建 */
+        i = i + 1;
+    }
+    i64 s = 0;
+    u64 j = 0;
+    while (j < vec::vec_len(&v)) {
+        s = s + vec::vec_get(&v, j);
+        j = j + 1;
+    }
+    vec::vec_free(&v);
+    return s;
+}
+```
+
 ## GPU 支持（骨架）
 
 `--emit-cuda` 识别顶层 `kernel` 定义，不做 LLVM IR 代码生成，而是：
@@ -225,6 +286,7 @@ vatrvm --trace prog.vatbc                       # 逐指令打印 [PC: 0xXXXX] O
 ## 测试
 
 - `tests/test_lexer.c`、`tests/test_parser.c`、`tests/test_typecheck.c`：单元测试
-- `tests/test_e2e.c`：端到端（编译 + 运行 fixture，含 `--relax-types`、`--emit-cuda`、并行原语、VM 后端一致性/安全、性能冒烟）
+- `tests/test_e2e.c`：端到端（编译 + 运行 fixture，含 `--relax-types`、`--emit-cuda`、并行原语、VM 后端一致性/安全、性能冒烟、多文件模块防作弊断言）
+- 防作弊断言（任务 10）：① `--dump-ast` 嵌套缩进（match < while < if）；② `vec_dyn.vatr` 用 `while` 动态构建 VecInt 1000 元素，`vec_dyn_check.c` 独立计算真值比对；③ `vatrvm --trace` 断言 `NEW_ENUM/GET_PAYLOAD/STORE/LOAD` 且 SP 波动；④ `module/main.vatr` 跨模块（types.vatr + math.vatr）AOT/VM 比对。
 
 运行：`ctest --test-dir build`

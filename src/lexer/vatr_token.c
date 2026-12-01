@@ -35,6 +35,8 @@ const char *vatr_token_kind_name(VatrTokenKind kind) {
     case VATR_TOK_KW_EXTERN: return "kw_extern";
     case VATR_TOK_KW_ENUM: return "kw_enum";
     case VATR_TOK_KW_MATCH: return "kw_match";
+    case VATR_TOK_KW_USE: return "kw_use";
+    case VATR_TOK_KW_AS: return "kw_as";
     case VATR_TOK_PLUS: return "plus";
     case VATR_TOK_MINUS: return "minus";
     case VATR_TOK_STAR: return "star";
@@ -107,6 +109,8 @@ static const KeywordEntry kKeywords[] = {
     {"extern", VATR_TOK_KW_EXTERN},
     {"enum", VATR_TOK_KW_ENUM},
     {"match", VATR_TOK_KW_MATCH},
+    {"use", VATR_TOK_KW_USE},
+    {"as", VATR_TOK_KW_AS},
 };
 
 VatrTokenKind vatr_keyword_from_ident(const char *start, size_t len) {

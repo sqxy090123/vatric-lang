@@ -1,0 +1,9 @@
+/* Cross-module fixture: pure functions exported for use by main.vatr. */
+
+i64 square(i64 x) {
+    return x * x;
+}
+
+i64 half(i64 x) {
+    return x / 2;
+}

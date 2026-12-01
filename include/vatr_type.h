@@ -137,6 +137,37 @@ typedef struct VatrTypeResult {
 } VatrTypeResult;
 
 /*
+ * Module registry -- describes the modules imported into the entry file via
+ * `use "path" as alias;`. Each entry maps an alias to the exported (public)
+ * names of that module and the mangling prefix used for its symbols.
+ *
+ * Symbols are registered in the checker under their mangled names
+ * (`prefix + name`); the registry lets the checker resolve a scoped reference
+ * `alias::name` back to the mangled symbol while validating that `name` is
+ * exported by that module. A NULL registry (or NULL modules pointer) means a
+ * single-file compilation with no imports.
+ */
+typedef struct VatrModuleSymbols {
+    VatrToken *funcs;
+    size_t n_funcs;
+    VatrToken *enums;
+    size_t n_enums;
+    VatrToken *structs;
+    size_t n_structs;
+} VatrModuleSymbols;
+
+typedef struct VatrModuleEntry {
+    VatrToken alias;      /* the `as` alias; empty when unused */
+    const char *prefix;   /* mangling prefix, e.g. "mem$"; "" for root */
+    VatrModuleSymbols exports; /* clean (unmangled) exported names */
+} VatrModuleEntry;
+
+typedef struct VatrModuleRegistry {
+    VatrModuleEntry *entries;
+    size_t count;
+} VatrModuleRegistry;
+
+/*
  * Type-checking options. Zero-initialised (or NULL) selects the strict
  * default behaviour; see vatr_typecheck.
  */
@@ -150,6 +181,11 @@ typedef struct {
      * Literal context derivation is always enabled, independent of this flag.
      */
     int relax_types;
+    /*
+     * Module registry for `use` imports (see above). NULL for a single file.
+     * Owned by the caller; must outlive the type-check call.
+     */
+    const VatrModuleRegistry *modules;
 } VatrTypeOptions;
 
 /*

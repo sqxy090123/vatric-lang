@@ -873,16 +873,17 @@ static VatrBcFunc *bc_add_func(VbcCtx *c, const VatrToken *name) {
     return &m->funcs[m->n_funcs++];
 }
 
-static void compile_func(VbcCtx *c, const VatrNode *fn) {
-    if (c->failed) return;
-    /* Extern declarations have no bytecode body; calls to them are emitted as
-     * CALL_NATIVE, so they occupy no function slot in the module. */
-    if (fn->u.func.is_extern) return;
+/* Register a function's slot (name + signature) without emitting its body.
+ * All functions are declared in a first pass so that calls to functions
+ * defined later in the program (forward references, e.g. a module entry that
+ * calls a stdlib function) resolve. Extern declarations occupy no slot. */
+static VatrBcFunc *bc_declare_func(VbcCtx *c, const VatrNode *fn) {
+    if (c->failed) return NULL;
+    if (fn->u.func.is_extern) return NULL;
     const VatrFuncSig *sig = vatr_hir_func_sig(c->hir, &fn->u.func.name);
-    if (!sig) { fail(c, fn, "VM backend: missing function signature"); return; }
-
+    if (!sig) { fail(c, fn, "VM backend: missing function signature"); return NULL; }
     VatrBcFunc *f = bc_add_func(c, &fn->u.func.name);
-    if (!f) return;
+    if (!f) return NULL;
     f->n_params = (uint8_t)sig->param_count;
     f->ret_type = vbc_type_of(sig->ret_type, fn, c);
     f->n_locals = f->n_params;
@@ -890,6 +891,16 @@ static void compile_func(VbcCtx *c, const VatrNode *fn) {
         c->m->arena, f->n_params ? f->n_params : 1);
     for (size_t i = 0; i < sig->param_count; i++)
         f->param_types[i] = vbc_type_of(sig->params[i], fn, c);
+    return f;
+}
+
+/* Emit a function's body into its already-declared slot. */
+static void bc_emit_func(VbcCtx *c, const VatrNode *fn) {
+    if (c->failed) return;
+    if (fn->u.func.is_extern) return;
+    int idx = bc_func_index(c, &fn->u.func.name);
+    if (idx < 0) { fail(c, fn, "VM backend: function not declared"); return; }
+    VatrBcFunc *f = &c->m->funcs[idx];
 
     /* set current function state */
     c->n_params = f->n_params;
@@ -962,17 +973,25 @@ VatrBcModule *vatr_bc_compile(const VatrHir *hir, VatrArena *arena,
     const VatrNode *program = hir->program;
     const VatrNodeList *items = &program->u.program.items;
 
-    /* first pass: compile every top-level function */
+    /* first pass: declare every top-level function so calls to functions
+     * defined later in the program resolve */
     for (size_t i = 0; i < items->count; i++) {
         const VatrNode *it = items->items[i];
         if (!it) continue;
         if (it->kind == VATR_NODE_FUNC) {
-            compile_func(&c, it);
+            bc_declare_func(&c, it);
         } else if (it->kind == VATR_NODE_KERNEL) {
             fail(&c, it, "VM backend not supported yet (kernel/GPU)");
         } else if (it->kind == VATR_NODE_STRUCT) {
             fail(&c, it, "VM backend not supported yet (struct)");
         }
+    }
+
+    /* second pass: emit each function body */
+    for (size_t i = 0; i < items->count; i++) {
+        const VatrNode *it = items->items[i];
+        if (!it) continue;
+        if (it->kind == VATR_NODE_FUNC) bc_emit_func(&c, it);
     }
 
     /* entry point = `main`, resolved by name */

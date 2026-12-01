@@ -264,23 +264,35 @@ static VatrNode *parse_primary(Parser *p) {
     }
     case VATR_TOK_IDENTIFIER: {
         advance(p);
-        /* `EnumName::Variant(args...)` -- enum constructor expression. */
+        /* A scoped reference `a::b[::c...][(args)]`: enum constructors
+         * (`TokenKind::INT(5)`), module calls (`mem::arena_alloc(x)`) and
+         * module-qualified enum constructors (`types::Color::Red`) all take
+         * this shape. The type checker disambiguates them semantically. */
         if (check(p, VATR_TOK_COLONCOLON)) {
-            advance(p);
-            const VatrToken *variant = expect(p, VATR_TOK_IDENTIFIER);
-            VatrNode *n = new_node(p, VATR_NODE_ENUM_CTOR, t);
-            n->u.enum_ctor.enum_name = *t;
-            n->u.enum_ctor.variant_name =
-                variant ? *variant : (VatrToken){0};
-            n->u.enum_ctor.args.count = 0;
-            n->u.enum_ctor.args.cap = 0;
-            n->u.enum_ctor.args.items = NULL;
+            VatrNode *n = new_node(p, VATR_NODE_SCOPED_REF, t);
+            VatrNode *first = new_node(p, VATR_NODE_IDENT, t);
+            first->u.ident.name = *t;
+            vatr_node_list_push(p->arena, &n->u.scoped_ref.prefix, first);
+            while (accept(p, VATR_TOK_COLONCOLON)) {
+                const VatrToken *seg = expect(p, VATR_TOK_IDENTIFIER);
+                if (!seg) break;
+                if (check(p, VATR_TOK_COLONCOLON)) {
+                    VatrNode *pn = new_node(p, VATR_NODE_IDENT, seg);
+                    pn->u.ident.name = *seg;
+                    vatr_node_list_push(p->arena, &n->u.scoped_ref.prefix, pn);
+                    continue;
+                }
+                n->u.scoped_ref.name = *seg;
+                break;
+            }
+            n->u.scoped_ref.has_args = 0;
             if (check(p, VATR_TOK_LPAREN)) {
                 advance(p);
+                n->u.scoped_ref.has_args = 1;
                 if (!check(p, VATR_TOK_RPAREN)) {
                     do {
                         VatrNode *a = parse_expr(p);
-                        if (a) vatr_node_list_push(p->arena, &n->u.enum_ctor.args, a);
+                        if (a) vatr_node_list_push(p->arena, &n->u.scoped_ref.args, a);
                     } while (accept(p, VATR_TOK_COMMA));
                 }
                 expect(p, VATR_TOK_RPAREN);
@@ -544,6 +556,29 @@ static VatrNode *parse_type(Parser *p) {
          * stored as TYPE_IDENT so the type resolver maps the lexeme. */
         VatrToken id = *cur(p);
         advance(p);
+        /* Scoped type reference: `module::TypeName` (an enum/struct imported
+         * from a module). Stored as SCOPED_REF for the type resolver. */
+        if (id.kind == VATR_TOK_IDENTIFIER && check(p, VATR_TOK_COLONCOLON)) {
+            VatrNode *sn = new_node(p, VATR_NODE_SCOPED_REF, &id);
+            VatrNode *pn = new_node(p, VATR_NODE_IDENT, &id);
+            pn->u.ident.name = id;
+            vatr_node_list_push(p->arena, &sn->u.scoped_ref.prefix, pn);
+            while (accept(p, VATR_TOK_COLONCOLON)) {
+                const VatrToken *seg = expect(p, VATR_TOK_IDENTIFIER);
+                if (!seg) break;
+                if (check(p, VATR_TOK_COLONCOLON)) {
+                    VatrNode *qn = new_node(p, VATR_NODE_IDENT, seg);
+                    qn->u.ident.name = *seg;
+                    vatr_node_list_push(p->arena, &sn->u.scoped_ref.prefix, qn);
+                    continue;
+                }
+                sn->u.scoped_ref.name = *seg;
+                break;
+            }
+            sn->u.scoped_ref.has_args = 0;
+            n = sn;
+            break;
+        }
         n = new_node(p, VATR_NODE_TYPE_IDENT, &id);
         n->u.type_ident.name = id;
         break;
@@ -650,7 +685,24 @@ static int starts_decl(Parser *p) {
     case VATR_TOK_LBRACKET: /* `[T; N] name` array-typed declaration */
         return 1;
     case VATR_TOK_IDENTIFIER: {
-        if (!parser_is_type_name(p, cur(p))) return 0;
+        if (!parser_is_type_name(p, cur(p))) {
+            /* Scoped type declaration `module::TypeName name` / `module::Enum::Variant x`
+             * — the chain must be followed by a variable name, `*` or `[`. */
+            if (peek_kind(p, 1) == VATR_TOK_COLONCOLON) {
+                size_t j = 1;
+                while (peek_kind(p, j) == VATR_TOK_COLONCOLON &&
+                       peek_kind(p, j + 1) == VATR_TOK_IDENTIFIER) {
+                    j += 2;
+                }
+                if (peek_kind(p, j - 1) != VATR_TOK_COLONCOLON && j >= 3) {
+                    /* ended on an identifier; what follows decides */
+                    VatrTokenKind k = peek_kind(p, j);
+                    return k == VATR_TOK_IDENTIFIER || k == VATR_TOK_STAR ||
+                           k == VATR_TOK_LBRACKET;
+                }
+            }
+            return 0;
+        }
         VatrTokenKind k1 = peek_kind(p, 1);
         return k1 == VATR_TOK_IDENTIFIER || k1 == VATR_TOK_STAR ||
                k1 == VATR_TOK_LBRACKET;
@@ -910,10 +962,18 @@ static VatrNode *parse_match_arm(Parser *p) {
         advance(p);
         arm->u.match_arm.is_wildcard = 1;
     } else if (check(p, VATR_TOK_IDENTIFIER)) {
-        /* `Enum::Variant(b0, b1, ...) => { ... }` */
+        /* `Enum::Variant(b0, b1, ...) => { ... }` or, for an imported enum,
+         * `module::Enum::Variant(b0, ...) => { ... }`. */
         const VatrToken *en = expect(p, VATR_TOK_IDENTIFIER);
         arm->u.match_arm.enum_name = *en;
         if (!expect(p, VATR_TOK_COLONCOLON)) { synchronize(p); return arm; }
+        if (check(p, VATR_TOK_IDENTIFIER) && peek_kind(p, 1) == VATR_TOK_COLONCOLON) {
+            /* third component: the first was a module alias */
+            arm->u.match_arm.module = *en;
+            const VatrToken *en2 = expect(p, VATR_TOK_IDENTIFIER);
+            arm->u.match_arm.enum_name = en2 ? *en2 : (VatrToken){0};
+            expect(p, VATR_TOK_COLONCOLON);
+        }
         const VatrToken *vn = expect(p, VATR_TOK_IDENTIFIER);
         arm->u.match_arm.variant_name = vn ? *vn : (VatrToken){0};
         if (accept(p, VATR_TOK_LPAREN)) {
@@ -991,12 +1051,49 @@ static VatrNode *parse_enum(Parser *p) {
     return n;
 }
 
+static VatrNode *parse_use(Parser *p) {
+    const VatrToken *t = expect(p, VATR_TOK_KW_USE);
+    if (!t) return NULL;
+    VatrNode *n = new_node(p, VATR_NODE_USE, t);
+    if (check(p, VATR_TOK_STRING)) {
+        /* `use "path/to/file.vatr";` */
+        const VatrToken *s = cur(p);
+        advance(p);
+        n->u.use.path = *s;
+        n->u.use.is_builtin = 0;
+    } else if (check(p, VATR_TOK_LT)) {
+        /* `use <stdio>;` system module */
+        advance(p);
+        const VatrToken *nm = expect(p, VATR_TOK_IDENTIFIER);
+        n->u.use.path = nm ? *nm : (VatrToken){0};
+        n->u.use.is_builtin = 1;
+        expect(p, VATR_TOK_GT);
+    } else if (check(p, VATR_TOK_IDENTIFIER)) {
+        /* `use stdio;` bare system module */
+        const VatrToken *nm = cur(p);
+        advance(p);
+        n->u.use.path = *nm;
+        n->u.use.is_builtin = 1;
+    } else {
+        parse_error(p, cur(p), "expected a module path (\"path\" or <name>)");
+        synchronize(p);
+        return n;
+    }
+    if (accept(p, VATR_TOK_KW_AS)) {
+        const VatrToken *al = expect(p, VATR_TOK_IDENTIFIER);
+        n->u.use.alias = al ? *al : (VatrToken){0};
+    }
+    expect(p, VATR_TOK_SEMI);
+    return n;
+}
+
 static VatrNode *parse_item(Parser *p) {
     switch (cur_kind(p)) {
     case VATR_TOK_KW_STRUCT: return parse_struct(p);
     case VATR_TOK_KW_ENUM: return parse_enum(p);
     case VATR_TOK_KW_KERNEL: return parse_kernel(p);
     case VATR_TOK_KW_EXTERN: return parse_extern(p);
+    case VATR_TOK_KW_USE: return parse_use(p);
     case VATR_TOK_KW_PUBLIC:
     case VATR_TOK_KW_PRIVATE:
         if (peek_kind(p, 1) == VATR_TOK_KW_KERNEL) return parse_kernel(p);

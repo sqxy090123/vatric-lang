@@ -1,0 +1,64 @@
+/* dynamic_array.vatr -- a growable vector of i64.
+ *
+ * A simple dynamic array that doubles its capacity as it grows. Like the
+ * arena, every function takes the vector as its first parameter; the data
+ * pointer stays valid until `vec_free`.
+ */
+
+struct VecInt {
+    i64* data;
+    u64 length;
+    u64 capacity;
+}
+
+/* Create an empty vector. No heap is reserved until the first `vec_push`. */
+VecInt vec_new() {
+    VecInt v;
+    v.data = malloc(0);
+    v.length = 0;
+    v.capacity = 0;
+    return v;
+}
+
+/* Append `x` to the end of `v`, growing the backing buffer if needed. */
+void vec_push(VecInt* v, i64 x) {
+    u64 needed = v->length + 1;
+    if (needed > v->capacity) {
+        u64 nc = v->capacity;
+        if (nc == 0) {
+            nc = 4;
+        }
+        while (nc < needed) {
+            nc = nc * 2;
+        }
+        i64* nd = malloc(nc * 8);
+        u64 i = 0;
+        while (i < v->length) {
+            nd[i] = v->data[i];
+            i = i + 1;
+        }
+        free(v->data);
+        v->data = nd;
+        v->capacity = nc;
+    }
+    v->data[v->length] = x;
+    v->length = needed;
+}
+
+/* Read the element at `idx`. The caller must keep `idx < vec_len(v)`. */
+i64 vec_get(VecInt* v, u64 idx) {
+    return v->data[idx];
+}
+
+/* Number of elements currently stored. */
+u64 vec_len(VecInt* v) {
+    return v->length;
+}
+
+/* Release the vector's backing buffer and reset it to empty. */
+void vec_free(VecInt* v) {
+    free(v->data);
+    v->data = malloc(0);
+    v->length = 0;
+    v->capacity = 0;
+}

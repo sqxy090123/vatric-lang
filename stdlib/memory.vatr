@@ -1,0 +1,64 @@
+/* memory.vatr -- a simple bump/grow arena allocator.
+ *
+ * The arena hands out contiguous runs of bytes (`arena_alloc`) and doubles
+ * its backing buffer whenever the current run would overrun the capacity.
+ * Every allocation stays valid until `arena_free` releases the whole buffer,
+ * so a single arena can service many small objects with one backing malloc.
+ *
+ * This is plain Vatric with no sugar: `Arena` is a struct, and every function
+ * takes the arena as its first parameter.
+ */
+
+struct Arena {
+    byte* data;
+    u64 length;
+    u64 capacity;
+}
+
+/* Create an empty arena. No heap is reserved until the first `arena_alloc`. */
+Arena arena_new() {
+    Arena a;
+    a.data = malloc(0);
+    a.length = 0;
+    a.capacity = 0;
+    return a;
+}
+
+/* Reserve `n` contiguous bytes in `a` and return a pointer to them. The bytes
+ * are NOT zeroed; the caller must initialise them. Doubles capacity (starting
+ * at 16 bytes) whenever the requested run would overflow. */
+byte* arena_alloc(Arena* a, u64 n) {
+    if (n == 0) {
+        return a->data;
+    }
+    u64 needed = a->length + n;
+    if (needed > a->capacity) {
+        u64 new_cap = a->capacity;
+        if (new_cap == 0) {
+            new_cap = 16;
+        }
+        while (new_cap < needed) {
+            new_cap = new_cap * 2;
+        }
+        byte* nd = malloc(new_cap);
+        u64 i = 0;
+        while (i < a->length) {
+            nd[i] = a->data[i];
+            i = i + 1;
+        }
+        free(a->data);
+        a->data = nd;
+        a->capacity = new_cap;
+    }
+    byte* p = &a->data[a->length];
+    a->length = needed;
+    return p;
+}
+
+/* Release the arena's backing buffer and reset it to empty. */
+void arena_free(Arena* a) {
+    free(a->data);
+    a->data = malloc(0);
+    a->length = 0;
+    a->capacity = 0;
+}

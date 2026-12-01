@@ -1,0 +1,22 @@
+/* Anti-cheat: dynamically build a VecInt with a while loop pushing (i*i)%100
+ * for i in [0,1000), then sum it with a second while loop. The C driver
+ * independently computes the true value (no hardcoded answer in Vatric). */
+
+use "../../stdlib/dynamic_array.vatr" as vec;
+
+i64 vec_sum() {
+    var v = vec::vec_new();
+    i64 i = 0;
+    while (i < 1000) {
+        vec::vec_push(&v, (i * i) % 100);
+        i = i + 1;
+    }
+    i64 s = 0;
+    u64 j = 0;
+    while (j < vec::vec_len(&v)) {
+        s = s + vec::vec_get(&v, j);
+        j = j + 1;
+    }
+    vec::vec_free(&v);
+    return s;
+}

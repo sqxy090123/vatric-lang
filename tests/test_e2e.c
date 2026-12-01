@@ -528,6 +528,122 @@ static void vm_backend_check(const char *vatricc, const char *vatrvm,
                  "enum_match done\n", 159);
 }
 
+/* Task 10: multi-file modules. Four anti-cheat assertions:
+ *  1) --dump-ast indentation grows with nesting (match < while < if).
+ *  2) vec_dyn.vatr builds a VecInt dynamically; an independent C verifier
+ *     checks the true sum (no hardcoded answer in Vatric).
+ *  3) vatrvm --trace on an enum fixture shows NEW_ENUM/GET_PAYLOAD/STORE/
+ *     LOAD and a fluctuating stack pointer (real push/pop).
+ *  4) module/main.vatr imports types.vatr + math.vatr; both AOT and VM
+ *     compute 40 and print "module cross done". */
+static void module_check(const char *vatricc, const char *vatrvm,
+                         const char *fixtures, const char *tmp_dir) {
+    char src[1024];
+
+    /* 1) AST nesting depth: match < while < if indentation */
+    snprintf(src, sizeof(src), "%s/ast_depth.vatr", fixtures);
+    {
+        const char *d[] = {vatricc, "--dump-ast", src, NULL};
+        char *out = NULL;
+        CHECK_EQ(run_cmd_out(d, &out), 0);
+        CHECK(out != NULL);
+        if (out) {
+            int m_ind = -1, w_ind = -1, i_ind = -1;
+            char *line = out;
+            while (line && *line) {
+                char *nl = strchr(line, '\n');
+                if (nl) *nl = '\0';
+                size_t l = strlen(line);
+                if (l > 0) {
+                    const char *p = line;
+                    while (*p == ' ') p++;
+                    int ind = (int)(p - line);
+                    if (m_ind < 0 && strcmp(p, "match") == 0) m_ind = ind;
+                    else if (w_ind < 0 && strcmp(p, "while") == 0) w_ind = ind;
+                    else if (i_ind < 0 && strcmp(p, "if") == 0) i_ind = ind;
+                }
+                line = nl ? nl + 1 : NULL;
+            }
+            CHECK(m_ind >= 0 && w_ind >= 0 && i_ind >= 0);
+            CHECK(m_ind < w_ind && w_ind < i_ind);
+            free(out);
+        }
+    }
+
+    /* 2) VecInt dynamic build + independent C verifier */
+    snprintf(src, sizeof(src), "%s/vec_dyn.vatr", fixtures);
+    {
+        char obj[1024], csrc[1024], driver[1024];
+        snprintf(obj, sizeof(obj), "%s/vec_dyn.o", tmp_dir);
+        snprintf(csrc, sizeof(csrc), "%s/vec_dyn_check.c", fixtures);
+        snprintf(driver, sizeof(driver), "%s/vec_dyn_check", tmp_dir);
+        const char *co[] = {vatricc, src, "-emit-obj", "-o", obj, NULL};
+        CHECK_EQ(run_cmd(co, 1), 0);
+        const char *cc[] = {"/usr/bin/cc", csrc, obj, "-o", driver, NULL};
+        CHECK_EQ(run_cmd(cc, 1), 0);
+        char *vout = NULL;
+        const char *run[] = {driver, NULL};
+        CHECK_EQ(run_cmd_out(run, &vout), 0);
+        CHECK(vout && strstr(vout, "VEC_OK") != NULL);
+        free(vout);
+    }
+
+    /* 3) VM trace: enum ops present + SP fluctuates */
+    snprintf(src, sizeof(src), "%s/enum_match.vatr", fixtures);
+    {
+        char bc[1024];
+        snprintf(bc, sizeof(bc), "%s/em_trace.vatbc", tmp_dir);
+        const char *co[] = {vatricc, src, "--backend=vm", "-o", bc, NULL};
+        CHECK_EQ(run_cmd(co, 1), 0);
+        char *tr = NULL;
+        const char *rt[] = {vatrvm, "--trace", bc, NULL};
+        CHECK_EQ(run_cmd_err(rt, &tr), 159);
+        CHECK(tr != NULL);
+        if (tr) {
+            CHECK(strstr(tr, "Opcode: NEW_ENUM") != NULL);
+            CHECK(strstr(tr, "Opcode: GET_PAYLOAD") != NULL);
+            CHECK(strstr(tr, "Opcode: STORE") != NULL);
+            CHECK(strstr(tr, "Opcode: LOAD") != NULL);
+            int sp_seen[4096];
+            memset(sp_seen, 0, sizeof(sp_seen));
+            int distinct = 0, found = 0;
+            char *q = tr;
+            while ((q = strstr(q, "SP: ")) != NULL) {
+                int v = atoi(q + 4);
+                if (v >= 0 && v < 4096) {
+                    if (!sp_seen[v]) { sp_seen[v] = 1; distinct++; }
+                    found = 1;
+                }
+                q += 4;
+            }
+            CHECK(found && distinct >= 2);
+            free(tr);
+        }
+    }
+
+    /* 4) cross-module: types.vatr + math.vatr + main.vatr, AOT and VM agree */
+    snprintf(src, sizeof(src), "%s/module/main.vatr", fixtures);
+    {
+        char bc[1024], exe[1024];
+        snprintf(bc, sizeof(bc), "%s/mod_cross.vatbc", tmp_dir);
+        snprintf(exe, sizeof(exe), "%s/mod_cross_exe", tmp_dir);
+        const char *cvm[] = {vatricc, src, "--backend=vm", "-o", bc, NULL};
+        CHECK_EQ(run_cmd(cvm, 1), 0);
+        char *vout = NULL;
+        const char *rv[] = {vatrvm, bc, NULL};
+        CHECK_EQ(run_cmd_out(rv, &vout), 40);
+        CHECK(vout && strcmp(vout, "module cross done\n") == 0);
+        const char *cb[] = {vatricc, src, "-o", exe, NULL};
+        CHECK_EQ(run_cmd(cb, 1), 0);
+        char *aout = NULL;
+        const char *rb[] = {exe, NULL};
+        CHECK_EQ(run_cmd_out(rb, &aout), 40);
+        CHECK(aout && strcmp(aout, "module cross done\n") == 0);
+        free(vout);
+        free(aout);
+    }
+}
+
 int main(int argc, char **argv) {
     if (argc < 4) {
         fprintf(stderr, "usage: %s <vatricc> <vatrvm> <fixtures-dir>\n",
@@ -571,6 +687,9 @@ int main(int argc, char **argv) {
 
     /* task 7: VM backend (.vatbc + vatrvm) consistency and safety */
     vm_backend_check(vatricc, vatrvm, fixtures, tmp_dir);
+
+    /* task 10: multi-file modules (use/as/::), stdlib, anti-cheat assertions */
+    module_check(vatricc, vatrvm, fixtures, tmp_dir);
 
     /* negative: non-integer parallel_for range must not compile */
     expect_compile_fail(vatricc, fixtures, "pf_neg_float", tmp_dir);
