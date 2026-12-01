@@ -1581,13 +1581,25 @@ VatrTypeResult vatr_typecheck(const VatrNode *program, VatrArena *arena,
         tc.structs[tc.struct_count++] = def;
     }
 
-    /* pass 1b: register enum names so struct fields / params that reference
-     * an enum type can resolve it in pass 2 (before variant payloads are
-     * resolved). Variant resolution + layout happen in pass 2.5. */
+    /* pass 1b: register enum names AND compute their layouts, BEFORE struct
+     * layout (pass 2). A struct field may reference an enum type, so the enum
+     * must have its final size by the time compute_layout runs.
+     *
+     * This is two sub-passes: first reserve every enum name + self_type (so a
+     * self-referential payload like `Binary(Expr*, BinOp, Expr*)` can resolve
+     * `Expr` to its own self_type), then compute layouts now that all names
+     * exist. Variant payloads that are pointers or primitives need no struct
+     * sizes; a struct used as an enum payload by value would still resolve
+     * (its self_type is reserved in pass 1) though its size may not be final. */
     for (size_t i = 0; i < items->count; i++) {
         const VatrNode *n = items->items[i];
         if (n->kind != VATR_NODE_ENUM_DECL) continue;
-        if (find_enum(&tc, &n->u.enum_decl.name)) continue; /* dup in 2.5 */
+        if (find_enum(&tc, &n->u.enum_decl.name)) {
+            type_error(&tc, n, "duplicate enum '%.*s'",
+                       (int)n->u.enum_decl.name.length,
+                       n->u.enum_decl.name.start);
+            continue;
+        }
         if (tc.enum_count == tc.enum_cap) {
             size_t nc = tc.enum_cap ? tc.enum_cap * 2 : 8;
             tc.enums = (VatrEnumDef **)grow(&tc, tc.enums, tc.enum_count, nc,
@@ -1600,6 +1612,19 @@ VatrTypeResult vatr_typecheck(const VatrNode *program, VatrArena *arena,
         def->self_type = mk_type(&tc, VATR_TYPE_ENUM, 0, 1);
         def->self_type->enum_def = def;
         tc.enums[tc.enum_count++] = def;
+    }
+    for (size_t i = 0; i < items->count; i++) {
+        const VatrNode *n = items->items[i];
+        if (n->kind != VATR_NODE_ENUM_DECL) continue;
+        VatrEnumDef *def = find_enum(&tc, &n->u.enum_decl.name);
+        if (!def) continue;
+        def->variant_count = n->u.enum_decl.variants.count;
+        def->variants = (VatrEnumVariantInfo *)vatr_arena_calloc(
+            tc.arena, def->variant_count ? def->variant_count : 1,
+            sizeof(VatrEnumVariantInfo));
+        compute_enum_layout(&tc, n, def);
+        def->self_type->size = def->size;
+        def->self_type->align = def->align;
     }
 
     /* pass 2: resolve field types and compute layouts */
@@ -1622,22 +1647,6 @@ VatrTypeResult vatr_typecheck(const VatrNode *program, VatrArena *arena,
         def->fields = (VatrFieldInfo *)vatr_arena_calloc(
             arena, nfields ? nfields : 1, sizeof(VatrFieldInfo));
         compute_layout(&tc, n, def);
-        def->self_type->size = def->size;
-        def->self_type->align = def->align;
-    }
-
-    /* pass 2.5: resolve enum variant payloads + compute layouts (enum names
-     * were already registered in pass 1b). */
-    for (size_t i = 0; i < items->count; i++) {
-        const VatrNode *n = items->items[i];
-        if (n->kind != VATR_NODE_ENUM_DECL) continue;
-        VatrEnumDef *def = find_enum(&tc, &n->u.enum_decl.name);
-        if (!def) continue;
-        def->variant_count = n->u.enum_decl.variants.count;
-        def->variants = (VatrEnumVariantInfo *)vatr_arena_calloc(
-            tc.arena, def->variant_count ? def->variant_count : 1,
-            sizeof(VatrEnumVariantInfo));
-        compute_enum_layout(&tc, n, def);
         def->self_type->size = def->size;
         def->self_type->align = def->align;
     }

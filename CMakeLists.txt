@@ -70,4 +70,5 @@ target_link_libraries(test_e2e PRIVATE vatric_core)
 target_compile_options(test_e2e PRIVATE -Wall -Wextra -Wpedantic)
 add_test(NAME test_e2e COMMAND test_e2e
     $<TARGET_FILE:vatricc> $<TARGET_FILE:vatrvm>
-    ${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures)
+    ${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures
+    ${CMAKE_CURRENT_SOURCE_DIR})

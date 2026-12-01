@@ -698,15 +698,54 @@ static void task12_check(const char *vatricc, const char *fixtures,
     CHECK_EQ(run_cmd(run, 1), 0);
 }
 
+/* Task 13: dogfooding parser (std/parser). Compiles std/parser/main.vatr,
+ * runs it, and asserts the AST nesting proves real precedence climbing:
+ *   - 1 + 2 * 3  ->  Binary(1 + Binary(2 * 3))   (* binds tighter than +)
+ *   - (1 + 2) * 3 -> Binary(Binary(1 + 2) * 3)   (parens override precedence)
+ * plus function-declaration parsing and syntax-error recovery. */
+static void parser_check(const char *vatricc, const char *src_root,
+                         const char *tmp_dir) {
+    char src[1024], exe[1024];
+    snprintf(src, sizeof(src), "%s/std/parser/main.vatr", src_root);
+    snprintf(exe, sizeof(exe), "%s/parser_exe", tmp_dir);
+
+    const char *co[] = {vatricc, src, "-o", exe, NULL};
+    CHECK_EQ(run_cmd(co, 1), 0);
+
+    char *out = NULL;
+    const char *run[] = {exe, NULL};
+    CHECK_EQ(run_cmd_out(run, &out), 0);
+    CHECK(out != NULL);
+    if (!out) return;
+
+    /* T1 precedence: 1 + 2 * 3 must nest the multiplication on the right. */
+    CHECK(strstr(out, "VarDecl(x, Binary( IntLit(1) + "
+                       "Binary( IntLit(2) * IntLit(3) ) ))") != NULL);
+    /* T2 left-associativity: 1 + 2 + 3 groups left. */
+    CHECK(strstr(out, "Binary( Binary( IntLit(1) + IntLit(2) ) + IntLit(3) )")
+        != NULL);
+    /* T4 parentheses override precedence: (1 + 2) * 3 nests the addition. */
+    CHECK(strstr(out, "VarDecl(b, Binary( Binary( IntLit(1) + IntLit(2) ) * "
+                       "IntLit(3) ))") != NULL);
+    /* T5 function declaration with params + body. */
+    CHECK(strstr(out, "FuncDecl(add params[int a, int b] body[Return("
+                       "Binary( Var(a) + Var(b) ))])") != NULL);
+    /* T6 error recovery: `var z = ;` reports a line-1 error, no crash. */
+    CHECK(strstr(out, "PARSE ERROR line 1") != NULL);
+    CHECK(strstr(out, "expected expression (found ';')") != NULL);
+    free(out);
+}
+
 int main(int argc, char **argv) {
-    if (argc < 4) {
-        fprintf(stderr, "usage: %s <vatricc> <vatrvm> <fixtures-dir>\n",
-                argv[0]);
+    if (argc < 5) {
+        fprintf(stderr, "usage: %s <vatricc> <vatrvm> <fixtures-dir> "
+                        "<source-root>\n", argv[0]);
         return 2;
     }
     const char *vatricc = argv[1];
     const char *vatrvm = argv[2];
     const char *fixtures = argv[3];
+    const char *src_root = argv[4];
     char tmp_dir[] = "/tmp/vatr_e2e_XXXXXX";
     if (!mkdtemp(tmp_dir)) {
         fprintf(stderr, "cannot create temp dir\n");
@@ -751,6 +790,10 @@ int main(int argc, char **argv) {
     /* task 12: language self-improvement (char literals, break/continue,
      * enum first-class, self-ref struct, mixed-width relax widening) */
     task12_check(vatricc, fixtures, tmp_dir);
+
+    /* task 13: dogfooding parser (std/parser) -- precedence climbing,
+     * parens, func decls, error recovery */
+    parser_check(vatricc, src_root, tmp_dir);
 
     /* negative: non-integer parallel_for range must not compile */
     expect_compile_fail(vatricc, fixtures, "pf_neg_float", tmp_dir);

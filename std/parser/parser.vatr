@@ -1,0 +1,319 @@
+/* std/parser/parser.vatr -- a recursive-descent parser for Vatric (task 13).
+ *
+ * Consumes the token stream produced by std/lexer and builds an AST defined in
+ * ast.vatr, allocating every node from a caller-supplied Arena.
+ *
+ * Algorithm:
+ *   - Recursive descent for the overall grammar (program / func / stmt).
+ *   - Precedence climbing for binary expressions: parse_binary(min_prec) eats
+ *     left-associative operators whose precedence is >= min_prec. `*`/`/`
+ *     (prec 2) bind tighter than `+`/`-` (prec 1); parentheses in parse_primary
+ *     restart a full parse_expr, overriding precedence.
+ *
+ * Error handling:
+ *   - The parser never aborts on a syntax error. It records the first error
+ *     (message + line + offending lexeme) in the Parser state and keeps going,
+ *     using panic-mode synchronize() to skip to the next `;` / `}` / EOF so the
+ *     token index always advances (no crashes, no infinite loops).
+ */
+
+use "../../stdlib/memory.vatr" as mem;
+use "../lexer/lexer.vatr" as lx;
+use "ast.vatr" as ast;
+
+/* ---- parser state ---- */
+struct Parser {
+    lx::VecToken* toks;
+    u64 pos;
+    mem::Arena* a;
+    i64 failed;      /* 1 once a syntax error has been recorded */
+    byte* err;       /* human-readable message (points at a literal) */
+    u64 err_line;    /* 1-based line of the offending token */
+    byte* err_found; /* lexeme of the offending token */
+}
+
+Parser* parser_new(mem::Arena* a, lx::VecToken* toks) {
+    Parser* p = mem::arena_alloc(a, 64); /* Parser fits in 64 bytes */
+    p->toks = toks;
+    p->pos = 0;
+    p->a = a;
+    p->failed = 0;
+    p->err = "";
+    p->err_line = 0;
+    p->err_found = "";
+    return p;
+}
+
+/* ---- token cursor helpers ---- */
+
+lx::Token p_peek(Parser* p) {
+    if (p->pos >= p->toks->length) {
+        lx::Token eof;
+        eof.kind = lx::TokenKind::EOF;
+        eof.value = "";
+        eof.line = p->err_line;
+        return eof;
+    }
+    return p->toks->data[p->pos];
+}
+
+lx::Token p_advance(Parser* p) {
+    lx::Token t = p_peek(p);
+    if (p->pos < p->toks->length) { p->pos = p->pos + 1; }
+    return t;
+}
+
+i64 p_check(Parser* p, lx::TokenKind kind) {
+    if (p_peek(p).kind == kind) { return 1; }
+    return 0;
+}
+
+i64 p_match(Parser* p, lx::TokenKind kind) {
+    if (p_check(p, kind) != 0) { p_advance(p); return 1; }
+    return 0;
+}
+
+/* Record a syntax error. Only the first error is kept; later ones are ignored
+ * so the reported message is the root cause. */
+void p_error(Parser* p, byte* msg, lx::Token t) {
+    if (p->failed != 0) { return; }
+    p->failed = 1;
+    p->err = msg;
+    p->err_line = t.line;
+    p->err_found = t.value;
+}
+
+/* expect(kind, what): consume `kind` or record "expected <what>". */
+lx::Token p_expect(Parser* p, lx::TokenKind kind, byte* what) {
+    lx::Token t = p_peek(p);
+    if (t.kind == kind) { p_advance(p); return t; }
+    p_error(p, what, t);
+    return t;
+}
+
+/* Panic-mode recovery: skip tokens until a statement boundary so the parse can
+ * continue. Consumes a trailing `;`; stops at `}` / EOF without consuming. */
+void p_synchronize(Parser* p) {
+    while (true) {
+        lx::Token t = p_peek(p);
+        if (t.kind == lx::TokenKind::EOF) { return; }
+        if (t.kind == lx::TokenKind::SEMI) { p_advance(p); return; }
+        if (t.kind == lx::TokenKind::RBRACE) { return; }
+        p_advance(p);
+    }
+}
+
+/* ---- small utilities ---- */
+
+/* ASCII digit -> its numeric value (i64), avoiding u8->i64 widening. */
+i64 digit_val(u8 c) {
+    if (c == '0') { return 0; }
+    if (c == '1') { return 1; }
+    if (c == '2') { return 2; }
+    if (c == '3') { return 3; }
+    if (c == '4') { return 4; }
+    if (c == '5') { return 5; }
+    if (c == '6') { return 6; }
+    if (c == '7') { return 7; }
+    if (c == '8') { return 8; }
+    if (c == '9') { return 9; }
+    return 0;
+}
+
+/* Parse a non-negative decimal integer lexeme into an i64. */
+i64 parse_int(byte* s) {
+    i64 result = 0;
+    u64 i = 0;
+    while (s[i] != 0) {
+        result = result * 10 + digit_val(s[i]);
+        i = i + 1;
+    }
+    return result;
+}
+
+/* Precedence of a binary operator; higher binds tighter. */
+i64 prec_of(ast::BinOp op) {
+    if (op == ast::BinOp::OP_MUL) { return 2; }
+    if (op == ast::BinOp::OP_DIV) { return 2; }
+    if (op == ast::BinOp::OP_ADD) { return 1; }
+    if (op == ast::BinOp::OP_SUB) { return 1; }
+    return 0;
+}
+
+/* Is the current token a keyword with this exact text? */
+i64 p_kw(Parser* p, byte* word) {
+    lx::Token t = p_peek(p);
+    if (t.kind != lx::TokenKind::KEYWORD) { return 0; }
+    return lx::streq(t.value, word);
+}
+
+/* ---- expressions (precedence climbing) ---- */
+
+/* primary: INTEGER | IDENT | '(' expr ')' */
+ast::Expr* parse_primary(Parser* p) {
+    if (p->failed != 0) { return 0; }
+    lx::Token t = p_peek(p);
+    if (t.kind == lx::TokenKind::NUMBER) {
+        p_advance(p);
+        return ast::new_int_lit(p->a, parse_int(t.value));
+    }
+    if (t.kind == lx::TokenKind::IDENT) {
+        p_advance(p);
+        return ast::new_var(p->a, t.value);
+    }
+    if (t.kind == lx::TokenKind::LPAREN) {
+        p_advance(p);
+        ast::Expr* inner = parse_expr(p);
+        p_expect(p, lx::TokenKind::RPAREN, "expected ')'");
+        return inner;
+    }
+    p_error(p, "expected expression", t);
+    return 0;
+}
+
+/* precedence climbing over + - * / */
+ast::Expr* parse_binary(Parser* p, i64 min_prec) {
+    if (p->failed != 0) { return 0; }
+    ast::Expr* lhs = parse_primary(p);
+    if (p->failed != 0) { return lhs; }
+    while (true) {
+        lx::Token t = p_peek(p);
+        ast::BinOp op = ast::BinOp::OP_ADD;
+        if (t.kind == lx::TokenKind::STAR) { op = ast::BinOp::OP_MUL; }
+        else {
+            if (t.kind == lx::TokenKind::SLASH) { op = ast::BinOp::OP_DIV; }
+            else {
+                if (t.kind == lx::TokenKind::PLUS) { op = ast::BinOp::OP_ADD; }
+                else {
+                    if (t.kind == lx::TokenKind::MINUS) { op = ast::BinOp::OP_SUB; }
+                    else { break; }
+                }
+            }
+        }
+        if (prec_of(op) < min_prec) { break; }
+        p_advance(p);
+        ast::Expr* rhs = parse_binary(p, prec_of(op) + 1);
+        lhs = ast::new_binary(p->a, lhs, op, rhs);
+    }
+    return lhs;
+}
+
+ast::Expr* parse_expr(Parser* p) {
+    return parse_binary(p, 0);
+}
+
+/* ---- statements ---- */
+
+ast::Stmt* parse_stmt(Parser* p) {
+    if (p->failed != 0) { return 0; }
+    lx::Token t = p_peek(p);
+
+    if (p_kw(p, "var") != 0) {
+        p_advance(p);
+        lx::Token name = p_expect(p, lx::TokenKind::IDENT, "expected variable name");
+        p_expect(p, lx::TokenKind::EQUAL, "expected '=' in var declaration");
+        ast::Expr* init = parse_expr(p);
+        p_expect(p, lx::TokenKind::SEMI, "expected ';' after var declaration");
+        if (p->failed != 0) { return 0; }
+        return ast::new_var_decl(p->a, name.value, init);
+    }
+
+    if (p_kw(p, "return") != 0) {
+        p_advance(p);
+        ast::Expr* value = parse_expr(p);
+        p_expect(p, lx::TokenKind::SEMI, "expected ';' after return value");
+        if (p->failed != 0) { return 0; }
+        return ast::new_return(p->a, value);
+    }
+
+    /* expression statement */
+    ast::Expr* e = parse_expr(p);
+    p_expect(p, lx::TokenKind::SEMI, "expected ';' after expression");
+    if (p->failed != 0) { return 0; }
+    return ast::new_expr_stmt(p->a, e);
+}
+
+/* ---- declarations ---- */
+
+/* Fixed capacities for arena-allocated arrays (Vatric has no vectors here). */
+u64 param_cap() { return 16; }
+u64 param_sz() { return 16; }   /* ast::Param = byte* + byte* */
+u64 body_cap() { return 64; }
+u64 ptr_sz() { return 8; }      /* one ast::Stmt* slot */
+u64 funcdecl_sz() { return 48; }/* ast::FuncDecl = 5 words */
+u64 program_sz() { return 16; } /* ast::Program = 2 words */
+
+/* func IDENT '(' params? ')' '{' stmt* '}'  (params: `type name` comma-list) */
+ast::FuncDecl* parse_func(Parser* p) {
+    if (p->failed != 0) { return 0; }
+    lx::Token t = p_peek(p);
+    if (p_kw(p, "func") == 0) {
+        p_error(p, "expected 'func'", t);
+        return 0;
+    }
+    p_advance(p);
+    lx::Token name = p_expect(p, lx::TokenKind::IDENT, "expected function name");
+    p_expect(p, lx::TokenKind::LPAREN, "expected '(' after function name");
+
+    ast::Param* params = mem::arena_alloc(p->a, param_cap() * param_sz());
+    i64 nparams = 0;
+    if (p_check(p, lx::TokenKind::RPAREN) == 0) {
+        while (true) {
+            lx::Token ty = p_expect(p, lx::TokenKind::IDENT, "expected parameter type");
+            lx::Token pn = p_expect(p, lx::TokenKind::IDENT, "expected parameter name");
+            if (p->failed != 0) { return 0; }
+            params[nparams].name = pn.value;
+            params[nparams].ty = ty.value;
+            nparams = nparams + 1;
+            if (p_match(p, lx::TokenKind::COMMA) != 0) { continue; }
+            break;
+        }
+    }
+    p_expect(p, lx::TokenKind::RPAREN, "expected ')' after parameters");
+    p_expect(p, lx::TokenKind::LBRACE, "expected '{' to open function body");
+
+    ast::Stmt** body = mem::arena_alloc(p->a, body_cap() * ptr_sz());
+    i64 nbody = 0;
+    while (p_check(p, lx::TokenKind::RBRACE) == 0 &&
+           p_check(p, lx::TokenKind::EOF) == 0) {
+        ast::Stmt* s = parse_stmt(p);
+        if (p->failed != 0) {
+            p_synchronize(p);
+            if (p_check(p, lx::TokenKind::RBRACE) != 0) { break; }
+            continue;
+        }
+        body[nbody] = s;
+        nbody = nbody + 1;
+    }
+    p_expect(p, lx::TokenKind::RBRACE, "expected '}' to close function body");
+    if (p->failed != 0) { return 0; }
+
+    ast::FuncDecl* fd = mem::arena_alloc(p->a, funcdecl_sz());
+    fd->name = name.value;
+    fd->ret = "";
+    fd->params = params;
+    fd->nparams = nparams;
+    fd->body = body;
+    fd->nbody = nbody;
+    return fd;
+}
+
+/* program: a sequence of function declarations. */
+ast::Program* parse_program(Parser* p) {
+    ast::FuncDecl** funcs = mem::arena_alloc(p->a, body_cap() * ptr_sz());
+    i64 n = 0;
+    while (p_check(p, lx::TokenKind::EOF) == 0) {
+        ast::FuncDecl* fd = parse_func(p);
+        if (p->failed != 0) {
+            p_synchronize(p);
+            if (p_check(p, lx::TokenKind::EOF) != 0) { break; }
+            continue;
+        }
+        funcs[n] = fd;
+        n = n + 1;
+    }
+    ast::Program* prog = mem::arena_alloc(p->a, program_sz());
+    prog->funcs = funcs;
+    prog->nfuncs = n;
+    return prog;
+}

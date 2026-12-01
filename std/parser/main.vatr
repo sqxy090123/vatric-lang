@@ -1,0 +1,281 @@
+/* std/parser/main.vatr -- driver for the Vatric parser (task 13).
+ *
+ * Feeds several Vatric source snippets through the std/lexer, builds an AST
+ * with the std/parser, and prints each AST as nested-parenthesis S-expressions
+ * so the tree shape (especially operator precedence and parenthesis grouping)
+ * is directly visible.
+ *
+ * Prints one block per test case. On a syntax error the parser does not crash:
+ * it reports "PARSE ERROR line N: <msg> (found '<lexeme>')" and continues.
+ */
+
+use "../../stdlib/memory.vatr" as mem;
+use "../lexer/lexer.vatr" as lx;
+use "ast.vatr" as ast;
+use "parser.vatr" as ps;
+
+/* ---- output buffer helpers ---- */
+
+u64 append_str(byte* buf, u64 p, byte* s) {
+    u64 i = 0;
+    while (s[i] != 0) {
+        buf[p] = s[i];
+        p = p + 1;
+        i = i + 1;
+    }
+    return p;
+}
+
+u64 append_char(byte* buf, u64 p, u8 c) {
+    buf[p] = c;
+    return p + 1;
+}
+
+/* Append a signed i64 in decimal. Self-contained i64 digit loop (an i64
+ * magnitude cannot be passed to append_u64, which takes u64). */
+u64 append_i64(byte* buf, u64 p, i64 v) {
+    if (v == 0) { return append_char(buf, p, '0'); }
+    [u8; 24] rev;
+    u64 n = 0;
+    i64 x = v;
+    if (x < 0) {
+        p = append_char(buf, p, '-');
+        x = 0 - x;
+    }
+    while (x > 0) {
+        rev[n] = digit_char_i(x % 10);
+        n = n + 1;
+        x = x / 10;
+    }
+    u64 k = n;
+    while (k > 0) {
+        k = k - 1;
+        p = append_char(buf, p, rev[k]);
+    }
+    return p;
+}
+
+u8 digit_char_i(i64 d) {
+    if (d == 0) { return '0'; }
+    if (d == 1) { return '1'; }
+    if (d == 2) { return '2'; }
+    if (d == 3) { return '3'; }
+    if (d == 4) { return '4'; }
+    if (d == 5) { return '5'; }
+    if (d == 6) { return '6'; }
+    if (d == 7) { return '7'; }
+    if (d == 8) { return '8'; }
+    return '9';
+}
+
+u8 digit_char(u64 d) {
+    if (d == 0) { return '0'; }
+    if (d == 1) { return '1'; }
+    if (d == 2) { return '2'; }
+    if (d == 3) { return '3'; }
+    if (d == 4) { return '4'; }
+    if (d == 5) { return '5'; }
+    if (d == 6) { return '6'; }
+    if (d == 7) { return '7'; }
+    if (d == 8) { return '8'; }
+    return '9';
+}
+
+/* Append an unsigned u64 in decimal (used for line numbers). */
+u64 append_u64(byte* buf, u64 p, u64 v) {
+    if (v == 0) { return append_char(buf, p, '0'); }
+    [u8; 24] rev;
+    u64 n = 0;
+    u64 x = v;
+    while (x > 0) {
+        rev[n] = digit_char(x % 10);
+        n = n + 1;
+        x = x / 10;
+    }
+    u64 k = n;
+    while (k > 0) {
+        k = k - 1;
+        p = append_char(buf, p, rev[k]);
+    }
+    return p;
+}
+
+/* ---- AST printers (nested parentheses) ---- */
+
+byte* op_symbol(ast::BinOp op) {
+    if (op == ast::BinOp::OP_ADD) { return "+"; }
+    if (op == ast::BinOp::OP_SUB) { return "-"; }
+    if (op == ast::BinOp::OP_MUL) { return "*"; }
+    if (op == ast::BinOp::OP_DIV) { return "/"; }
+    return "?";
+}
+
+u64 print_expr(byte* buf, u64 p, ast::Expr* e) {
+    if (e == 0) { return append_str(buf, p, "null"); }
+    match (*e) {
+        ast::Expr::IntLit(v) => {
+            p = append_str(buf, p, "IntLit(");
+            p = append_i64(buf, p, v);
+            p = append_char(buf, p, ')');
+        }
+        ast::Expr::Var(name) => {
+            p = append_str(buf, p, "Var(");
+            p = append_str(buf, p, name);
+            p = append_char(buf, p, ')');
+        }
+        ast::Expr::Binary(lhs, op, rhs) => {
+            p = append_str(buf, p, "Binary( ");
+            p = print_expr(buf, p, lhs);
+            p = append_str(buf, p, " ");
+            p = append_str(buf, p, op_symbol(op));
+            p = append_str(buf, p, " ");
+            p = print_expr(buf, p, rhs);
+            p = append_str(buf, p, " )");
+        }
+        _ => { }
+    }
+    return p;
+}
+
+u64 print_stmt(byte* buf, u64 p, ast::Stmt* s) {
+    if (s == 0) { return append_str(buf, p, "null"); }
+    match (*s) {
+        ast::Stmt::VarDecl(name, init) => {
+            p = append_str(buf, p, "VarDecl(");
+            p = append_str(buf, p, name);
+            p = append_str(buf, p, ", ");
+            p = print_expr(buf, p, init);
+            p = append_char(buf, p, ')');
+        }
+        ast::Stmt::ReturnStmt(value) => {
+            p = append_str(buf, p, "Return(");
+            p = print_expr(buf, p, value);
+            p = append_char(buf, p, ')');
+        }
+        ast::Stmt::ExprStmt(expr) => {
+            p = append_str(buf, p, "ExprStmt(");
+            p = print_expr(buf, p, expr);
+            p = append_char(buf, p, ')');
+        }
+        _ => { }
+    }
+    return p;
+}
+
+u64 print_func(byte* buf, u64 p, ast::FuncDecl* fd) {
+    p = append_str(buf, p, "FuncDecl(");
+    p = append_str(buf, p, fd->name);
+    p = append_str(buf, p, " params[");
+    i64 i = 0;
+    while (i < fd->nparams) {
+        if (i > 0) { p = append_str(buf, p, ", "); }
+        p = append_str(buf, p, fd->params[i].ty);
+        p = append_char(buf, p, ' ');
+        p = append_str(buf, p, fd->params[i].name);
+        i = i + 1;
+    }
+    p = append_str(buf, p, "] body[");
+    i = 0;
+    while (i < fd->nbody) {
+        if (i > 0) { p = append_str(buf, p, ", "); }
+        p = print_stmt(buf, p, fd->body[i]);
+        i = i + 1;
+    }
+    p = append_str(buf, p, "])");
+    return p;
+}
+
+/* ---- test driver ---- */
+
+/* lex a NUL-terminated source string and report its token count. */
+void flush(byte* buf, u64 p) {
+    buf[p] = 0;
+    __vatr_print(buf);
+}
+
+void run_stmt(byte* buf, byte* label, byte* src) {
+    mem::Arena a = mem::arena_new();
+    lx::VecToken toks;
+    u64 cap = 8;
+    toks.data = malloc(cap * 24);
+    toks.length = 0;
+    toks.capacity = cap;
+
+    u64 n = 0;
+    while (src[n] != 0) { n = n + 1; }
+    lx::lex(src, n, &a, &toks);
+
+    ps::Parser* parser = ps::parser_new(&a, &toks);
+    ast::Stmt* s = ps::parse_stmt(parser);
+
+    u64 p = append_str(buf, 0, label);
+    p = append_str(buf, p, " -> ");
+    if (parser->failed != 0) {
+        p = append_str(buf, p, "PARSE ERROR line ");
+        p = append_u64(buf, p, parser->err_line);
+        p = append_str(buf, p, ": ");
+        p = append_str(buf, p, parser->err);
+        p = append_str(buf, p, " (found '");
+        p = append_str(buf, p, parser->err_found);
+        p = append_str(buf, p, "')");
+    } else {
+        p = print_stmt(buf, p, s);
+    }
+    flush(buf, p);
+
+    mem::arena_free(&a);
+    free(toks.data);
+}
+
+void run_func(byte* buf, byte* label, byte* src) {
+    mem::Arena a = mem::arena_new();
+    lx::VecToken toks;
+    u64 cap = 64;
+    toks.data = malloc(cap * 24);
+    toks.length = 0;
+    toks.capacity = cap;
+
+    u64 n = 0;
+    while (src[n] != 0) { n = n + 1; }
+    lx::lex(src, n, &a, &toks);
+
+    ps::Parser* parser = ps::parser_new(&a, &toks);
+    ast::FuncDecl* fd = ps::parse_func(parser);
+
+    u64 p = append_str(buf, 0, label);
+    p = append_str(buf, p, " -> ");
+    if (parser->failed != 0) {
+        p = append_str(buf, p, "PARSE ERROR line ");
+        p = append_u64(buf, p, parser->err_line);
+        p = append_str(buf, p, ": ");
+        p = append_str(buf, p, parser->err);
+        p = append_str(buf, p, " (found '");
+        p = append_str(buf, p, parser->err_found);
+        p = append_str(buf, p, "')");
+    } else {
+        p = print_func(buf, p, fd);
+    }
+    flush(buf, p);
+
+    mem::arena_free(&a);
+    free(toks.data);
+}
+
+i32 main() {
+    byte* buf = malloc(4096);
+
+    /* precedence: * binds tighter than + */
+    run_stmt(buf, "T1 prec   ", "var x = 1 + 2 * 3;");
+    /* left-associativity of same-precedence operators */
+    run_stmt(buf, "T2 assoc  ", "var y = 1 + 2 + 3;");
+    /* parentheses override precedence */
+    run_stmt(buf, "T3 paren  ", "var a = 1 + 2;");
+    run_stmt(buf, "T4 paren2 ", "var b = (1 + 2) * 3;");
+    /* function declaration with params and a body */
+    run_func(buf, "T5 func   ", "func add(int a, int b) { return a + b; }");
+    /* error recovery: `var x = ;` must not crash -- report and continue */
+    run_stmt(buf, "T6 error  ", "var z = ;");
+
+    free(buf);
+    return 0;
+}

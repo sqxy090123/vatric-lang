@@ -1,0 +1,103 @@
+/* std/parser/ast.vatr -- AST node definitions for the Vatric parser (task 13).
+ *
+ * The AST is highly recursive, so expression and statement nodes are modelled
+ * as multi-payload enums and recursion is broken with pointers (`Expr*`):
+ * a variant never embeds an `Expr` by value (that would make the enum's size
+ * unbounded); it stores an `Expr*` instead.
+ *
+ * Memory: every AST node is allocated from a caller-supplied Arena. Vatric has
+ * no `sizeof`, so we allocate a fixed generous stride (NODE_SZ) per node -- a
+ * bump allocator wastes the slack, which is harmless.
+ */
+
+use "../../stdlib/memory.vatr" as mem;
+
+/* Binary operators. Kept distinct from the lexer's TokenKind so the AST stays
+ * semantically pure and is not polluted by the token vocabulary. */
+enum BinOp {
+    OP_ADD, OP_SUB, OP_MUL, OP_DIV
+}
+
+/* Expressions. `Binary` holds `Expr*` children to break the recursion.
+ * Variant payloads are declared as types only; binding names are introduced
+ * in `match` arms. */
+enum Expr {
+    IntLit(i64),
+    Var(byte*),
+    Binary(Expr*, BinOp, Expr*)
+}
+
+/* Statements. */
+enum Stmt {
+    VarDecl(byte*, Expr*),
+    ReturnStmt(Expr*),
+    ExprStmt(Expr*)
+}
+
+/* A function parameter: `type name`. */
+struct Param {
+    byte* name;
+    byte* ty;
+}
+
+/* A top-level function declaration: `func ret name(params) { stmts }`.
+ * Params and body are arena-allocated arrays with an explicit count (Vatric
+ * has no built-in vectors). */
+struct FuncDecl {
+    byte* name;
+    byte* ret;
+    Param* params;
+    i64 nparams;
+    Stmt** body;
+    i64 nbody;
+}
+
+/* A parsed compilation unit: a list of function declarations. */
+struct Program {
+    FuncDecl** funcs;
+    i64 nfuncs;
+}
+
+/* Fixed arena stride for one AST node (Expr / Stmt). The largest variant
+ * (Expr::Binary = tag + 3 words) fits well within 64 bytes; the bump
+ * allocator simply wastes the slack. Vatric has no top-level variables and no
+ * `sizeof`, so the stride is exposed as a function. */
+u64 node_sz() { return 64; }
+
+/* ---- constructors (allocate from the arena, then initialise) ---- */
+
+Expr* new_int_lit(mem::Arena* a, i64 value) {
+    Expr* e = mem::arena_alloc(a, node_sz());
+    *e = Expr::IntLit(value);
+    return e;
+}
+
+Expr* new_var(mem::Arena* a, byte* name) {
+    Expr* e = mem::arena_alloc(a, node_sz());
+    *e = Expr::Var(name);
+    return e;
+}
+
+Expr* new_binary(mem::Arena* a, Expr* lhs, BinOp op, Expr* rhs) {
+    Expr* e = mem::arena_alloc(a, node_sz());
+    *e = Expr::Binary(lhs, op, rhs);
+    return e;
+}
+
+Stmt* new_var_decl(mem::Arena* a, byte* name, Expr* init) {
+    Stmt* s = mem::arena_alloc(a, node_sz());
+    *s = Stmt::VarDecl(name, init);
+    return s;
+}
+
+Stmt* new_return(mem::Arena* a, Expr* value) {
+    Stmt* s = mem::arena_alloc(a, node_sz());
+    *s = Stmt::ReturnStmt(value);
+    return s;
+}
+
+Stmt* new_expr_stmt(mem::Arena* a, Expr* expr) {
+    Stmt* s = mem::arena_alloc(a, node_sz());
+    *s = Stmt::ExprStmt(expr);
+    return s;
+}
