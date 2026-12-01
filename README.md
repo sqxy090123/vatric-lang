@@ -19,6 +19,7 @@ vatricc <file.vatr> -o <output>            # 编译为可执行文件
 vatricc <file.vatr> -emit-obj -o <output>  # 编译为对象文件
 vatricc <file.vatr> -emit-llvm             # 打印 LLVM IR
 vatricc <file.vatr> --emit-cuda            # 生成 CUDA 代码（GPU 骨架，见下）
+vatricc <file.vatr> --backend=vm [-o out]  # 编译为 VM 字节码（.vatbc，见下）
 vatricc <file.vatr> --dump-tokens          # 打印 token 流
 vatricc <file.vatr> --dump-ast             # 打印 AST
 vatricc <file.vatr> --dump-layout          # 打印 struct 布局
@@ -118,9 +119,27 @@ public kernel vec_add(float* a, float* b, int n) {
 }
 ```
 
+## VM 后端（第二后端：字节码解释器）
+
+`--backend=vm` 不调用 LLVM，而是把类型检查后的程序编译为 Vatric 字节码（VBC），输出 `.vatbc` 文件。
+`vatrvm` 是一个独立解释器，加载 `.vatbc` 并执行，`main` 的返回值即进程退出码。
+
+```
+vatricc prog.vatr --backend=vm -o prog.vatbc   # 编译为字节码
+vatrvm prog.vatbc                               # 解释执行
+vatrvm --trace prog.vatbc                       # 逐指令打印 [PC: 0xXXXX] Opcode: MUL, SP: 12
+```
+
+- 64 位栈机：值栈 65536 槽、调用深度上限 1024。
+- 指令：算术/比较（有符号/无符号/浮点双 opcode）、`LOAD/STORE/DUP/POP`、`JMP/JZ/JNZ`、`CALL/RET/RETV`、字面量 `PUSH_I64/PUSH_U64/PUSH_F64/PUSH_STR`。
+- 支持：数值/字符串字面量、`let/var/const`、`if/else`、`while`、`for`（编译期转为 `if`+`JMP`）、函数调用（含递归）、整数/浮点算术与比较。
+- 暂不支持：指针/解引用/取址、struct、数组、`parallel_for/spawn/sync`、GPU kernel —— 编译期报 `VM backend not supported yet`。
+- 运行时安全：除 0、栈溢出、调用深度超限、非法 Opcode、越界跳转均打印 `VM Runtime Error` 并退出，绝不触发宿主机 SEGV。
+- 与 LLVM 后端一致性：同一程序在两个后端的退出码一致（e2e 校验）。
+
 ## 测试
 
 - `tests/test_lexer.c`、`tests/test_parser.c`、`tests/test_typecheck.c`：单元测试
-- `tests/test_e2e.c`：端到端（编译 + 运行 fixture，含 `--relax-types`、`--emit-cuda`、并行原语、性能冒烟）
+- `tests/test_e2e.c`：端到端（编译 + 运行 fixture，含 `--relax-types`、`--emit-cuda`、并行原语、VM 后端一致性/安全、性能冒烟）
 
 运行：`ctest --test-dir build`

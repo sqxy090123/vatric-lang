@@ -1,0 +1,31 @@
+// VM backend fixture: while + for loops + nested if/else. sum_for(10)=45,
+// sum_while(10)=45, so main returns 45 -> exit code 45 on both backends.
+
+i64 sum_for(i64 n) {
+    i64 s = 0;
+    for (i64 i = 0; i < n; i = i + 1) {
+        s = s + i;
+    }
+    return s;
+}
+
+i64 sum_while(i64 n) {
+    i64 i = 0;
+    i64 s = 0;
+    while (i < n) {
+        s = s + i;
+        i = i + 1;
+    }
+    return s;
+}
+
+i64 main() {
+    i64 a = sum_for(10);
+    i64 b = sum_while(10);
+    if (a == 45) {
+        if (b == 45) {
+            return 45;
+        }
+    }
+    return 0;
+}

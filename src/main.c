@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include "vatr_arena.h"
 #include "vatr_ast.h"
+#include "vatr_bc.h"
 #include "vatr_codegen.h"
 #include "vatr_cuda.h"
 #include "vatr_error.h"
@@ -30,6 +31,8 @@ static void print_usage(const char *prog) {
                     "generate CUDA + host skeleton\n", prog);
     fprintf(stderr, "       %s <file.vatr> [-emit-obj|-o <output>] "
                     "[--relax-types]  (enable implicit widening)\n", prog);
+    fprintf(stderr, "       %s <file.vatr> --backend=vm [-o <output.vatbc>] "
+                    "compile to VM bytecode\n", prog);
 }
 
 static char *read_whole_file(const char *path, size_t *out_len) {
@@ -241,6 +244,50 @@ done:
     return rc;
 }
 
+/* Compile a parsed program to VBC bytecode (.vatbc) for the VM backend. */
+static int compile_to_bc(const char *path, const char *src, size_t len,
+                         const char *out_path, int relax_types) {
+    (void)path;
+    VatrArena *arena = vatr_arena_create(0);
+    int rc = 1;
+
+    VatrLexResult lex = vatr_lex(src, len, arena);
+    for (size_t i = 0; i < lex.error_count; ++i) print_error(&lex.errors[i]);
+    if (lex.error_count > 0) goto done;
+
+    VatrParseResult par = vatr_parse(lex.tokens, lex.token_count, arena);
+    for (size_t i = 0; i < par.error_count; ++i) print_error(&par.errors[i]);
+    if (par.error_count > 0 || !par.program) goto done;
+
+    VatrTypeOptions topts;
+    memset(&topts, 0, sizeof(topts));
+    topts.relax_types = relax_types;
+    VatrHir hir = vatr_hir_build(par.program, arena, &topts);
+    for (size_t i = 0; i < hir.types.error_count; ++i)
+        print_error(&hir.types.errors[i]);
+    for (size_t i = 0; i < hir.types.warning_count; ++i)
+        print_error(&hir.types.warnings[i]);
+    if (hir.types.error_count > 0) goto done;
+
+    VatrError cerr;
+    VatrBcModule *m = vatr_bc_compile(&hir, arena, &cerr);
+    if (!m) {
+        print_error(&cerr);
+        goto done;
+    }
+    if (vatr_bc_write(m, out_path, &cerr) != 0) {
+        print_error(&cerr);
+        goto done;
+    }
+    fprintf(stderr, "wrote %s (VM backend, %zu function%s, %zu const%s)\n",
+            out_path, m->n_funcs, m->n_funcs == 1 ? "" : "s",
+            m->n_consts, m->n_consts == 1 ? "" : "s");
+    rc = 0;
+done:
+    vatr_arena_destroy(arena);
+    return rc;
+}
+
 static int dump_layout(const char *path, const char *src, size_t len) {
     (void)path;
     VatrArena *arena = vatr_arena_create(0);
@@ -323,10 +370,11 @@ int main(int argc, char **argv) {
         return rc;
     }
 
-    /* compile mode: <input> [-emit-obj|-emit-llvm|--emit-cuda] [-o output] */
+    /* compile mode: <input> [-emit-obj|-emit-llvm|--emit-cuda|--backend=vm] */
     const char *path = mode;
     const char *out_path = NULL;
-    int emit_object = 0, emit_ir = 0, emit_cuda = 0, relax_types = 0;
+    int emit_object = 0, emit_ir = 0, emit_cuda = 0, backend_vm = 0,
+        relax_types = 0;
     for (int i = 2; i < argc; ++i) {
         if (strcmp(argv[i], "-o") == 0 && i + 1 < argc) {
             out_path = argv[++i];
@@ -336,6 +384,9 @@ int main(int argc, char **argv) {
             emit_ir = 1;
         } else if (strcmp(argv[i], "--emit-cuda") == 0) {
             emit_cuda = 1;
+        } else if (strcmp(argv[i], "--backend=vm") == 0 ||
+                   strcmp(argv[i], "-backend=vm") == 0) {
+            backend_vm = 1;
         } else if (strcmp(argv[i], "--relax-types") == 0) {
             relax_types = 1;
         } else {
@@ -403,6 +454,29 @@ int main(int argc, char **argv) {
             derive_prefix(path, prefix, sizeof(prefix));
         }
         int rc = emit_cuda_files(src, len, prefix, relax_types);
+        free(src);
+        return rc;
+    }
+
+    if (backend_vm) {
+        size_t len = 0;
+        char *src = read_whole_file(path, &len);
+        if (!src) {
+            VatrError e;
+            vatr_error_set(&e, VATR_ERR_IO_OPEN_FAILED, 0, 0,
+                           "cannot open file '%s'", path);
+            print_error(&e);
+            return 1;
+        }
+        char bc_path[2048];
+        if (out_path) {
+            snprintf(bc_path, sizeof(bc_path), "%s", out_path);
+        } else {
+            char prefix[1024];
+            derive_prefix(path, prefix, sizeof(prefix));
+            snprintf(bc_path, sizeof(bc_path), "%s.vatbc", prefix);
+        }
+        int rc = compile_to_bc(path, src, len, bc_path, relax_types);
         free(src);
         return rc;
     }

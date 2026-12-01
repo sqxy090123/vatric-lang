@@ -30,6 +30,7 @@ add_library(vatric_core STATIC
     src/parser/vatr_parser.c
     src/typecheck/vatr_type.c
     src/ir/vatr_hir.c
+    src/ir/vatr_bc.c
     src/backend/vatr_codegen.c
     src/backend/vatr_cuda.c
 )
@@ -42,6 +43,10 @@ target_link_options(vatric_core PUBLIC ${LLVM_LDFLAGS})
 add_executable(vatricc src/main.c)
 target_link_libraries(vatricc PRIVATE vatric_core)
 target_compile_options(vatricc PRIVATE -Wall -Wextra -Wpedantic)
+
+add_executable(vatrvm src/vm/vatrvm.c)
+target_link_libraries(vatrvm PRIVATE vatric_core)
+target_compile_options(vatrvm PRIVATE -Wall -Wextra -Wpedantic)
 
 enable_testing()
 add_executable(test_lexer tests/test_lexer.c)
@@ -63,4 +68,5 @@ add_executable(test_e2e tests/test_e2e.c)
 target_link_libraries(test_e2e PRIVATE vatric_core)
 target_compile_options(test_e2e PRIVATE -Wall -Wextra -Wpedantic)
 add_test(NAME test_e2e COMMAND test_e2e
-    $<TARGET_FILE:vatricc> ${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures)
+    $<TARGET_FILE:vatricc> $<TARGET_FILE:vatrvm>
+    ${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures)

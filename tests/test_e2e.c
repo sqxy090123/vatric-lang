@@ -157,6 +157,39 @@ static int run_cmd_out(const char *const argv[], char **buf) {
     return -1;
 }
 
+/* Capture a command's stderr into `buf` (caller frees). Returns exit status. */
+static int run_cmd_err(const char *const argv[], char **buf) {
+    int fds[2];
+    if (pipe(fds) != 0) return -1;
+    pid_t pid = fork();
+    if (pid < 0) { close(fds[0]); close(fds[1]); return -1; }
+    if (pid == 0) {
+        dup2(fds[1], 2);
+        close(fds[0]);
+        close(fds[1]);
+        execv(argv[0], (char *const *)argv);
+        _exit(127);
+    }
+    close(fds[1]);
+    size_t cap = 4096, len = 0;
+    char *acc = malloc(cap);
+    if (!acc) { close(fds[0]); return -1; }
+    for (;;) {
+        if (len + 1 >= cap) { cap *= 2; acc = realloc(acc, cap); }
+        ssize_t r = read(fds[0], acc + len, cap - len - 1);
+        if (r <= 0) break;
+        len += (size_t)r;
+    }
+    close(fds[0]);
+    acc[len] = '\0';
+    *buf = acc;
+    int status = 0;
+    if (waitpid(pid, &status, 0) < 0) return -1;
+    if (WIFEXITED(status)) return WEXITSTATUS(status);
+    if (WIFSIGNALED(status)) return 128 + WTERMSIG(status);
+    return -1;
+}
+
 /* Task B IR marker check: the emitted LLVM IR must retain the parallel
  * semantics -- pthread_create/pthread_join calls and generated workers. */
 static void ir_parallel_marker_check(const char *vatricc, const char *fixtures) {
@@ -354,13 +387,91 @@ static void parallel_perf_check(const char *vatricc, const char *fixtures,
     CHECK_EQ(run_cmd(run, 0), 0); /* prints timings, 0 = correct + speedup */
 }
 
+/* Task 7: VM backend. Compile fixtures to .vatbc with --backend=vm, run them
+ * with vatrvm, and compare exit codes against the native (LLVM) backend. */
+static void vm_backend_check(const char *vatricc, const char *vatrvm,
+                             const char *fixtures, const char *tmp_dir) {
+    char src[1024], bc[1024], exe[1024];
+
+    /* 1) fact(7)=5040: native exit == VM exit == 176 (5040 & 0xFF) */
+    snprintf(src, sizeof(src), "%s/vm_fact.vatr", fixtures);
+    snprintf(bc, sizeof(bc), "%s/vm_fact.vatbc", tmp_dir);
+    const char *cbc[] = {vatricc, src, "--backend=vm", "-o", bc, NULL};
+    CHECK_EQ(run_cmd(cbc, 1), 0);
+    const char *runvm[] = {vatrvm, bc, NULL};
+    CHECK_EQ(run_cmd(runvm, 1), 176);
+    snprintf(exe, sizeof(exe), "%s/vm_fact_exe", tmp_dir);
+    const char *cbin[] = {vatricc, src, "-o", exe, NULL};
+    CHECK_EQ(run_cmd(cbin, 1), 0);
+    const char *runbin[] = {exe, NULL};
+    CHECK_EQ(run_cmd(runbin, 1), 176);
+
+    /* 2) while + for loops: VM exit == 45 */
+    snprintf(src, sizeof(src), "%s/vm_loop.vatr", fixtures);
+    snprintf(bc, sizeof(bc), "%s/vm_loop.vatbc", tmp_dir);
+    const char *cbc2[] = {vatricc, src, "--backend=vm", "-o", bc, NULL};
+    CHECK_EQ(run_cmd(cbc2, 1), 0);
+    const char *runvm2[] = {vatrvm, bc, NULL};
+    CHECK_EQ(run_cmd(runvm2, 1), 45);
+
+    /* 3) --trace prints a per-instruction line to stderr */
+    {
+        char *trace = NULL;
+        const char *t[] = {vatrvm, "--trace", bc, NULL};
+        CHECK_EQ(run_cmd_err(t, &trace), 45);
+        CHECK(trace && strstr(trace, "[PC: 0x") != NULL);
+        CHECK(trace && strstr(trace, "Opcode:") != NULL);
+        free(trace);
+    }
+
+    /* 4) unsupported constructs must fail at compile time */
+    snprintf(src, sizeof(src), "%s/pf_sum.vatr", fixtures);  /* parallel_for */
+    const char *rej[] = {vatricc, src, "--backend=vm", "-o", bc, NULL};
+    CHECK(run_cmd(rej, 1) != 0);
+    snprintf(src, sizeof(src), "%s/layout.vatr", fixtures);  /* struct */
+    const char *rej2[] = {vatricc, src, "--backend=vm", "-o", bc, NULL};
+    CHECK(run_cmd(rej2, 1) != 0);
+
+    /* 5) runtime error: integer division by zero => exit 2 + message */
+    snprintf(src, sizeof(src), "%s/vm_divzero.vatr", fixtures);
+    snprintf(bc, sizeof(bc), "%s/vm_divzero.vatbc", tmp_dir);
+    const char *cdz[] = {vatricc, src, "--backend=vm", "-o", bc, NULL};
+    CHECK_EQ(run_cmd(cdz, 1), 0);
+    {
+        char *err = NULL;
+        const char *rdz[] = {vatrvm, bc, NULL};
+        CHECK_EQ(run_cmd_err(rdz, &err), 2);
+        CHECK(err && strstr(err, "VM Runtime Error") != NULL);
+        free(err);
+    }
+
+    /* 6) malformed bytecode => load error, exit 3 (no SEGV) */
+    {
+        char mb[1024];
+        snprintf(mb, sizeof(mb), "%s/malformed.vatbc", tmp_dir);
+        FILE *f = fopen(mb, "wb");
+        if (f) {
+            fwrite("VBC\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+                   "\x00\x00\x00\x00\x00\x00\xff", 1, 20, f);
+            fclose(f);
+        }
+        char *err = NULL;
+        const char *rm[] = {vatrvm, mb, NULL};
+        CHECK_EQ(run_cmd_err(rm, &err), 3);
+        CHECK(err && strstr(err, "VM") != NULL);
+        free(err);
+    }
+}
+
 int main(int argc, char **argv) {
-    if (argc < 3) {
-        fprintf(stderr, "usage: %s <vatricc> <fixtures-dir>\n", argv[0]);
+    if (argc < 4) {
+        fprintf(stderr, "usage: %s <vatricc> <vatrvm> <fixtures-dir>\n",
+                argv[0]);
         return 2;
     }
     const char *vatricc = argv[1];
-    const char *fixtures = argv[2];
+    const char *vatrvm = argv[2];
+    const char *fixtures = argv[3];
     char tmp_dir[] = "/tmp/vatr_e2e_XXXXXX";
     if (!mkdtemp(tmp_dir)) {
         fprintf(stderr, "cannot create temp dir\n");
@@ -392,6 +503,9 @@ int main(int argc, char **argv) {
     /* task 6: --emit-cuda generates CUDA + host skeleton (no GPU needed) */
     cuda_emit_check(vatricc, fixtures, tmp_dir);
     cuda_syntax_check(vatricc, fixtures, tmp_dir);
+
+    /* task 7: VM backend (.vatbc + vatrvm) consistency and safety */
+    vm_backend_check(vatricc, vatrvm, fixtures, tmp_dir);
 
     /* negative: non-integer parallel_for range must not compile */
     expect_compile_fail(vatricc, fixtures, "pf_neg_float", tmp_dir);

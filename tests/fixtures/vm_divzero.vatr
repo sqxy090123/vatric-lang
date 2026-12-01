@@ -1,0 +1,8 @@
+// VM backend negative runtime fixture: integer division by zero must produce
+// a "VM Runtime Error" (exit code 2 from vatrvm), never a host SEGV.
+
+i64 main() {
+    i64 a = 10;
+    i64 b = 0;
+    return a / b;
+}
