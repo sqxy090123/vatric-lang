@@ -48,6 +48,8 @@ typedef enum VatrNodeKind {
     VATR_NODE_BLOCK,
     VATR_NODE_EXPR_STMT,
     VATR_NODE_MATCH,
+    VATR_NODE_BREAK,
+    VATR_NODE_CONTINUE,
 
     /* struct body elements */
     VATR_NODE_STRUCT_FIELD,
@@ -65,6 +67,7 @@ typedef enum VatrNodeKind {
 
     /* expressions */
     VATR_NODE_INT_LIT,
+    VATR_NODE_CHAR_LIT,
     VATR_NODE_FLOAT_LIT,
     VATR_NODE_STRING_LIT,
     VATR_NODE_BOOL_LIT,
@@ -232,6 +235,10 @@ typedef struct {
 } VatrExprStmtNode;
 
 typedef struct {
+    int unused; /* break/continue carry no payload */
+} VatrLoopCtrlNode;
+
+typedef struct {
     VatrToken name;
     VatrNode *type;
     VatrAccess access; /* public/private */
@@ -263,6 +270,10 @@ typedef struct {
 typedef struct {
     VatrToken tok;
 } VatrIntLitNode;
+
+typedef struct {
+    VatrToken tok; /* CHAR: decoded byte in str_value[0] */
+} VatrCharLitNode;
 
 typedef struct {
     VatrToken tok;
@@ -340,6 +351,7 @@ struct VatrNode {
         VatrParallelForNode parallel_for;
         VatrBlockNode block;
         VatrExprStmtNode expr_stmt;
+        VatrLoopCtrlNode loop_ctrl;
         VatrMatchNode match;
         VatrStructFieldNode struct_field;
         VatrCachePadNode cache_pad;
@@ -350,6 +362,7 @@ struct VatrNode {
         VatrTypePtrNode type_ptr;
         VatrTypeArrayNode type_array;
         VatrIntLitNode int_lit;
+        VatrCharLitNode char_lit;
         VatrFloatLitNode float_lit;
         VatrStringLitNode string_lit;
         VatrBoolLitNode bool_lit;

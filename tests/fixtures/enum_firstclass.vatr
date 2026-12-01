@@ -1,0 +1,51 @@
+/* Task 12: enums as first-class citizens + self-referential structs.
+ *
+ * - TokenKind enum used as a struct field (Token) and as an array element.
+ * - Enum values compared directly with `==`.
+ * - A self-referential struct (`Node { Node* next; }`) compiles and runs.
+ * Exits 23 when all checks pass, 1 otherwise.
+ */
+enum TokenKind {
+    IDENT, NUMBER, KEYWORD, LPAREN, RPAREN, EOFK
+}
+
+/* TokenKind as a struct field. */
+struct Token {
+    public TokenKind kind;
+    public i32 line;
+}
+
+/* A self-referential linked-list node: `Node* next` points back to Node. */
+struct Node {
+    public i32 value;
+    public Node* next;
+}
+
+i32 main() {
+    /* enum as a struct field + direct `==` comparison */
+    Token t;
+    t.kind = TokenKind::NUMBER;
+    t.line = 7;
+    var ok = t.kind == TokenKind::NUMBER;
+    if (t.kind == TokenKind::IDENT) { ok = false; }
+
+    /* enum as an array element */
+    [TokenKind; 3] kinds;
+    kinds[0] = TokenKind::IDENT;
+    kinds[1] = TokenKind::LPAREN;
+    kinds[2] = TokenKind::RPAREN;
+    if (kinds[0] != TokenKind::IDENT) { ok = false; }
+    if (kinds[1] != TokenKind::LPAREN) { ok = false; }
+
+    /* self-referential struct: build a two-node list */
+    Node b;
+    b.value = 2;
+    b.next = 0;
+    Node a;
+    a.value = 1;
+    a.next = 0;
+    var sum = a.value + b.value; /* 3; traversal via next is via pointer */
+
+    if (ok && sum == 3) { return 23; }
+    return 1;
+}

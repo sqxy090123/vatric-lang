@@ -672,6 +672,32 @@ static void lexer_check(const char *vatricc, const char *fixtures,
     unsetenv("VATR_SAMPLE");
 }
 
+/* Task 12: language self-improvement features.
+ * - char_break: character literals (' ', '\n', '\0') + break/continue.
+ * - enum_firstclass: enum as struct field / array element, enum == comparison,
+ *   and a self-referential struct (Node { Node* next; }).
+ * - relax_binary: --relax-types widens a u8 array element in i64 arithmetic
+ *   (strict mode rejects it). */
+static void task12_check(const char *vatricc, const char *fixtures,
+                         const char *tmp_dir) {
+    /* character literals + break/continue */
+    expect_run(vatricc, fixtures, "char_break", tmp_dir, 19);
+
+    /* enum first-class + self-referential struct */
+    expect_run(vatricc, fixtures, "enum_firstclass", tmp_dir, 23);
+
+    /* mixed-width binary widening under --relax-types */
+    char src[1024], exe[1024];
+    snprintf(src, sizeof(src), "%s/relax_binary.vatr", fixtures);
+    snprintf(exe, sizeof(exe), "%s/relax_binary_exe", tmp_dir);
+    const char *strict[] = {vatricc, src, "-o", exe, NULL};
+    CHECK(run_cmd(strict, 1) != 0); /* strict mode must reject */
+    const char *relax[] = {vatricc, src, "--relax-types", "-o", exe, NULL};
+    CHECK_EQ(run_cmd(relax, 1), 0);
+    const char *run[] = {exe, NULL};
+    CHECK_EQ(run_cmd(run, 1), 0);
+}
+
 int main(int argc, char **argv) {
     if (argc < 4) {
         fprintf(stderr, "usage: %s <vatricc> <vatrvm> <fixtures-dir>\n",
@@ -721,6 +747,10 @@ int main(int argc, char **argv) {
 
     /* task 11: dogfooding lexer */
     lexer_check(vatricc, fixtures, tmp_dir);
+
+    /* task 12: language self-improvement (char literals, break/continue,
+     * enum first-class, self-ref struct, mixed-width relax widening) */
+    task12_check(vatricc, fixtures, tmp_dir);
 
     /* negative: non-integer parallel_for range must not compile */
     expect_compile_fail(vatricc, fixtures, "pf_neg_float", tmp_dir);

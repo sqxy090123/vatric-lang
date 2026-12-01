@@ -25,6 +25,7 @@ typedef enum VatrTokenKind {
     VATR_TOK_INTEGER,
     VATR_TOK_FLOAT,
     VATR_TOK_STRING,
+    VATR_TOK_CHAR,
 
     /* Keywords */
     VATR_TOK_KW_PUBLIC,
@@ -47,6 +48,8 @@ typedef enum VatrTokenKind {
     VATR_TOK_KW_ELSE,
     VATR_TOK_KW_WHILE,
     VATR_TOK_KW_FOR,
+    VATR_TOK_KW_BREAK,
+    VATR_TOK_KW_CONTINUE,
     VATR_TOK_KW_TRUE,
     VATR_TOK_KW_FALSE,
     VATR_TOK_KW_EXTERN,

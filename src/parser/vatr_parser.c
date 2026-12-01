@@ -242,6 +242,12 @@ static VatrNode *parse_primary(Parser *p) {
         n->u.int_lit.tok = *t;
         return n;
     }
+    case VATR_TOK_CHAR: {
+        advance(p);
+        VatrNode *n = new_node(p, VATR_NODE_CHAR_LIT, t);
+        n->u.char_lit.tok = *t;
+        return n;
+    }
     case VATR_TOK_FLOAT: {
         advance(p);
         VatrNode *n = new_node(p, VATR_NODE_FLOAT_LIT, t);
@@ -783,6 +789,16 @@ static VatrNode *parse_stmt(Parser *p) {
     case VATR_TOK_KW_IF: return parse_if(p);
     case VATR_TOK_KW_WHILE: return parse_while(p);
     case VATR_TOK_KW_FOR: return parse_for(p);
+    case VATR_TOK_KW_BREAK:
+    case VATR_TOK_KW_CONTINUE: {
+        const VatrToken *t = cur(p);
+        VatrNode *n = new_node(p, cur_kind(p) == VATR_TOK_KW_BREAK
+                                       ? VATR_NODE_BREAK
+                                       : VATR_NODE_CONTINUE, t);
+        advance(p);
+        expect(p, VATR_TOK_SEMI);
+        return n;
+    }
     case VATR_TOK_KW_RETURN: return parse_return(p);
     case VATR_TOK_KW_PARALLEL_FOR: return parse_parallel_for(p);
     case VATR_TOK_KW_MATCH: return parse_match(p);

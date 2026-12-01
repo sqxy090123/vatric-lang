@@ -1,0 +1,21 @@
+/* Task 12: --relax-types mixed-width binary widening.
+ *
+ * A u8 pulled from an array participates seamlessly in i64 arithmetic: the
+ * u8 operand is widened to i64 at codegen time. Compiles (and runs, exit 0)
+ * only under --relax-types; strict mode rejects the mixed-width operands.
+ */
+i64 total([u8; 3] arr, i64 scale) {
+    /* u8 + u8 + i64: both u8 values widen to i64 before the add/mul */
+    return arr[0] + arr[1] * scale;
+}
+
+i32 main() {
+    [u8; 3] a;
+    a[0] = 200;
+    a[1] = 100;
+    i64 big = 100000;
+    /* u8(200) + i64(100000) = 100200 ; comparison u8-derived vs literal */
+    var t = a[0] + big;
+    if (t == 100200 && total(a, 3) == 500) { return 0; }
+    return 1;
+}

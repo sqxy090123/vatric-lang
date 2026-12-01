@@ -21,6 +21,7 @@ typedef struct StructEntry {
     const VatrStructDef *def;
     LLVMTypeRef llvm;
     size_t *field_elem; /* LLVM body element index per real field */
+    int building;       /* 1 while build_struct_body is in progress */
 } StructEntry;
 
 /* A lowered enum: a packed LLVM struct `{ i32 tag, ...pad..., [union x i8] }`. */
@@ -50,7 +51,6 @@ typedef struct CG {
     LLVMContextRef ctx;
     LLVMModuleRef mod;
     LLVMBuilderRef b;
-
     const VatrHir *hir;
     VatrArena *scratch; /* for temporary string formatting / entries */
 
@@ -62,6 +62,13 @@ typedef struct CG {
 
     const VatrType *cur_ret; /* return type of the function being built */
     LLVMValueRef cur_fn;     /* function currently being built */
+
+    /* break/continue targets for the innermost enclosing loop. break jumps to
+     * the loop's merge block; continue jumps to the condition (while) or step
+     * (for) block. A fixed-size stack handles nested loops. */
+    LLVMBasicBlockRef loop_break[64];
+    LLVMBasicBlockRef loop_cont[64];
+    int loop_depth;
 
     int spawn_seq; /* unique-id counter for spawn wrappers */
     int pf_seq;    /* unique-id counter for parallel_for workers */
@@ -170,8 +177,19 @@ static StructEntry *get_struct_entry(CG *cg, const VatrStructDef *def) {
     return se;
 }
 
+/* Is `se`'s LLVM body currently being built? Guards against infinite
+ * recursion for self-referential structs (`struct N { N* next; }`): the
+ * recursive pointer field resolves to the opaque named struct, which LLVM
+ * accepts as a forward reference inside LLVMStructSetBody. */
+static int struct_is_building(CG *cg, StructEntry *se) {
+    (void)cg;
+    return se->building;
+}
+
 static void build_struct_body(CG *cg, StructEntry *se) {
     const VatrStructDef *def = se->def;
+    if (se->building) return; /* re-entrant call: body already in progress */
+    se->building = 1;
     /* Upper bound on LLVM body elements: at most one gap before each field,
      * one per field, plus a trailing gap. */
     size_t cap = def->field_count * 2 + 2;
@@ -201,6 +219,7 @@ static void build_struct_body(CG *cg, StructEntry *se) {
     se->field_elem = (size_t *)vatr_arena_calloc(
         cg->scratch, def->field_count ? def->field_count : 1, sizeof(size_t));
     memcpy(se->field_elem, field_elem, def->field_count * sizeof(size_t));
+    se->building = 0;
 }
 
 static EnumEntry *get_enum_entry(CG *cg, const VatrEnumDef *def) {
@@ -268,7 +287,10 @@ static LLVMTypeRef type_of(CG *cg, const VatrType *t) {
     case VATR_TYPE_STRUCT: {
         if (!t->struct_def) return LLVMInt8TypeInContext(cg->ctx);
         StructEntry *se = get_struct_entry(cg, t->struct_def);
-        build_struct_body(cg, se);
+        /* Self-referential struct: if we're already building this struct's
+         * body, return the opaque named type (a valid forward reference) so
+         * a pointer field back to this struct doesn't recurse forever. */
+        if (!struct_is_building(cg, se)) build_struct_body(cg, se);
         return se->llvm;
     }
     case VATR_TYPE_ENUM: {
@@ -588,6 +610,18 @@ static LLVMValueRef gen_binary(CG *cg, Scope *scope, const VatrNode *node) {
     LLVMValueRef rvv = gen_expr(cg, scope, r);
     const VatrType *lt = (const VatrType *)l->resolved;
     const VatrType *rvtype = (const VatrType *)r->resolved;
+
+    /* --relax-types mixed-width operands: the typechecker keeps each operand's
+     * declared (narrow) type but takes the operation's result from the wider
+     * type. Widen the narrower value here so both sides of the LLVM add/cmp
+     * share a type; only widening (never narrowing) is applied. */
+    if (lt && rvtype && lt->kind != rvtype->kind &&
+        ((is_int_type(lt->kind) && is_int_type(rvtype->kind)) ||
+         (is_float_type(lt->kind) && is_float_type(rvtype->kind)))) {
+        const VatrType *wider = lt->size >= rvtype->size ? lt : rvtype;
+        if (lt->size < rvtype->size) lv = cast_value(cg, lv, lt, wider);
+        else if (rvtype->size < lt->size) rvv = cast_value(cg, rvv, rvtype, wider);
+    }
     (void)lt;
     (void)rvtype;
 
@@ -603,6 +637,36 @@ static LLVMValueRef gen_binary(CG *cg, Scope *scope, const VatrNode *node) {
         LLVMRealPredicate fp = LLVMRealOEQ;
         int is_float = is_float_type(rt->kind) ? 0 : 0;
         if (is_float_type(((const VatrType *)l->resolved)->kind)) is_float = 1;
+        /* Two values of the same enum compare by tag: load each tag (the i32
+         * at struct index 0) and compare those scalars. */
+        {
+            const VatrType *lty = (const VatrType *)l->resolved;
+            const VatrType *rty = (const VatrType *)r->resolved;
+            if (op == VATR_TOK_EQEQ || op == VATR_TOK_NEQ) {
+                if (lty && rty && lty->kind == VATR_TYPE_ENUM &&
+                    rty->kind == VATR_TYPE_ENUM &&
+                    lty->enum_def == rty->enum_def) {
+                    LLVMTypeRef et = type_of(cg, lty);
+                    LLVMTypeRef i32t = LLVMInt32TypeInContext(cg->ctx);
+                    /* The enum operands are values; spill each to a scratch
+                     * alloca so we can GEP to its tag (struct index 0). */
+                    LLVMValueRef lslot = LLVMBuildAlloca(cg->b, et, "lslot");
+                    LLVMValueRef rslot = LLVMBuildAlloca(cg->b, et, "rslot");
+                    LLVMBuildStore(cg->b, lv, lslot);
+                    LLVMBuildStore(cg->b, rvv, rslot);
+                    LLVMValueRef lp =
+                        LLVMBuildStructGEP2(cg->b, et, lslot, 0, "ltag");
+                    LLVMValueRef rp =
+                        LLVMBuildStructGEP2(cg->b, et, rslot, 0, "rtag");
+                    lv = LLVMBuildLoad2(cg->b, i32t, lp, "ltagv");
+                    rvv = LLVMBuildLoad2(cg->b, i32t, rp, "rtagv");
+                    ip = op == VATR_TOK_EQEQ ? LLVMIntEQ : LLVMIntNE;
+                    LLVMValueRef c = LLVMBuildICmp(cg->b, ip, lv, rvv, "cmp");
+                    return LLVMBuildZExt(
+                        cg->b, c, LLVMInt8TypeInContext(cg->ctx), "");
+                }
+            }
+        }
         /* `ptr == 0` / `0 == ptr` null check: compare against a null pointer
          * of the pointer operand's type, not an i32 zero. */
         {
@@ -1478,6 +1542,14 @@ static LLVMValueRef gen_expr(CG *cg, Scope *scope, const VatrNode *node) {
     if (!node) return LLVMConstNull(LLVMInt32TypeInContext(cg->ctx));
     switch (node->kind) {
     case VATR_NODE_INT_LIT: return gen_int_lit(cg, node);
+    case VATR_NODE_CHAR_LIT: {
+        const VatrType *t = (const VatrType *)node->resolved;
+        LLVMTypeRef lt = type_of(cg, t);
+        unsigned char code = node->u.char_lit.tok.str_value
+                                 ? (unsigned char)node->u.char_lit.tok.str_value[0]
+                                 : 0;
+        return LLVMConstInt(lt, (uint64_t)code, 0);
+    }
     case VATR_NODE_FLOAT_LIT: return gen_float_lit(cg, node);
     case VATR_NODE_BOOL_LIT:
         return LLVMConstInt(LLVMInt8TypeInContext(cg->ctx),
@@ -1614,7 +1686,11 @@ static void gen_stmt(CG *cg, Scope *scope, const VatrNode *node) {
         LLVMValueRef cond = as_cond(cg, gen_expr(cg, scope, node->u.while_stmt.cond));
         LLVMBuildCondBr(cg->b, cond, body_b, merge_b);
         LLVMPositionBuilderAtEnd(cg->b, body_b);
+        cg->loop_break[cg->loop_depth] = merge_b;
+        cg->loop_cont[cg->loop_depth] = cond_b;
+        cg->loop_depth++;
         gen_block(cg, scope, node->u.while_stmt.body);
+        cg->loop_depth--;
         if (!current_block_terminated(cg)) LLVMBuildBr(cg->b, cond_b);
         LLVMPositionBuilderAtEnd(cg->b, merge_b);
         break;
@@ -1640,12 +1716,35 @@ static void gen_stmt(CG *cg, Scope *scope, const VatrNode *node) {
             LLVMBuildBr(cg->b, body_b);
         }
         LLVMPositionBuilderAtEnd(cg->b, body_b);
+        cg->loop_break[cg->loop_depth] = merge_b;
+        cg->loop_cont[cg->loop_depth] = step_b;
+        cg->loop_depth++;
         gen_block(cg, scope, node->u.for_stmt.body);
+        cg->loop_depth--;
         if (!current_block_terminated(cg)) LLVMBuildBr(cg->b, step_b);
         LLVMPositionBuilderAtEnd(cg->b, step_b);
         if (node->u.for_stmt.step) (void)gen_expr(cg, scope, node->u.for_stmt.step);
         LLVMBuildBr(cg->b, cond_b);
         LLVMPositionBuilderAtEnd(cg->b, merge_b);
+        break;
+    }
+    case VATR_NODE_BREAK: {
+        if (cg->loop_depth > 0) {
+            LLVMBuildBr(cg->b, cg->loop_break[cg->loop_depth - 1]);
+            /* start an unreachable block so subsequent stmts have a home */
+            LLVMValueRef fn = LLVMGetBasicBlockParent(LLVMGetInsertBlock(cg->b));
+            LLVMPositionBuilderAtEnd(cg->b,
+                LLVMAppendBasicBlockInContext(cg->ctx, fn, "after.brk"));
+        }
+        break;
+    }
+    case VATR_NODE_CONTINUE: {
+        if (cg->loop_depth > 0) {
+            LLVMBuildBr(cg->b, cg->loop_cont[cg->loop_depth - 1]);
+            LLVMValueRef fn = LLVMGetBasicBlockParent(LLVMGetInsertBlock(cg->b));
+            LLVMPositionBuilderAtEnd(cg->b,
+                LLVMAppendBasicBlockInContext(cg->ctx, fn, "after.cont"));
+        }
         break;
     }
     case VATR_NODE_RETURN: {

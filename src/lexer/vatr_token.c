@@ -10,6 +10,7 @@ const char *vatr_token_kind_name(VatrTokenKind kind) {
     case VATR_TOK_INTEGER: return "integer";
     case VATR_TOK_FLOAT: return "float";
     case VATR_TOK_STRING: return "string";
+    case VATR_TOK_CHAR: return "char";
     case VATR_TOK_KW_PUBLIC: return "kw_public";
     case VATR_TOK_KW_PRIVATE: return "kw_private";
     case VATR_TOK_KW_VOID: return "kw_void";
@@ -30,6 +31,8 @@ const char *vatr_token_kind_name(VatrTokenKind kind) {
     case VATR_TOK_KW_ELSE: return "kw_else";
     case VATR_TOK_KW_WHILE: return "kw_while";
     case VATR_TOK_KW_FOR: return "kw_for";
+    case VATR_TOK_KW_BREAK: return "kw_break";
+    case VATR_TOK_KW_CONTINUE: return "kw_continue";
     case VATR_TOK_KW_TRUE: return "kw_true";
     case VATR_TOK_KW_FALSE: return "kw_false";
     case VATR_TOK_KW_EXTERN: return "kw_extern";
@@ -104,6 +107,8 @@ static const KeywordEntry kKeywords[] = {
     {"else", VATR_TOK_KW_ELSE},
     {"while", VATR_TOK_KW_WHILE},
     {"for", VATR_TOK_KW_FOR},
+    {"break", VATR_TOK_KW_BREAK},
+    {"continue", VATR_TOK_KW_CONTINUE},
     {"true", VATR_TOK_KW_TRUE},
     {"false", VATR_TOK_KW_FALSE},
     {"extern", VATR_TOK_KW_EXTERN},

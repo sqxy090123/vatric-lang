@@ -335,6 +335,93 @@ static void lex_string(Lexer *lx) {
     t->str_length = (uint32_t)dlen;
 }
 
+/* Decode one character-literal body into a single byte. Handles the same
+ * escape sequences as string literals (\n \t \r \0 \\ \' \xNN ...). Stores
+ * the decoded byte in the token's str_value (one byte, NUL-terminated) so the
+ * parser and backends can read it as an ASCII value. */
+static void lex_char(Lexer *lx) {
+    size_t start = lx->pos;
+    uint32_t line = lx->line;
+    uint32_t col = lx->col;
+    advance(lx); /* opening single quote */
+
+    char *buf = (char *)vatr_arena_alloc(lx->arena, 2);
+    if (!buf) {
+        lx->fatal = 1;
+        return;
+    }
+    unsigned char code = 0;
+    int have = 0;
+
+    if (!at_eof(lx)) {
+        char c = peek(lx);
+        if (c == '\\') {
+            advance(lx);
+            if (!at_eof(lx)) {
+                char e = advance(lx);
+                switch (e) {
+                case 'n': code = '\n'; have = 1; break;
+                case 't': code = '\t'; have = 1; break;
+                case 'r': code = '\r'; have = 1; break;
+                case '0': code = '\0'; have = 1; break;
+                case 'a': code = '\a'; have = 1; break;
+                case 'b': code = '\b'; have = 1; break;
+                case 'f': code = '\f'; have = 1; break;
+                case 'v': code = '\v'; have = 1; break;
+                case 'e': code = 0x1b; have = 1; break;
+                case '\\': code = '\\'; have = 1; break;
+                case '\'': code = '\''; have = 1; break;
+                case '"': code = '"'; have = 1; break;
+                case 'x': {
+                    if (lx->pos + 2 > lx->len ||
+                        !is_hex(peek(lx)) || !is_hex(peek_at(lx, 1))) {
+                        push_error(lx, VATR_ERR_LEX_BAD_ESCAPE, line, col,
+                                   "invalid '\\x' escape in char literal");
+                    } else {
+                        char h1 = advance(lx);
+                        char h2 = advance(lx);
+                        code = (unsigned char)((hex_val(h1) << 4) | hex_val(h2));
+                        have = 1;
+                    }
+                    break;
+                }
+                default:
+                    push_error(lx, VATR_ERR_LEX_BAD_ESCAPE, line, col,
+                               "unknown escape sequence '\\%c' in char literal",
+                               e);
+                    code = (unsigned char)e;
+                    have = 1;
+                    break;
+                }
+            }
+        } else if (c == '\'') {
+            push_error(lx, VATR_ERR_LEX_ILLEGAL_CHARACTER, line, col,
+                       "empty character literal");
+        } else {
+            code = (unsigned char)advance(lx);
+            have = 1;
+        }
+    }
+
+    if (!at_eof(lx) && peek(lx) == '\'') {
+        advance(lx); /* closing quote */
+    } else {
+        push_error(lx, VATR_ERR_LEX_ILLEGAL_CHARACTER, line, col,
+                   "unterminated character literal (missing closing quote)");
+    }
+    (void)start;
+
+    if (!have) code = 0;
+    buf[0] = (char)code;
+    buf[1] = '\0';
+
+    push_token(lx, VATR_TOK_CHAR, start, line, col);
+    if (lx->fatal) return;
+    VatrToken *t = &lx->tokens[lx->token_count - 1];
+    t->str_value = buf;
+    t->str_length = 1;
+}
+
 /* --- operators ------------------------------------------------------- */
 
 static void lex_operator(Lexer *lx) {
@@ -428,6 +515,10 @@ static void run(Lexer *lx) {
         }
         if (c == '"') {
             lex_string(lx);
+            continue;
+        }
+        if (c == '\'') {
+            lex_char(lx);
             continue;
         }
         if (c == '/') {

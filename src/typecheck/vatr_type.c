@@ -35,6 +35,7 @@ struct TypeChecker {
 
     const VatrModuleRegistry *modules; /* `use` imports; NULL for one file */
     int relax_types; /* --relax-types: allow implicit non-literal widening */
+    int loop_depth;  /* >0 while checking inside a while/for body */
 };
 
 static void *grow(TC *tc, void *old, size_t old_n, size_t new_cap,
@@ -772,6 +773,27 @@ static VatrType *check_binary(TC *tc, Scope *scope, const VatrNode *node) {
         }
     }
 
+    /* --relax-types: when both operands are numbers of differing width, the
+     * operation is valid and its result takes the wider type. This covers a u8
+     * pulled from an array used alongside i64/u64 values, and literals too
+     * large for the narrow operand. The operand nodes keep their declared
+     * (narrow) types -- the backend widens the narrower value at codegen time
+     * -- so no manual wrapping is needed. Runs after coerce_lit: if a literal
+     * already fit the narrow operand, the types are equal and this is a no-op. */
+    if (tc->relax_types && !types_equal(lt, rt)) {
+        if (is_int_kind(lt->kind) && is_int_kind(rt->kind) &&
+            lt->size != rt->size) {
+            VatrType *wider = lt->size > rt->size ? lt : rt;
+            lt = wider;
+            rt = wider;
+        } else if (is_float_kind(lt->kind) && is_float_kind(rt->kind) &&
+                   lt->size != rt->size) {
+            VatrType *wider = lt->size > rt->size ? lt : rt;
+            lt = wider;
+            rt = wider;
+        }
+    }
+
     switch (op) {
     case VATR_TOK_PLUS:
     case VATR_TOK_MINUS:
@@ -800,6 +822,12 @@ static VatrType *check_binary(TC *tc, Scope *scope, const VatrNode *node) {
     case VATR_TOK_GE: {
         int lptr = lt->kind == VATR_TYPE_PTR;
         int rptr = rt->kind == VATR_TYPE_PTR;
+        /* Two values of the same enum compare by tag (== and != only). */
+        int enum_cmp = op == VATR_TOK_EQEQ || op == VATR_TOK_NEQ;
+        if (enum_cmp && lt->kind == VATR_TYPE_ENUM &&
+            rt->kind == VATR_TYPE_ENUM && lt->enum_def == rt->enum_def) {
+            return type_of_primitive(tc, VATR_TYPE_BOOL, 1);
+        }
         /* `ptr == 0` / `0 == ptr` is a valid null check; the codegen compares
          * the pointer against a null pointer of the same type. */
         int null_check = (lptr && is_null_literal(r)) ||
@@ -1129,6 +1157,7 @@ static VatrType *check_expr_inner(TC *tc, Scope *scope, const VatrNode *node) {
     if (!node) return type_of_primitive(tc, VATR_TYPE_INVALID, 0);
     switch (node->kind) {
     case VATR_NODE_INT_LIT: return int_lit_type(tc, node);
+    case VATR_NODE_CHAR_LIT: return type_of_primitive(tc, VATR_TYPE_U8, 1);
     case VATR_NODE_FLOAT_LIT: {
         const VatrToken *t = &node->u.float_lit.tok;
         size_t n = t->length;
@@ -1339,7 +1368,9 @@ static void check_stmt(TC *tc, Scope *scope, VatrType *ret_type,
             type_error(tc, node, "while condition must be bool, got '%.*s'",
                        (int)ct->kind, vatr_type_kind_name(ct->kind));
         }
+        tc->loop_depth++;
         check_block(tc, scope, ret_type, node->u.while_stmt.body);
+        tc->loop_depth--;
         break;
     }
     case VATR_NODE_FOR: {
@@ -1357,9 +1388,18 @@ static void check_stmt(TC *tc, Scope *scope, VatrType *ret_type,
         }
         if (node->u.for_stmt.step)
             (void)check_expr(tc, scope, node->u.for_stmt.step);
+        tc->loop_depth++;
         check_block(tc, scope, ret_type, node->u.for_stmt.body);
+        tc->loop_depth--;
         break;
     }
+    case VATR_NODE_BREAK:
+    case VATR_NODE_CONTINUE:
+        if (tc->loop_depth == 0) {
+            type_error(tc, node, "'%s' used outside of a loop",
+                       node->kind == VATR_NODE_BREAK ? "break" : "continue");
+        }
+        break;
     case VATR_NODE_RETURN: {
          if (node->u.ret.value) {
              VatrType *vt = check_expr(tc, scope, node->u.ret.value);
@@ -1541,6 +1581,27 @@ VatrTypeResult vatr_typecheck(const VatrNode *program, VatrArena *arena,
         tc.structs[tc.struct_count++] = def;
     }
 
+    /* pass 1b: register enum names so struct fields / params that reference
+     * an enum type can resolve it in pass 2 (before variant payloads are
+     * resolved). Variant resolution + layout happen in pass 2.5. */
+    for (size_t i = 0; i < items->count; i++) {
+        const VatrNode *n = items->items[i];
+        if (n->kind != VATR_NODE_ENUM_DECL) continue;
+        if (find_enum(&tc, &n->u.enum_decl.name)) continue; /* dup in 2.5 */
+        if (tc.enum_count == tc.enum_cap) {
+            size_t nc = tc.enum_cap ? tc.enum_cap * 2 : 8;
+            tc.enums = (VatrEnumDef **)grow(&tc, tc.enums, tc.enum_count, nc,
+                                            sizeof(VatrEnumDef *));
+            tc.enum_cap = nc;
+        }
+        VatrEnumDef *def = (VatrEnumDef *)vatr_arena_calloc(
+            arena, 1, sizeof(VatrEnumDef));
+        def->name = n->u.enum_decl.name;
+        def->self_type = mk_type(&tc, VATR_TYPE_ENUM, 0, 1);
+        def->self_type->enum_def = def;
+        tc.enums[tc.enum_count++] = def;
+    }
+
     /* pass 2: resolve field types and compute layouts */
     for (size_t i = 0; i < items->count; i++) {
         const VatrNode *n = items->items[i];
@@ -1565,33 +1626,20 @@ VatrTypeResult vatr_typecheck(const VatrNode *program, VatrArena *arena,
         def->self_type->align = def->align;
     }
 
-    /* pass 2.5: register enum names + resolve variants + compute layouts */
+    /* pass 2.5: resolve enum variant payloads + compute layouts (enum names
+     * were already registered in pass 1b). */
     for (size_t i = 0; i < items->count; i++) {
         const VatrNode *n = items->items[i];
         if (n->kind != VATR_NODE_ENUM_DECL) continue;
-        if (find_enum(&tc, &n->u.enum_decl.name)) {
-            type_error(&tc, n, "duplicate enum '%.*s'",
-                       (int)n->u.enum_decl.name.length,
-                       n->u.enum_decl.name.start);
-            continue;
-        }
-        if (tc.enum_count == tc.enum_cap) {
-            size_t nc = tc.enum_cap ? tc.enum_cap * 2 : 8;
-            tc.enums = (VatrEnumDef **)grow(&tc, tc.enums, tc.enum_count, nc,
-                                            sizeof(VatrEnumDef *));
-            tc.enum_cap = nc;
-        }
-        VatrEnumDef *def = (VatrEnumDef *)vatr_arena_calloc(
-            tc.arena, 1, sizeof(VatrEnumDef));
-        def->name = n->u.enum_decl.name;
+        VatrEnumDef *def = find_enum(&tc, &n->u.enum_decl.name);
+        if (!def) continue;
         def->variant_count = n->u.enum_decl.variants.count;
         def->variants = (VatrEnumVariantInfo *)vatr_arena_calloc(
             tc.arena, def->variant_count ? def->variant_count : 1,
             sizeof(VatrEnumVariantInfo));
-        def->self_type = mk_type(&tc, VATR_TYPE_ENUM, 0, 1);
-        def->self_type->enum_def = def;
         compute_enum_layout(&tc, n, def);
-        tc.enums[tc.enum_count++] = def;
+        def->self_type->size = def->size;
+        def->self_type->align = def->align;
     }
 
     /* pass 3: function/kernel signatures */

@@ -1,4 +1,4 @@
-/* lexer.vatr -- a real Vatric lexer (dogfooding, task 11).
+/* lexer.vatr -- a real Vatric lexer (dogfooding, tasks 11 + 12).
  *
  * Reads a .vatr source file via FFI (fopen/fread), slices it into tokens,
  * stores them in a handwritten VecToken dynamic array, and prints each one
@@ -7,9 +7,11 @@
  * Run with VATR_SAMPLE=<path> so the filename is supplied without argv:
  *   VATR_SAMPLE=/path/to/sample.vatr ./lexer
  *
- * Note: Vatric has no `break`/`continue` and no char literals, so scans are
- * written as helpers that `return` the stop position, and characters are
- * compared against ASCII integer values.
+ * This rewrite uses the language features added in task 12:
+ *   - character literals ('a', '\n', '(') instead of raw ASCII integers,
+ *   - `break` to exit scan loops as soon as the token ends,
+ *   - TokenKind as a first-class enum: it is a Token struct field and is
+ *     compared directly with `==`.
  */
 
 use "../../stdlib/memory.vatr" as mem;
@@ -19,16 +21,17 @@ extern public u64 fread(void* ptr, u64 size, u64 nmemb, void* stream);
 extern public int fclose(void* stream);
 extern public byte* getenv(byte* name);
 
-/* Token tags (index into TokenKind below). */
+/* The token vocabulary. A first-class enum: usable as a struct field and
+ * comparable with `==` (task 12). */
 enum TokenKind {
     IDENT, NUMBER, KEYWORD,
     LPAREN, RPAREN, LBRACE, RBRACE,
     PLUS, MINUS, STAR, SLASH, EOF
 }
 
-/* A token: kind is the TokenKind tag, value is the lexeme text. */
+/* A token: `kind` holds a TokenKind, `value` is the lexeme text. */
 struct Token {
-    i64 kind;
+    TokenKind kind;
     byte* value;
 }
 
@@ -39,49 +42,49 @@ struct VecToken {
     u64 capacity;
 }
 
-/* ---- character classification (ASCII values; no char literals) ---- */
+/* ---- character classification (character literals) ---- */
 i64 is_alpha(u8 c) {
-    if (c >= 97) { if (c <= 122) { return 1; } }
-    if (c >= 65) { if (c <= 90) { return 1; } }
+    if (c >= 'a') { if (c <= 'z') { return 1; } }
+    if (c >= 'A') { if (c <= 'Z') { return 1; } }
     return 0;
 }
 
 i64 is_digit(u8 c) {
-    if (c >= 48) { if (c <= 57) { return 1; } }
+    if (c >= '0') { if (c <= '9') { return 1; } }
     return 0;
 }
 
 i64 is_space(u8 c) {
-    if (c == 32) { return 1; }
-    if (c == 10) { return 1; }
-    if (c == 9) { return 1; }
-    if (c == 13) { return 1; }
+    if (c == ' ') { return 1; }
+    if (c == '\n') { return 1; }
+    if (c == '\t') { return 1; }
+    if (c == '\r') { return 1; }
     return 0;
 }
 
-/* Punctuation token tag for c, or 11 (EOF sentinel) if c is not punctuation.
- * 11 is never a real punctuation token, so the caller can test `tag != 11`. */
-i64 punct_tag(u8 c) {
-    if (c == 40) { return 3; }   /* ( */
-    if (c == 41) { return 4; }   /* ) */
-    if (c == 123) { return 5; }  /* { */
-    if (c == 125) { return 6; }  /* } */
-    if (c == 43) { return 7; }   /* + */
-    if (c == 45) { return 8; }   /* - */
-    if (c == 42) { return 9; }   /* * */
-    if (c == 47) { return 10; }  /* / */
-    return 11;
+/* The TokenKind for punctuation character `c`, or EOF if c is not punctuation
+ * (EOF is never produced by a real punctuation char, so callers test `!= EOF`). */
+TokenKind punct_kind(u8 c) {
+    if (c == '(') { return TokenKind::LPAREN; }
+    if (c == ')') { return TokenKind::RPAREN; }
+    if (c == '{') { return TokenKind::LBRACE; }
+    if (c == '}') { return TokenKind::RBRACE; }
+    if (c == '+') { return TokenKind::PLUS; }
+    if (c == '-') { return TokenKind::MINUS; }
+    if (c == '*') { return TokenKind::STAR; }
+    if (c == '/') { return TokenKind::SLASH; }
+    return TokenKind::EOF;
 }
 
 byte* punct_text(u8 c) {
-    if (c == 40) { return "("; }
-    if (c == 41) { return ")"; }
-    if (c == 123) { return "{"; }
-    if (c == 125) { return "}"; }
-    if (c == 43) { return "+"; }
-    if (c == 45) { return "-"; }
-    if (c == 42) { return "*"; }
-    if (c == 47) { return "/"; }
+    if (c == '(') { return "("; }
+    if (c == ')') { return ")"; }
+    if (c == '{') { return "{"; }
+    if (c == '}') { return "}"; }
+    if (c == '+') { return "+"; }
+    if (c == '-') { return "-"; }
+    if (c == '*') { return "*"; }
+    if (c == '/') { return "/"; }
     return "";
 }
 
@@ -111,6 +114,8 @@ i64 is_keyword(byte* w) {
     if (streq(w, "struct") != 0) { return 1; }
     if (streq(w, "enum") != 0) { return 1; }
     if (streq(w, "match") != 0) { return 1; }
+    if (streq(w, "break") != 0) { return 1; }
+    if (streq(w, "continue") != 0) { return 1; }
     return 0;
 }
 
@@ -121,7 +126,7 @@ void vt_push(VecToken* v, Token t) {
         u64 nc = v->capacity;
         if (nc == 0) { nc = 8; }
         while (nc < needed) { nc = nc * 2; }
-        u64 sz = nc * 16;   /* Token = i64 kind + byte* value = 16 bytes */
+        u64 sz = nc * 16;   /* Token = enum tag (i32, padded) + byte* = 16 bytes */
         Token* nd = malloc(sz);
         u64 i = 0;
         while (i < v->length) {
@@ -136,7 +141,7 @@ void vt_push(VecToken* v, Token t) {
     v->length = needed;
 }
 
-Token make_token(i64 kind, byte* value) {
+Token make_token(TokenKind kind, byte* value) {
     Token t;
     t.kind = kind;
     t.value = value;
@@ -156,7 +161,7 @@ byte* copy_range(mem::Arena* a, byte* src, u64 start, u64 end) {
     return out;
 }
 
-/* ---- scans (no break/continue; helpers return the stop position) ---- */
+/* ---- scans: `break` exits the loop the moment the token ends ---- */
 u64 scan_alnum(byte* src, u64 len, u64 pos) {
     while (pos < len) {
         u8 c = src[pos];
@@ -166,7 +171,7 @@ u64 scan_alnum(byte* src, u64 len, u64 pos) {
             if (is_digit(c) != 0) {
                 pos = pos + 1;
             } else {
-                return pos;
+                break;
             }
         }
     }
@@ -179,7 +184,7 @@ u64 scan_digit(byte* src, u64 len, u64 pos) {
         if (is_digit(c) != 0) {
             pos = pos + 1;
         } else {
-            return pos;
+            break;
         }
     }
     return pos;
@@ -197,8 +202,8 @@ void lex(byte* src, u64 len, mem::Arena* a, VecToken* toks) {
                 u64 start = pos;
                 u64 end = scan_alnum(src, len, pos);
                 byte* w = copy_range(a, src, start, end);
-                i64 kind = 0;   /* IDENT */
-                if (is_keyword(w) != 0) { kind = 2; }   /* KEYWORD */
+                TokenKind kind = TokenKind::IDENT;
+                if (is_keyword(w) != 0) { kind = TokenKind::KEYWORD; }
                 vt_push(toks, make_token(kind, w));
                 pos = end;
             } else {
@@ -206,35 +211,35 @@ void lex(byte* src, u64 len, mem::Arena* a, VecToken* toks) {
                     u64 start = pos;
                     u64 end = scan_digit(src, len, pos);
                     byte* w = copy_range(a, src, start, end);
-                    vt_push(toks, make_token(1, w));   /* NUMBER */
+                    vt_push(toks, make_token(TokenKind::NUMBER, w));
                     pos = end;
                 } else {
-                    i64 tag = punct_tag(c);
-                    if (tag != 11) {
-                        vt_push(toks, make_token(tag, punct_text(c)));
+                    TokenKind pk = punct_kind(c);
+                    if (pk != TokenKind::EOF) {
+                        vt_push(toks, make_token(pk, punct_text(c)));
                     }
                     pos = pos + 1;
                 }
             }
         }
     }
-    vt_push(toks, make_token(11, ""));   /* EOF */
+    vt_push(toks, make_token(TokenKind::EOF, ""));
 }
 
 /* ---- printing ---- */
-byte* kind_name(i64 k) {
-    if (k == 0) { return "IDENT"; }
-    if (k == 1) { return "NUMBER"; }
-    if (k == 2) { return "KEYWORD"; }
-    if (k == 3) { return "LPAREN"; }
-    if (k == 4) { return "RPAREN"; }
-    if (k == 5) { return "LBRACE"; }
-    if (k == 6) { return "RBRACE"; }
-    if (k == 7) { return "PLUS"; }
-    if (k == 8) { return "MINUS"; }
-    if (k == 9) { return "STAR"; }
-    if (k == 10) { return "SLASH"; }
-    if (k == 11) { return "EOF"; }
+byte* kind_name(TokenKind k) {
+    if (k == TokenKind::IDENT) { return "IDENT"; }
+    if (k == TokenKind::NUMBER) { return "NUMBER"; }
+    if (k == TokenKind::KEYWORD) { return "KEYWORD"; }
+    if (k == TokenKind::LPAREN) { return "LPAREN"; }
+    if (k == TokenKind::RPAREN) { return "RPAREN"; }
+    if (k == TokenKind::LBRACE) { return "LBRACE"; }
+    if (k == TokenKind::RBRACE) { return "RBRACE"; }
+    if (k == TokenKind::PLUS) { return "PLUS"; }
+    if (k == TokenKind::MINUS) { return "MINUS"; }
+    if (k == TokenKind::STAR) { return "STAR"; }
+    if (k == TokenKind::SLASH) { return "SLASH"; }
+    if (k == TokenKind::EOF) { return "EOF"; }
     return "?";
 }
 
@@ -260,9 +265,9 @@ void print_tokens(VecToken* toks) {
         Token t = toks->data[i];
         u64 p = 0;
         p = copy_str(scratch, p, kind_name(t.kind));
-        p = copy_char(scratch, p, 40);   /* ( */
+        p = copy_char(scratch, p, '(');
         p = copy_str(scratch, p, t.value);
-        p = copy_char(scratch, p, 41);   /* ) */
+        p = copy_char(scratch, p, ')');
         scratch[p] = 0;
         __vatr_print(scratch);
         i = i + 1;

@@ -78,6 +78,21 @@ static void buf_patch_s32(Buf *x, size_t pos, int32_t v) {
     x->b[pos + 3] = (uint8_t)((v >> 24) & 0xFF);
 }
 
+/* Record `pos` (the placeholder offset of a JMP emitted by break/continue) in
+ * the innermost loop's break/continue site list so it can be patched to the
+ * loop's target once the loop body is fully emitted. Offsets are relative to
+ * the code buffer, computed entirely at compile time. */
+static void push_site(size_t **sites, size_t *n, size_t *cap, size_t pos) {
+    if (*n == *cap) {
+        size_t nc = *cap ? *cap * 2 : 8;
+        size_t *ns = (size_t *)realloc(*sites, nc * sizeof(size_t));
+        if (!ns) return;
+        *sites = ns;
+        *cap = nc;
+    }
+    (*sites)[(*n)++] = pos;
+}
+
 /* ------------------------------------------------------------------ */
 /* Local scope tracking                                                */
 /* ------------------------------------------------------------------ */
@@ -105,6 +120,12 @@ typedef struct {
     uint16_t n_locals;
     Scope *scopes;
     size_t scope_count, scope_cap;
+    /* break/continue jump-site lists for the innermost enclosing loop. Each
+     * entry records the position of a placeholder offset that must be patched
+     * to the loop's break/continue target once the loop is fully emitted. */
+    size_t *brk_sites, *cont_sites;
+    size_t brk_n, brk_cap, cont_n, cont_cap;
+    int loop_depth;
     /* function names in program order, parallel to m->funcs */
     VatrToken *fnames;
     size_t fn_cap;
@@ -665,11 +686,24 @@ static void emit_stmt(VbcCtx *c, Buf *code, const VatrNode *s) {
         size_t jz_at = code->len;
         op(code, VBC_OP_JZ);
         buf_le32(code, 0);
+        /* continue targets the loop condition (top); break targets end. */
+        size_t saved_brk_n = c->brk_n, saved_cont_n = c->cont_n;
+        c->loop_depth++;
         emit_block(c, code, s->u.while_stmt.body);
+        c->loop_depth--;
         size_t jmp_at = code->len;
         op(code, VBC_OP_JMP);
         buf_le32(code, (int32_t)(top - (jmp_at + 4)));
         buf_patch_s32(code, jz_at + 1, (int32_t)(code->len - (jz_at + 4)));
+        /* Patch break sites to jump here (end of loop), continue to top. */
+        for (size_t i = saved_brk_n; i < c->brk_n; i++)
+            buf_patch_s32(code, c->brk_sites[i],
+                          (int32_t)(code->len - (c->brk_sites[i] + 4)));
+        for (size_t i = saved_cont_n; i < c->cont_n; i++)
+            buf_patch_s32(code, c->cont_sites[i],
+                          (int32_t)(top - (c->cont_sites[i] + 4)));
+        c->brk_n = saved_brk_n;
+        c->cont_n = saved_cont_n;
         break;
     }
 
@@ -692,12 +726,16 @@ static void emit_stmt(VbcCtx *c, Buf *code, const VatrNode *s) {
             }
         }
         size_t top = code->len;
+        size_t saved_brk_n = c->brk_n, saved_cont_n = c->cont_n;
+        size_t cont_target = top; /* no step => continue re-evaluates cond */
+        c->loop_depth++;
         if (s->u.for_stmt.cond) {
             emit_expr(c, code, s->u.for_stmt.cond);
             size_t jz_at = code->len;
             op(code, VBC_OP_JZ);
             buf_le32(code, 0);
             emit_block(c, code, s->u.for_stmt.body);
+            cont_target = code->len; /* continue runs the step */
             if (s->u.for_stmt.step) {
                 emit_expr(c, code, s->u.for_stmt.step);
                 op(code, VBC_OP_POP);
@@ -708,6 +746,7 @@ static void emit_stmt(VbcCtx *c, Buf *code, const VatrNode *s) {
             buf_patch_s32(code, jz_at + 1, (int32_t)(code->len - (jz_at + 4)));
         } else {
             emit_block(c, code, s->u.for_stmt.body);
+            cont_target = code->len; /* continue runs the step */
             if (s->u.for_stmt.step) {
                 emit_expr(c, code, s->u.for_stmt.step);
                 op(code, VBC_OP_POP);
@@ -716,7 +755,29 @@ static void emit_stmt(VbcCtx *c, Buf *code, const VatrNode *s) {
             op(code, VBC_OP_JMP);
             buf_le32(code, (int32_t)(top - (jmp_at + 4)));
         }
+        c->loop_depth--;
+        /* Patch break sites to end of loop, continue to the step block. */
+        for (size_t i = saved_brk_n; i < c->brk_n; i++)
+            buf_patch_s32(code, c->brk_sites[i],
+                          (int32_t)(code->len - (c->brk_sites[i] + 4)));
+        for (size_t i = saved_cont_n; i < c->cont_n; i++)
+            buf_patch_s32(code, c->cont_sites[i],
+                          (int32_t)(cont_target - (c->cont_sites[i] + 4)));
+        c->brk_n = saved_brk_n;
+        c->cont_n = saved_cont_n;
         scope_pop(c);
+        break;
+    }
+    case VATR_NODE_BREAK:
+    case VATR_NODE_CONTINUE: {
+        if (c->loop_depth == 0) break; /* validated earlier; defensive */
+        size_t at = code->len;
+        op(code, VBC_OP_JMP);
+        buf_le32(code, 0); /* patched when the enclosing loop finishes */
+        if (s->kind == VATR_NODE_BREAK)
+            push_site(&c->brk_sites, &c->brk_n, &c->brk_cap, at + 1);
+        else
+            push_site(&c->cont_sites, &c->cont_n, &c->cont_cap, at + 1);
         break;
     }
 

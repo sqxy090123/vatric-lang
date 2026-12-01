@@ -33,12 +33,21 @@ vatricc <file.vatr> --dump-layout          # 打印 struct 布局
 启用 `--relax-types` 后额外放行**非字面量**的隐式加宽（例如把 `i32` 变量赋值给 `u64`），
 编译期插入 `SExt`/`ZExt` 扩展指令。无论哪种模式，隐式窄化一律报错。
 
+`--relax-types` 还放行**二元运算中的混合宽度操作数**：从数组取出的 `u8` 可直接与
+`i64`/`u64` 做加减乘除与比较，窄侧在代码生成期自动扩展到宽侧类型，结果取宽类型，
+无需手动包裹。
+
 ```
 # strict: 报错（i32 变量不能隐式赋给 u64）
 i32 x = 5; u64 y = x;
 
 # relax: 通过，y 被扩展为 u64
 vatricc file.vatr --relax-types -o exe
+
+# relax: u8 数组元素 + i64 无缝运算
+[u8; 3] a; a[0] = 200;
+i64 big = 100000;
+var t = a[0] + big;   /* 200 + 100000 = 100200 */
 ```
 
 ## 语法概览
@@ -76,6 +85,8 @@ const float PI = 3.14;
 ### 控制流
 
 - `if (cond) { } else { }` / `while (cond) { }` —— 条件必须加圆括号，块体必须加花括号
+- `for (init; cond; step) { }` —— C 风格三段式 for 循环
+- `break;` / `continue;` —— 在 `while` / `for` 循环体内跳出或跳到下一轮（任务 12）
 
 ### 并行原语（CPU，pthread）
 
@@ -184,6 +195,24 @@ i64 describe(TokenKind tk) {
 - `_` 通配臂必须最后，匹配任意 tag。
 - 类型检查：match subject 必须为枚举、变体必须存在、绑定数与载荷数一致、载荷类型匹配，违规即编译报错。
 
+枚举是**一等公民**（任务 12）：
+
+- 可作为 `struct` 字段类型与数组元素类型（`struct Token { TokenKind kind; }`、`[TokenKind; 3] ks;`）。
+- 同一枚举的两个值可直接用 `==` / `!=` 比较（按 tag 比较）。
+- 构造时 `TokenKind::Variant` 可在目标类型已知处（赋值、字段初始化、数组元素）省略推导。
+
+### 自引用结构体（任务 12）
+
+`struct Node { public Node* next; }` 这类自引用结构体现在受支持：后端用 LLVM 命名类型 +
+`LLVMStructCreateNamed`/`LLVMStructSetBody` 前向引用，构建期对自引用指针字段返回不透明命名类型，
+避免无限递归。
+
+### 字符字面量与 break/continue（任务 12）
+
+- 字符字面量：`'a'`、`'\n'`、`'\\'`、`'\x41'`，推断为 `u8`（取 ASCII 码），支持与字符串相同的转义序列。
+- `break;` / `continue;`：在 `while` / `for` 循环体内可用。AOT 后端跳到循环 end/cond（或 for 的 step）块；
+  VM 后端在编译期把跳转 PC 偏移算准并回填（无运行时栈开销）。类型检查器校验 `break`/`continue` 必须位于循环内。
+
 ## 多文件模块（`use` 导入 + `::` 作用域解析）
 
 一个 `.vatr` 文件可通过 `use` 导入其它文件，实现跨文件符号复用：
@@ -288,5 +317,7 @@ vatrvm --trace prog.vatbc                       # 逐指令打印 [PC: 0xXXXX] O
 - `tests/test_lexer.c`、`tests/test_parser.c`、`tests/test_typecheck.c`：单元测试
 - `tests/test_e2e.c`：端到端（编译 + 运行 fixture，含 `--relax-types`、`--emit-cuda`、并行原语、VM 后端一致性/安全、性能冒烟、多文件模块防作弊断言）
 - 防作弊断言（任务 10）：① `--dump-ast` 嵌套缩进（match < while < if）；② `vec_dyn.vatr` 用 `while` 动态构建 VecInt 1000 元素，`vec_dyn_check.c` 独立计算真值比对；③ `vatrvm --trace` 断言 `NEW_ENUM/GET_PAYLOAD/STORE/LOAD` 且 SP 波动；④ `module/main.vatr` 跨模块（types.vatr + math.vatr）AOT/VM 比对。
+- 任务 11（dogfooding）：`lexer.vatr`（纯 Vatric 词法分析器，fopen/fread 读源文件 + Arena 存 lexeme + 手写 VecToken）编译后跑 `sample.vatr`，断言输出含 `IDENT(main)`/`NUMBER(42)`/`KEYWORD(var)`。
+- 任务 12（语言自我完善）：`char_break.vatr`（字符字面量 + break/continue）、`enum_firstclass.vatr`（枚举作字段/数组元素 + `==` 比较 + 自引用结构体）、`relax_binary.vatr`（`--relax-types` 下 u8 数组元素与 i64 无缝运算，严格模式拒绝）。
 
 运行：`ctest --test-dir build`
