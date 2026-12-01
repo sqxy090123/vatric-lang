@@ -595,6 +595,12 @@ static int literal_fits(const VatrToken *tok, VatrTypeKind dest_kind) {
     }
 }
 
+/* Is `n` the integer literal 0? Used to allow `ptr == 0` null checks. */
+static int is_null_literal(const VatrNode *n) {
+    return n && n->kind == VATR_NODE_INT_LIT &&
+           tok_to_u64(&n->u.int_lit.tok) == 0;
+}
+
 static VatrType *int_lit_type(TC *tc, const VatrNode *node) {
     const VatrToken *t = &node->u.int_lit.tok;
     /* detect an explicit integer suffix */
@@ -632,6 +638,13 @@ static int compatible(TC *tc, const VatrType *dest, const VatrType *src,
     /* Any object pointer converts to any other object pointer (C-like). This
      * lets `byte* p = malloc(100)` (void* -> byte*) and `free(p)` work. */
     if (dest->kind == VATR_TYPE_PTR && src->kind == VATR_TYPE_PTR) return 1;
+    /* The integer literal 0 is a null pointer and can be assigned to any
+     * pointer (and `p == 0` / `p != 0` are valid null checks). */
+    if (dest->kind == VATR_TYPE_PTR && src_node &&
+        src_node->kind == VATR_NODE_INT_LIT &&
+        tok_to_u64(&src_node->u.int_lit.tok) == 0) {
+        return 1;
+    }
     if (src_node && src_node->kind == VATR_NODE_INT_LIT &&
         is_int_kind(dest->kind) && is_int_kind(src->kind)) {
         return literal_fits(&src_node->u.int_lit.tok, dest->kind);
@@ -784,15 +797,24 @@ static VatrType *check_binary(TC *tc, Scope *scope, const VatrNode *node) {
     case VATR_TOK_LT:
     case VATR_TOK_LE:
     case VATR_TOK_GT:
-    case VATR_TOK_GE:
-        if (!is_numeric(lt->kind) && lt->kind != VATR_TYPE_BOOL &&
-            lt->kind != VATR_TYPE_PTR) {
+    case VATR_TOK_GE: {
+        int lptr = lt->kind == VATR_TYPE_PTR;
+        int rptr = rt->kind == VATR_TYPE_PTR;
+        /* `ptr == 0` / `0 == ptr` is a valid null check; the codegen compares
+         * the pointer against a null pointer of the same type. */
+        int null_check = (lptr && is_null_literal(r)) ||
+                         (rptr && is_null_literal(l));
+        if (!is_numeric(lt->kind) && lt->kind != VATR_TYPE_BOOL && !lptr) {
             type_error(tc, node, "comparison requires comparable operands");
         }
-        if (!types_equal(lt, rt)) {
+        if (!is_numeric(rt->kind) && rt->kind != VATR_TYPE_BOOL && !rptr) {
+            type_error(tc, node, "comparison requires comparable operands");
+        }
+        if (!null_check && !types_equal(lt, rt)) {
             type_error(tc, node, "comparison operand types do not match");
         }
         return type_of_primitive(tc, VATR_TYPE_BOOL, 1);
+    }
 
     case VATR_TOK_ANDAND:
     case VATR_TOK_OROR:

@@ -1,0 +1,302 @@
+/* lexer.vatr -- a real Vatric lexer (dogfooding, task 11).
+ *
+ * Reads a .vatr source file via FFI (fopen/fread), slices it into tokens,
+ * stores them in a handwritten VecToken dynamic array, and prints each one
+ * as "KIND(value)" using the Arena-backed lexeme strings.
+ *
+ * Run with VATR_SAMPLE=<path> so the filename is supplied without argv:
+ *   VATR_SAMPLE=/path/to/sample.vatr ./lexer
+ *
+ * Note: Vatric has no `break`/`continue` and no char literals, so scans are
+ * written as helpers that `return` the stop position, and characters are
+ * compared against ASCII integer values.
+ */
+
+use "../../stdlib/memory.vatr" as mem;
+
+extern public void* fopen(byte* filename, byte* mode);
+extern public u64 fread(void* ptr, u64 size, u64 nmemb, void* stream);
+extern public int fclose(void* stream);
+extern public byte* getenv(byte* name);
+
+/* Token tags (index into TokenKind below). */
+enum TokenKind {
+    IDENT, NUMBER, KEYWORD,
+    LPAREN, RPAREN, LBRACE, RBRACE,
+    PLUS, MINUS, STAR, SLASH, EOF
+}
+
+/* A token: kind is the TokenKind tag, value is the lexeme text. */
+struct Token {
+    i64 kind;
+    byte* value;
+}
+
+/* Handwritten dynamic array of Token (no generics in Vatric). */
+struct VecToken {
+    Token* data;
+    u64 length;
+    u64 capacity;
+}
+
+/* ---- character classification (ASCII values; no char literals) ---- */
+i64 is_alpha(u8 c) {
+    if (c >= 97) { if (c <= 122) { return 1; } }
+    if (c >= 65) { if (c <= 90) { return 1; } }
+    return 0;
+}
+
+i64 is_digit(u8 c) {
+    if (c >= 48) { if (c <= 57) { return 1; } }
+    return 0;
+}
+
+i64 is_space(u8 c) {
+    if (c == 32) { return 1; }
+    if (c == 10) { return 1; }
+    if (c == 9) { return 1; }
+    if (c == 13) { return 1; }
+    return 0;
+}
+
+/* Punctuation token tag for c, or 11 (EOF sentinel) if c is not punctuation.
+ * 11 is never a real punctuation token, so the caller can test `tag != 11`. */
+i64 punct_tag(u8 c) {
+    if (c == 40) { return 3; }   /* ( */
+    if (c == 41) { return 4; }   /* ) */
+    if (c == 123) { return 5; }  /* { */
+    if (c == 125) { return 6; }  /* } */
+    if (c == 43) { return 7; }   /* + */
+    if (c == 45) { return 8; }   /* - */
+    if (c == 42) { return 9; }   /* * */
+    if (c == 47) { return 10; }  /* / */
+    return 11;
+}
+
+byte* punct_text(u8 c) {
+    if (c == 40) { return "("; }
+    if (c == 41) { return ")"; }
+    if (c == 123) { return "{"; }
+    if (c == 125) { return "}"; }
+    if (c == 43) { return "+"; }
+    if (c == 45) { return "-"; }
+    if (c == 42) { return "*"; }
+    if (c == 47) { return "/"; }
+    return "";
+}
+
+/* ---- string equality (NUL-terminated) ---- */
+i64 streq(byte* a, byte* b) {
+    u64 i = 0;
+    u8 ca = a[0];
+    while (ca != 0) {
+        u8 cb = b[i];
+        if (ca != cb) { return 0; }
+        i = i + 1;
+        ca = a[i];
+    }
+    u8 cb = b[i];
+    if (cb != 0) { return 0; }
+    return 1;
+}
+
+/* Is `w` a Vatric keyword? */
+i64 is_keyword(byte* w) {
+    if (streq(w, "public") != 0) { return 1; }
+    if (streq(w, "var") != 0) { return 1; }
+    if (streq(w, "const") != 0) { return 1; }
+    if (streq(w, "if") != 0) { return 1; }
+    if (streq(w, "while") != 0) { return 1; }
+    if (streq(w, "use") != 0) { return 1; }
+    if (streq(w, "struct") != 0) { return 1; }
+    if (streq(w, "enum") != 0) { return 1; }
+    if (streq(w, "match") != 0) { return 1; }
+    return 0;
+}
+
+/* ---- VecToken ---- */
+void vt_push(VecToken* v, Token t) {
+    u64 needed = v->length + 1;
+    if (needed > v->capacity) {
+        u64 nc = v->capacity;
+        if (nc == 0) { nc = 8; }
+        while (nc < needed) { nc = nc * 2; }
+        u64 sz = nc * 16;   /* Token = i64 kind + byte* value = 16 bytes */
+        Token* nd = malloc(sz);
+        u64 i = 0;
+        while (i < v->length) {
+            nd[i] = v->data[i];
+            i = i + 1;
+        }
+        free(v->data);
+        v->data = nd;
+        v->capacity = nc;
+    }
+    v->data[v->length] = t;
+    v->length = needed;
+}
+
+Token make_token(i64 kind, byte* value) {
+    Token t;
+    t.kind = kind;
+    t.value = value;
+    return t;
+}
+
+/* ---- lexeme capture into the arena ---- */
+byte* copy_range(mem::Arena* a, byte* src, u64 start, u64 end) {
+    u64 n = end - start;
+    byte* out = mem::arena_alloc(a, n + 1);
+    u64 i = 0;
+    while (i < n) {
+        out[i] = src[start + i];
+        i = i + 1;
+    }
+    out[n] = 0;
+    return out;
+}
+
+/* ---- scans (no break/continue; helpers return the stop position) ---- */
+u64 scan_alnum(byte* src, u64 len, u64 pos) {
+    while (pos < len) {
+        u8 c = src[pos];
+        if (is_alpha(c) != 0) {
+            pos = pos + 1;
+        } else {
+            if (is_digit(c) != 0) {
+                pos = pos + 1;
+            } else {
+                return pos;
+            }
+        }
+    }
+    return pos;
+}
+
+u64 scan_digit(byte* src, u64 len, u64 pos) {
+    while (pos < len) {
+        u8 c = src[pos];
+        if (is_digit(c) != 0) {
+            pos = pos + 1;
+        } else {
+            return pos;
+        }
+    }
+    return pos;
+}
+
+/* ---- the lexer itself ---- */
+void lex(byte* src, u64 len, mem::Arena* a, VecToken* toks) {
+    u64 pos = 0;
+    while (pos < len) {
+        u8 c = src[pos];
+        if (is_space(c) != 0) {
+            pos = pos + 1;
+        } else {
+            if (is_alpha(c) != 0) {
+                u64 start = pos;
+                u64 end = scan_alnum(src, len, pos);
+                byte* w = copy_range(a, src, start, end);
+                i64 kind = 0;   /* IDENT */
+                if (is_keyword(w) != 0) { kind = 2; }   /* KEYWORD */
+                vt_push(toks, make_token(kind, w));
+                pos = end;
+            } else {
+                if (is_digit(c) != 0) {
+                    u64 start = pos;
+                    u64 end = scan_digit(src, len, pos);
+                    byte* w = copy_range(a, src, start, end);
+                    vt_push(toks, make_token(1, w));   /* NUMBER */
+                    pos = end;
+                } else {
+                    i64 tag = punct_tag(c);
+                    if (tag != 11) {
+                        vt_push(toks, make_token(tag, punct_text(c)));
+                    }
+                    pos = pos + 1;
+                }
+            }
+        }
+    }
+    vt_push(toks, make_token(11, ""));   /* EOF */
+}
+
+/* ---- printing ---- */
+byte* kind_name(i64 k) {
+    if (k == 0) { return "IDENT"; }
+    if (k == 1) { return "NUMBER"; }
+    if (k == 2) { return "KEYWORD"; }
+    if (k == 3) { return "LPAREN"; }
+    if (k == 4) { return "RPAREN"; }
+    if (k == 5) { return "LBRACE"; }
+    if (k == 6) { return "RBRACE"; }
+    if (k == 7) { return "PLUS"; }
+    if (k == 8) { return "MINUS"; }
+    if (k == 9) { return "STAR"; }
+    if (k == 10) { return "SLASH"; }
+    if (k == 11) { return "EOF"; }
+    return "?";
+}
+
+u64 copy_str(byte* dst, u64 p, byte* s) {
+    u64 i = 0;
+    while (s[i] != 0) {
+        dst[p] = s[i];
+        p = p + 1;
+        i = i + 1;
+    }
+    return p;
+}
+
+u64 copy_char(byte* dst, u64 p, u8 c) {
+    dst[p] = c;
+    return p + 1;
+}
+
+void print_tokens(VecToken* toks) {
+    byte* scratch = malloc(256);
+    u64 i = 0;
+    while (i < toks->length) {
+        Token t = toks->data[i];
+        u64 p = 0;
+        p = copy_str(scratch, p, kind_name(t.kind));
+        p = copy_char(scratch, p, 40);   /* ( */
+        p = copy_str(scratch, p, t.value);
+        p = copy_char(scratch, p, 41);   /* ) */
+        scratch[p] = 0;
+        __vatr_print(scratch);
+        i = i + 1;
+    }
+    free(scratch);
+}
+
+i64 main() {
+    byte* path = getenv("VATR_SAMPLE");
+    if (path == 0) {
+        __vatr_print("no VATR_SAMPLE env");
+        return 2;
+    }
+    void* f = fopen(path, "r");
+    if (f == 0) {
+        __vatr_print("open fail");
+        return 3;
+    }
+    byte* buf = malloc(4096);
+    u64 n = fread(buf, 1, 4096, f);
+    fclose(f);
+
+    mem::Arena a = mem::arena_new();
+    VecToken toks;
+    u64 cap = 8;
+    u64 sz = cap * 16;
+    toks.data = malloc(sz);
+    toks.length = 0;
+    toks.capacity = cap;
+    lex(buf, n, &a, &toks);
+    print_tokens(&toks);
+
+    mem::arena_free(&a);
+    free(toks.data);
+    free(buf);
+    return 0;
+}

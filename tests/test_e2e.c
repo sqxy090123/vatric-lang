@@ -644,6 +644,34 @@ static void module_check(const char *vatricc, const char *vatrvm,
     }
 }
 
+/* Task 11: dogfooding lexer. Compile lexer.vatr, run it on sample.vatr
+ * (via VATR_SAMPLE env), and assert it tokenises the source correctly. */
+static void lexer_check(const char *vatricc, const char *fixtures,
+                        const char *tmp_dir) {
+    char src[1024], sample[1024], exe[1024];
+    snprintf(src, sizeof(src), "%s/lexer.vatr", fixtures);
+    snprintf(sample, sizeof(sample), "%s/sample.vatr", fixtures);
+    snprintf(exe, sizeof(exe), "%s/lexer_exe", tmp_dir);
+
+    const char *co[] = {vatricc, src, "-o", exe, NULL};
+    CHECK_EQ(run_cmd(co, 1), 0);
+
+    setenv("VATR_SAMPLE", sample, 1);
+    char *out = NULL;
+    const char *run[] = {exe, NULL};
+    CHECK_EQ(run_cmd_out(run, &out), 0);
+    CHECK(out != NULL);
+    if (out) {
+        CHECK(strstr(out, "IDENT(main)") != NULL);
+        CHECK(strstr(out, "NUMBER(42)") != NULL);
+        CHECK(strstr(out, "KEYWORD(var)") != NULL);
+        CHECK(strstr(out, "KEYWORD(public)") != NULL);
+        CHECK(strstr(out, "EOF()") != NULL);
+        free(out);
+    }
+    unsetenv("VATR_SAMPLE");
+}
+
 int main(int argc, char **argv) {
     if (argc < 4) {
         fprintf(stderr, "usage: %s <vatricc> <vatrvm> <fixtures-dir>\n",
@@ -690,6 +718,9 @@ int main(int argc, char **argv) {
 
     /* task 10: multi-file modules (use/as/::), stdlib, anti-cheat assertions */
     module_check(vatricc, vatrvm, fixtures, tmp_dir);
+
+    /* task 11: dogfooding lexer */
+    lexer_check(vatricc, fixtures, tmp_dir);
 
     /* negative: non-integer parallel_for range must not compile */
     expect_compile_fail(vatricc, fixtures, "pf_neg_float", tmp_dir);

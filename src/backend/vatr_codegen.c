@@ -550,7 +550,14 @@ static LLVMValueRef gen_binary(CG *cg, Scope *scope, const VatrNode *node) {
         /* assignable lhs: ident / field / index */
         const VatrType *ltype = (const VatrType *)l->resolved;
         LLVMValueRef rv = gen_expr(cg, scope, r);
-        rv = cast_value(cg, rv, (const VatrType *)r->resolved, ltype);
+        /* assigning the null literal 0 to a pointer: use a real null pointer
+         * of the destination type (cast_value can't turn i32 into a pointer). */
+        if (ltype->kind == VATR_TYPE_PTR && r->kind == VATR_NODE_INT_LIT &&
+            tok_to_u64(&r->u.int_lit.tok) == 0) {
+            rv = LLVMConstNull(type_of(cg, ltype));
+        } else {
+            rv = cast_value(cg, rv, (const VatrType *)r->resolved, ltype);
+        }
         LLVMValueRef dst = NULL;
         if (l->kind == VATR_NODE_IDENT) {
             Bind *b = scope_find(cg, scope, &l->u.ident.name);
@@ -596,6 +603,20 @@ static LLVMValueRef gen_binary(CG *cg, Scope *scope, const VatrNode *node) {
         LLVMRealPredicate fp = LLVMRealOEQ;
         int is_float = is_float_type(rt->kind) ? 0 : 0;
         if (is_float_type(((const VatrType *)l->resolved)->kind)) is_float = 1;
+        /* `ptr == 0` / `0 == ptr` null check: compare against a null pointer
+         * of the pointer operand's type, not an i32 zero. */
+        {
+            const VatrType *lty = (const VatrType *)l->resolved;
+            const VatrType *rty = (const VatrType *)r->resolved;
+            if (lty && lty->kind == VATR_TYPE_PTR && r->kind == VATR_NODE_INT_LIT &&
+                tok_to_u64(&r->u.int_lit.tok) == 0) {
+                rvv = LLVMConstNull(type_of(cg, lty));
+            } else if (rty && rty->kind == VATR_TYPE_PTR &&
+                       l->kind == VATR_NODE_INT_LIT &&
+                       tok_to_u64(&l->u.int_lit.tok) == 0) {
+                lv = LLVMConstNull(type_of(cg, rty));
+            }
+        }
         if (is_float) {
             switch (op) {
             case VATR_TOK_EQEQ: fp = LLVMRealOEQ; break;
@@ -1541,8 +1562,14 @@ static void gen_stmt(CG *cg, Scope *scope, const VatrNode *node) {
             LLVMBuildAlloca(cg->b, lt, tok_cstr(cg, &node->u.let.name));
         if (node->u.let.init) {
             LLVMValueRef iv = gen_expr(cg, scope, node->u.let.init);
-            iv = cast_value(cg, iv, (const VatrType *)node->u.let.init->resolved,
-                            t);
+            if (t->kind == VATR_TYPE_PTR &&
+                node->u.let.init->kind == VATR_NODE_INT_LIT &&
+                tok_to_u64(&node->u.let.init->u.int_lit.tok) == 0) {
+                iv = LLVMConstNull(lt);
+            } else {
+                iv = cast_value(
+                    cg, iv, (const VatrType *)node->u.let.init->resolved, t);
+            }
             LLVMBuildStore(cg->b, iv, slot);
         }
         scope_declare(cg, scope, &node->u.let.name, slot);

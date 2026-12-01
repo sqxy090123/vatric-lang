@@ -1,64 +1,92 @@
-/* memory.vatr -- a simple bump/grow arena allocator.
+/* memory.vatr -- a block-linked bump arena allocator.
  *
- * The arena hands out contiguous runs of bytes (`arena_alloc`) and doubles
- * its backing buffer whenever the current run would overrun the capacity.
- * Every allocation stays valid until `arena_free` releases the whole buffer,
- * so a single arena can service many small objects with one backing malloc.
+ * The arena hands out contiguous runs of bytes (`arena_alloc`) and never
+ * invalidates a previously returned pointer: when a request would overrun the
+ * current block, a fresh block is allocated and appended to a flat descriptor
+ * array (no self-referential structs), and bumping resumes there. `arena_free`
+ * releases every block.
  *
  * This is plain Vatric with no sugar: `Arena` is a struct, and every function
  * takes the arena as its first parameter.
  */
 
-struct Arena {
+struct BlockMeta {
     byte* data;
     u64 length;
     u64 capacity;
 }
 
+struct Arena {
+    BlockMeta* blocks;
+    u64 count;
+    u64 cap;
+}
+
 /* Create an empty arena. No heap is reserved until the first `arena_alloc`. */
 Arena arena_new() {
     Arena a;
-    a.data = malloc(0);
-    a.length = 0;
-    a.capacity = 0;
+    a.blocks = malloc(0);
+    a.count = 0;
+    a.cap = 0;
     return a;
 }
 
 /* Reserve `n` contiguous bytes in `a` and return a pointer to them. The bytes
- * are NOT zeroed; the caller must initialise them. Doubles capacity (starting
- * at 16 bytes) whenever the requested run would overflow. */
+ * are NOT zeroed; the caller must initialise them. Grows by linking a fresh
+ * block (starting at 64 bytes, doubling) whenever the current run would
+ * overrun. Previously returned pointers stay valid until `arena_free`. */
 byte* arena_alloc(Arena* a, u64 n) {
-    if (n == 0) {
-        return a->data;
+    if (a->count > 0) {
+        BlockMeta* cur = &a->blocks[a->count - 1];
+        u64 needed = cur->length + n;
+        if (needed <= cur->capacity) {
+            byte* p = &cur->data[cur->length];
+            cur->length = needed;
+            return p;
+        }
     }
-    u64 needed = a->length + n;
-    if (needed > a->capacity) {
-        u64 new_cap = a->capacity;
-        if (new_cap == 0) {
-            new_cap = 16;
-        }
-        while (new_cap < needed) {
-            new_cap = new_cap * 2;
-        }
-        byte* nd = malloc(new_cap);
+    /* need a fresh block */
+    u64 bcap = 64;
+    if (a->count > 0) {
+        BlockMeta* last = &a->blocks[a->count - 1];
+        bcap = last->capacity * 2;
+    }
+    while (bcap < n) {
+        bcap = bcap * 2;
+    }
+    byte* bdata = malloc(bcap);
+    /* grow the descriptor array if it is full */
+    if (a->count == a->cap) {
+        u64 nc = 4;
+        if (a->cap != 0) { nc = a->cap * 2; }
+        u64 sz = nc * 24;
+        BlockMeta* nb = malloc(sz);
         u64 i = 0;
-        while (i < a->length) {
-            nd[i] = a->data[i];
+        while (i < a->count) {
+            nb[i] = a->blocks[i];
             i = i + 1;
         }
-        free(a->data);
-        a->data = nd;
-        a->capacity = new_cap;
+        free(a->blocks);
+        a->blocks = nb;
+        a->cap = nc;
     }
-    byte* p = &a->data[a->length];
-    a->length = needed;
-    return p;
+    BlockMeta* cur = &a->blocks[a->count];
+    cur->data = bdata;
+    cur->length = n;
+    cur->capacity = bcap;
+    a->count = a->count + 1;
+    return &cur->data[0];
 }
 
-/* Release the arena's backing buffer and reset it to empty. */
+/* Release every block the arena has ever allocated and reset it to empty. */
 void arena_free(Arena* a) {
-    free(a->data);
-    a->data = malloc(0);
-    a->length = 0;
-    a->capacity = 0;
+    u64 i = 0;
+    while (i < a->count) {
+        free(a->blocks[i].data);
+        i = i + 1;
+    }
+    free(a->blocks);
+    a->blocks = malloc(0);
+    a->count = 0;
+    a->cap = 0;
 }
