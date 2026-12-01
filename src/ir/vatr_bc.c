@@ -6,6 +6,20 @@
 #include <stdlib.h>
 #include <string.h>
 
+int vatr_native_lookup(const char *name, size_t len) {
+    struct { const char *n; int id; } tbl[] = {
+        {"__vatr_print", VATR_NATIVE_PRINT},
+        {"puts", VATR_NATIVE_PUTS},
+        {"malloc", VATR_NATIVE_MALLOC},
+        {"free", VATR_NATIVE_FREE},
+    };
+    for (size_t i = 0; i < sizeof(tbl) / sizeof(tbl[0]); i++) {
+        size_t l = strlen(tbl[i].n);
+        if (l == len && memcmp(name, tbl[i].n, len) == 0) return tbl[i].id;
+    }
+    return -1;
+}
+
 /* ------------------------------------------------------------------ */
 /* Growable byte buffer                                                */
 /* ------------------------------------------------------------------ */
@@ -15,9 +29,7 @@ typedef struct {
     size_t len;
     size_t cap;
     int oom;
-} Buf;
-
-static void buf_init(Buf *x) { x->b = NULL; x->len = x->cap = 0; x->oom = 0; }
+} Buf;static void buf_init(Buf *x) { x->b = NULL; x->len = x->cap = 0; x->oom = 0; }
 
 static void buf_reserve(Buf *x, size_t extra) {
     if (x->oom) return;
@@ -179,7 +191,8 @@ static VbcType vbc_type_of(const VatrType *t, const VatrNode *n,
     case VATR_TYPE_U16:
     case VATR_TYPE_U32:
     case VATR_TYPE_U64:
-    case VATR_TYPE_USIZE: return VBC_T_U64;
+    case VATR_TYPE_USIZE:
+    case VATR_TYPE_PTR: return VBC_T_U64;
     case VATR_TYPE_F32:
     case VATR_TYPE_F64: return VBC_T_F64;
     default:
@@ -323,13 +336,48 @@ static void emit_expr(VbcCtx *c, Buf *code, const VatrNode *e) {
     case VATR_NODE_BINARY: {
         const VatrNode *bin = e;
         if (bin->u.binary.op == VATR_TOK_ASSIGN) {
-            /* x = expr  =>  <expr> DUP STORE x   (value remains on stack) */
+            const VatrNode *lhs = bin->u.binary.lhs;
+            if (lhs->kind == VATR_NODE_IDENT) {
+                /* x = expr  =>  <expr> DUP STORE x   (value remains on stack) */
+                emit_expr(c, code, bin->u.binary.rhs);
+                op(code, VBC_OP_DUP);
+                int slot = scope_lookup(c, &lhs->u.ident.name);
+                if (slot < 0) { fail(c, e, "VM backend: assignment to unknown var"); return; }
+                op(code, VBC_OP_STORE);
+                buf_u8(code, (uint8_t)slot);
+                return;
+            }
+            /* `*p = v` or `x[i] = v` (pointer lvalue): store through a pointer. */
+            uint8_t sz = 0;
+            if (lhs->kind == VATR_NODE_UNARY && lhs->u.unary.op == VATR_TOK_STAR) {
+                const VatrType *lt = (const VatrType *)lhs->resolved;
+                sz = (uint8_t)(lt ? lt->size : 8);
+                emit_expr(c, code, lhs->u.unary.operand); /* push pointer */
+            } else if (lhs->kind == VATR_NODE_INDEX) {
+                const VatrNode *base = lhs->u.index.base;
+                const VatrType *bt = (const VatrType *)base->resolved;
+                if (!bt || bt->kind != VATR_TYPE_PTR || !bt->elem) {
+                    fail(c, e, "VM backend: indexed store only on pointer");
+                    return;
+                }
+                sz = (uint8_t)bt->elem->size;
+                emit_expr(c, code, base);
+                emit_expr(c, code, lhs->u.index.index);
+                op(code, VBC_OP_PUSH_I64);
+                buf_le64(code, sz);
+                op(code, VBC_OP_MUL);
+                op(code, VBC_OP_ADD); /* pointer + i*elem_size */
+            } else {
+                fail(c, e, "VM backend: assignment to unsupported lvalue");
+                return;
+            }
+            if (sz != 1 && sz != 2 && sz != 4 && sz != 8) {
+                fail(c, e, "VM backend: store size not supported");
+                return;
+            }
             emit_expr(c, code, bin->u.binary.rhs);
-            op(code, VBC_OP_DUP);
-            int slot = scope_lookup(c, &bin->u.binary.lhs->u.ident.name);
-            if (slot < 0) { fail(c, e, "VM backend: assignment to unknown var"); return; }
-            op(code, VBC_OP_STORE);
-            buf_u8(code, (uint8_t)slot);
+            op(code, VBC_OP_STOREF);
+            buf_u8(code, sz);
             return;
         }
         emit_expr(c, code, bin->u.binary.lhs);
@@ -390,6 +438,23 @@ static void emit_expr(VbcCtx *c, Buf *code, const VatrNode *e) {
         break;
     }
     case VATR_NODE_UNARY: {
+        if (e->u.unary.op == VATR_TOK_AMP) {
+            /* `&x`: address of an assignable local (slot) or a dereference. */
+            const VatrNode *opd = e->u.unary.operand;
+            if (opd->kind == VATR_NODE_IDENT) {
+                int slot = scope_lookup(c, &opd->u.ident.name);
+                if (slot < 0) { fail(c, e, "VM backend: address-of unknown var"); return; }
+                op(code, VBC_OP_ADDR);
+                buf_u8(code, (uint8_t)slot);
+            } else if (opd->kind == VATR_NODE_UNARY &&
+                       opd->u.unary.op == VATR_TOK_STAR) {
+                /* `&(*p)` == p */
+                emit_expr(c, code, opd->u.unary.operand);
+            } else {
+                fail(c, e, "VM backend: address-of not supported for this operand");
+            }
+            break;
+        }
         emit_expr(c, code, e->u.unary.operand);
         if (e->u.unary.op == VATR_TOK_MINUS) {
             op(code, VBC_OP_PUSH_I64);
@@ -402,6 +467,16 @@ static void emit_expr(VbcCtx *c, Buf *code, const VatrNode *e) {
             op(code, VBC_OP_PUSH_I64);
             buf_le64(code, 0);
             op(code, VBC_OP_EQ);
+        } else if (e->u.unary.op == VATR_TOK_STAR) {
+            /* `*p`: load `size` bytes through the pointer */
+            const VatrType *pt = (const VatrType *)e->resolved;
+            size_t sz = pt ? pt->size : 8;
+            if (sz != 1 && sz != 2 && sz != 4 && sz != 8) {
+                fail(c, e, "VM backend: dereference size not supported");
+                return;
+            }
+            op(code, VBC_OP_DEREF);
+            buf_u8(code, (uint8_t)sz);
         } else {
             fail(c, e, "VM backend not supported yet (unary operator)");
         }
@@ -422,6 +497,24 @@ static void emit_expr(VbcCtx *c, Buf *code, const VatrNode *e) {
             fail(c, e, "VM backend: unknown function");
             return;
         }
+        /* Extern declarations and compiler builtins are dispatched through the
+         * native registry (C functions). The VM only supports the registered
+         * builtins (see vatr_native_lookup). */
+        if (sig->is_extern || sig->is_builtin) {
+            int nid = vatr_native_lookup(callee->u.ident.name.start,
+                                         callee->u.ident.name.length);
+            if (nid < 0) {
+                fail(c, e, "VM backend: extern function not supported (only "
+                           "puts/malloc/free/__vatr_print are registered)");
+                return;
+            }
+            op(code, VBC_OP_CALL_NATIVE);
+            buf_u8(code, (uint8_t)(nid & 0xFF));
+            buf_u8(code, (uint8_t)((nid >> 8) & 0xFF));
+            buf_u8(code, (uint8_t)e->u.call.args.count);
+            buf_u8(code, vbc_type_of(sig->ret_type, e, c));
+            break;
+        }
         int idx = bc_func_index(c, &callee->u.ident.name);
         if (idx < 0) {
             fail(c, e, "VM backend: could not resolve function index");
@@ -431,8 +524,29 @@ static void emit_expr(VbcCtx *c, Buf *code, const VatrNode *e) {
         buf_le32(code, (uint32_t)idx);
         break;
     }
+    case VATR_NODE_INDEX: {
+        const VatrNode *base = e->u.index.base;
+        const VatrType *bt = (const VatrType *)base->resolved;
+        if (!bt || bt->kind != VATR_TYPE_PTR || !bt->elem) {
+            fail(c, e, "VM backend not supported yet (index on non-pointer)");
+            return;
+        }
+        uint8_t sz = (uint8_t)bt->elem->size;
+        if (sz != 1 && sz != 2 && sz != 4 && sz != 8) {
+            fail(c, e, "VM backend: index element size not supported");
+            return;
+        }
+        emit_expr(c, code, base);
+        emit_expr(c, code, e->u.index.index);
+        op(code, VBC_OP_PUSH_I64);
+        buf_le64(code, sz);
+        op(code, VBC_OP_MUL);
+        op(code, VBC_OP_ADD); /* pointer + i*elem_size */
+        op(code, VBC_OP_DEREF);
+        buf_u8(code, sz);
+        break;
+    }
     case VATR_NODE_FIELD:
-    case VATR_NODE_INDEX:
     case VATR_NODE_SPAWN:
     case VATR_NODE_SYNC:
         fail(c, e, "VM backend not supported yet (pointer/struct/parallel)");
@@ -621,6 +735,9 @@ static VatrBcFunc *bc_add_func(VbcCtx *c, const VatrToken *name) {
 
 static void compile_func(VbcCtx *c, const VatrNode *fn) {
     if (c->failed) return;
+    /* Extern declarations have no bytecode body; calls to them are emitted as
+     * CALL_NATIVE, so they occupy no function slot in the module. */
+    if (fn->u.func.is_extern) return;
     const VatrFuncSig *sig = vatr_hir_func_sig(c->hir, &fn->u.func.name);
     if (!sig) { fail(c, fn, "VM backend: missing function signature"); return; }
 

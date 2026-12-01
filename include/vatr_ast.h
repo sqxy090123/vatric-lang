@@ -107,6 +107,7 @@ typedef struct {
     VatrNode *ret_type; /* return type; `void` produces a TYPE_IDENT "void" */
     VatrNode *body;     /* VATR_NODE_BLOCK */
     VatrAccess access;  /* public/private */
+    int is_extern;      /* 1 for `extern` declarations (no body) */
 } VatrFuncNode;
 
 typedef struct {
@@ -223,7 +224,7 @@ typedef struct {
 } VatrBinaryNode;
 
 typedef struct {
-    VatrTokenKind op; /* one of ! ~ - + */
+    VatrTokenKind op; /* one of ! ~ - + * &   (* deref, & address-of) */
     VatrNode *operand;
 } VatrUnaryNode;
 

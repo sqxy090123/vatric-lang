@@ -359,7 +359,9 @@ static LLVMValueRef gen_binary(CG *cg, Scope *scope, const VatrNode *node) {
                 }
             }
         } else if (l->kind == VATR_NODE_FIELD ||
-                   l->kind == VATR_NODE_INDEX) {
+                   l->kind == VATR_NODE_INDEX ||
+                   (l->kind == VATR_NODE_UNARY &&
+                    l->u.unary.op == VATR_TOK_STAR)) {
             dst = gen_lvalue(cg, scope, l);
         }
         if (!dst) {
@@ -477,6 +479,20 @@ static LLVMValueRef gen_unary(CG *cg, Scope *scope, const VatrNode *node) {
         LLVMValueRef neg = LLVMBuildICmp(cg->b, LLVMIntEQ, c, zero1, "not");
         return LLVMBuildZExt(cg->b, neg, LLVMInt8TypeInContext(cg->ctx), "");
     }
+    case VATR_TOK_STAR: {
+        /* `*p`: load through the pointer. The operand is the pointer value. */
+        LLVMTypeRef et = type_of(cg, rt); /* rt is the pointee type */
+        return LLVMBuildLoad2(cg->b, et, v, "");
+    }
+    case VATR_TOK_AMP: {
+        /* `&x`: address of an assignable lvalue. */
+        LLVMValueRef addr = gen_lvalue(cg, scope, node->u.unary.operand);
+        if (!addr) {
+            cg_error(cg, node, "codegen: '&' operand has no address");
+            return LLVMConstNull(type_of(cg, rt));
+        }
+        return addr;
+    }
     default:
         cg_error(cg, node, "codegen: unsupported unary operator");
         return LLVMConstNull(type_of(cg, rt));
@@ -490,8 +506,10 @@ static LLVMValueRef gen_call(CG *cg, Scope *scope, const VatrNode *node) {
         return NULL;
     }
     const VatrToken *nm = &callee->u.ident.name;
-    /* layout intrinsics: emitted by pass3, no VatrFuncSig, zero args. */
-    if (nm->length > 11 && strncmp(nm->start, "__vatr_", 7) == 0) {
+    /* layout intrinsics: emitted by pass3, no VatrFuncSig, zero args.
+     * `__vatr_print` is a compiler builtin, not a layout intrinsic. */
+    if (nm->length > 11 && strncmp(nm->start, "__vatr_", 7) == 0 &&
+        !(nm->length == 12 && strncmp(nm->start, "__vatr_print", 12) == 0)) {
         LLVMValueRef fn = LLVMGetNamedFunction(cg->mod, tok_cstr(cg, nm));
         if (!fn) {
             cg_error(cg, node, "codegen: intrinsic has no LLVM declaration");
@@ -506,8 +524,50 @@ static LLVMValueRef gen_call(CG *cg, Scope *scope, const VatrNode *node) {
         cg_error(cg, node, "codegen: unknown function");
         return NULL;
     }
+    /* Compiler builtins are lowered to libc calls rather than being defined in
+     * the module. `__vatr_print(byte*)` and `puts` print a NUL-terminated
+     * string plus a newline; `malloc(u64)` allocates heap memory; `free(ptr)`
+     * releases it. Each maps to the identically-named C runtime function. */
+    if (sig->is_builtin) {
+        LLVMTypeRef i8p = LLVMPointerType(LLVMInt8TypeInContext(cg->ctx), 0);
+        LLVMTypeRef i32 = LLVMInt32TypeInContext(cg->ctx);
+        LLVMTypeRef i64 = LLVMInt64TypeInContext(cg->ctx);
+        LLVMTypeRef vo = LLVMVoidTypeInContext(cg->ctx);
+        const char *libc_name;
+        LLVMTypeRef fty;
+        if (nm->length == 12 && strncmp(nm->start, "__vatr_print", 12) == 0) {
+            libc_name = "puts";
+            fty = LLVMFunctionType(i32, &i8p, 1, 0);
+        } else if (nm->length == 4 && strncmp(nm->start, "puts", 4) == 0) {
+            libc_name = "puts";
+            fty = LLVMFunctionType(i32, &i8p, 1, 0);
+        } else if (nm->length == 6 && strncmp(nm->start, "malloc", 6) == 0) {
+            libc_name = "malloc";
+            fty = LLVMFunctionType(i8p, &i64, 1, 0);
+        } else if (nm->length == 4 && strncmp(nm->start, "free", 4) == 0) {
+            libc_name = "free";
+            fty = LLVMFunctionType(vo, &i8p, 1, 0);
+        } else {
+            cg_error(cg, node, "codegen: unknown builtin '%s'", tok_cstr(cg, nm));
+            return NULL;
+        }
+        LLVMValueRef libc = LLVMGetNamedFunction(cg->mod, libc_name);
+        if (!libc) libc = LLVMAddFunction(cg->mod, libc_name, fty);
+        size_t n = node->u.call.args.count;
+        LLVMValueRef *args = (LLVMValueRef *)vatr_arena_calloc(
+            cg->scratch, n ? n : 1, sizeof(LLVMValueRef));
+        for (size_t i = 0; i < n; i++) {
+            LLVMValueRef av = gen_expr(cg, scope, node->u.call.args.items[i]);
+            if (i < sig->param_count)
+                av = cast_value(cg, av, (const VatrType *)node->u.call.args.items[i]->resolved,
+                                sig->params[i]);
+            args[i] = av;
+        }
+        LLVMTypeRef fnty = LLVMGetElementType(LLVMTypeOf(libc));
+        return LLVMBuildCall2(cg->b, fnty, libc, args, (unsigned)n, "");
+    }
     LLVMValueRef fn = LLVMGetNamedFunction(cg->mod,
-                                           tok_cstr(cg, nm));
+                                            tok_cstr(cg, nm));
     if (!fn) {
         cg_error(cg, node, "codegen: function has no LLVM declaration");
         return NULL;
@@ -1089,6 +1149,21 @@ static LLVMValueRef gen_base_addr(CG *cg, Scope *scope, const VatrNode *base,
 
 /* Generate the address of an assignable lvalue (field/index). */
 static LLVMValueRef gen_lvalue(CG *cg, Scope *scope, const VatrNode *node) {
+    if (node->kind == VATR_NODE_IDENT) {
+        Bind *b = scope_find(cg, scope, &node->u.ident.name);
+        if (!b) {
+            cg_error(cg, node, "codegen: undefined identifier");
+            return NULL;
+        }
+        if (b->indirect) {
+            /* the alloca holds a pointer to the real slot; that pointer IS the
+             * address of the captured variable. */
+            LLVMTypeRef ty =
+                type_of(cg, (const VatrType *)node->resolved);
+            return LLVMBuildLoad2(cg->b, LLVMPointerType(ty, 0), b->alloca, "");
+        }
+        return b->alloca;
+    }
     if (node->kind == VATR_NODE_FIELD) {
         const VatrNode *base = node->u.field.base;
         const VatrType *bt = (const VatrType *)base->resolved;
@@ -1127,6 +1202,10 @@ static LLVMValueRef gen_lvalue(CG *cg, Scope *scope, const VatrNode *node) {
         LLVMValueRef indices[2] = {idx0, idx1};
         return LLVMBuildGEP2(cg->b, se->llvm, base_ptr, indices, 2, "");
     }
+    if (node->kind == VATR_NODE_UNARY && node->u.unary.op == VATR_TOK_STAR) {
+        /* `*p` as an lvalue: the address is just the pointer value. */
+        return gen_expr(cg, scope, node->u.unary.operand);
+    }
     if (node->kind == VATR_NODE_INDEX) {
         const VatrNode *base = node->u.index.base;
         const VatrType *bt = (const VatrType *)base->resolved;
@@ -1158,9 +1237,25 @@ static LLVMValueRef gen_expr(CG *cg, Scope *scope, const VatrNode *node) {
     case VATR_NODE_BOOL_LIT:
         return LLVMConstInt(LLVMInt8TypeInContext(cg->ctx),
                             (uint64_t)node->u.bool_lit.value, 0);
-    case VATR_NODE_STRING_LIT:
-        return LLVMBuildGlobalStringPtr(cg->b, node->u.string_lit.tok.str_value,
-                                        "str");
+    case VATR_NODE_STRING_LIT: {
+        /* Emit the literal as a private rodata global and take its address with
+         * a runtime (instruction) GEP. A runtime GEP keeps the reference
+         * PC-relative, so the object links correctly with the default PIE
+         * toolchain (a constant-folded GEP would emit an absolute R_X86_64_32S
+         * relocation that PIE linking rejects). */
+        const char *sval = node->u.string_lit.tok.str_value;
+        size_t len = strlen(sval) + 1;
+        LLVMTypeRef i8 = LLVMInt8TypeInContext(cg->ctx);
+        LLVMTypeRef aty = LLVMArrayType(i8, (unsigned)len);
+        LLVMValueRef g = LLVMAddGlobal(cg->mod, aty, ".str");
+        LLVMSetInitializer(
+            g, LLVMConstStringInContext(cg->ctx, sval, (unsigned)len, 1));
+        LLVMSetGlobalConstant(g, 1);
+        LLVMSetLinkage(g, LLVMPrivateLinkage);
+        LLVMValueRef zero = LLVMConstInt(LLVMInt32TypeInContext(cg->ctx), 0, 0);
+        LLVMValueRef idxs[2] = {zero, zero};
+        return LLVMBuildInBoundsGEP2(cg->b, aty, g, idxs, 2, "");
+    }
     case VATR_NODE_IDENT: return gen_ident(cg, scope, node);
     case VATR_NODE_BINARY: return gen_binary(cg, scope, node);
     case VATR_NODE_UNARY: return gen_unary(cg, scope, node);
@@ -1454,6 +1549,7 @@ static void build_module(CG *cg) {
     for (size_t i = 0; i < tr->function_count; i++) {
         const VatrFuncSig *sig = &tr->functions[i];
         if (sig->is_kernel) continue; /* kernels: .cu skeleton, not lowered here */
+        if (sig->is_builtin) continue; /* lowered to libc in gen_call */
         size_t np = sig->param_count;
         LLVMTypeRef *pt = (LLVMTypeRef *)vatr_arena_calloc(
             cg->scratch, np ? np : 1, sizeof(LLVMTypeRef));
@@ -1471,6 +1567,7 @@ static void build_module(CG *cg) {
     for (size_t i = 0; i < items->count; i++) {
         const VatrNode *n = items->items[i];
         if (n->kind != VATR_NODE_FUNC) continue;
+        if (n->u.func.is_extern) continue; /* no body for extern declarations */
         const VatrFuncSig *sig = vatr_hir_func_sig(cg->hir, &n->u.func.name);
         if (!sig) continue;
         build_function(cg, n, sig);
@@ -1549,7 +1646,7 @@ int vatr_codegen_to_object(const VatrHir *hir, const char *out_path,
     }
     LLVMTargetMachineRef tm = LLVMCreateTargetMachine(
         tgt, triple, "generic", "", LLVMCodeGenLevelDefault,
-        LLVMRelocDefault, LLVMCodeModelDefault);
+        LLVMRelocPIC, LLVMCodeModelSmall);
     LLVMSetTarget(cg.mod, triple);
     LLVMTargetDataRef td0 = LLVMCreateTargetDataLayout(tm);
     char *dlstr = LLVMCopyStringRepOfTargetData(td0);

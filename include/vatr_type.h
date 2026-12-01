@@ -88,6 +88,8 @@ typedef struct VatrFuncSig {
     size_t param_count;
     VatrType *ret_type; /* VOID if no return annotation */
     int is_kernel;
+    int is_extern;      /* 1 for `extern` foreign declarations */
+    int is_builtin;     /* 1 for compiler-provided intrinsics (__vatr_print) */
 } VatrFuncSig;
 
 typedef struct VatrTypeResult {

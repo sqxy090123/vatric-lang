@@ -83,7 +83,24 @@ typedef enum {
     VBC_OP_CALL = 0x26,      /* u32 func_idx args -> ret                    */
     VBC_OP_RET = 0x27,       /* -            ret -> (caller)                 */
     VBC_OP_RETV = 0x28,      /* -            -        return void            */
+    VBC_OP_ADDR = 0x29,      /* u8 slot      -        -> &locals[slot]       */
+    VBC_OP_DEREF = 0x2A,     /* u8 size      ptr      -> value               */
+    VBC_OP_STOREF = 0x2B,    /* u8 size      ptr,val  -> (store)             */
+    VBC_OP_CALL_NATIVE = 0x2C, /* u16 id u8 nargs u8 rettype args -> ret     */
 } VbcOp;
+
+/* Registered C natives exposed to Vatric FFI. The VM only supports these
+ * builtin C functions (see README "FFI 与内存管理"); ids are shared between
+ * the bytecode emitter and the interpreter. */
+typedef enum {
+    VATR_NATIVE_PRINT = 0, /* __vatr_print(byte*) -> i32   */
+    VATR_NATIVE_PUTS,      /* puts(byte*)        -> i32   */
+    VATR_NATIVE_MALLOC,    /* malloc(u64)        -> void* */
+    VATR_NATIVE_FREE,      /* free(void*)        -> void  */
+} VatrNative;
+
+/* Map an extern function name to a registered native id, or -1 if unsupported. */
+int vatr_native_lookup(const char *name, size_t len);
 
 /* --- in-memory module ------------------------------------------------ */
 typedef struct {

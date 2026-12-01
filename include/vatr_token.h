@@ -49,6 +49,7 @@ typedef enum VatrTokenKind {
     VATR_TOK_KW_FOR,
     VATR_TOK_KW_TRUE,
     VATR_TOK_KW_FALSE,
+    VATR_TOK_KW_EXTERN,
 
     /* Operators / punctuation */
     VATR_TOK_PLUS,

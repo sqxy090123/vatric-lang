@@ -1,0 +1,7 @@
+extern public int puts(byte* s);
+
+public int main() {
+    byte* msg = "Hello from Vatric!";
+    puts(msg);
+    return 0;
+}

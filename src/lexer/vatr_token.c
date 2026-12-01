@@ -32,6 +32,7 @@ const char *vatr_token_kind_name(VatrTokenKind kind) {
     case VATR_TOK_KW_FOR: return "kw_for";
     case VATR_TOK_KW_TRUE: return "kw_true";
     case VATR_TOK_KW_FALSE: return "kw_false";
+    case VATR_TOK_KW_EXTERN: return "kw_extern";
     case VATR_TOK_PLUS: return "plus";
     case VATR_TOK_MINUS: return "minus";
     case VATR_TOK_STAR: return "star";
@@ -100,6 +101,7 @@ static const KeywordEntry kKeywords[] = {
     {"for", VATR_TOK_KW_FOR},
     {"true", VATR_TOK_KW_TRUE},
     {"false", VATR_TOK_KW_FALSE},
+    {"extern", VATR_TOK_KW_EXTERN},
 };
 
 VatrTokenKind vatr_keyword_from_ident(const char *start, size_t len) {

@@ -389,6 +389,38 @@ static void parallel_perf_check(const char *vatricc, const char *fixtures,
 
 /* Task 7: VM backend. Compile fixtures to .vatbc with --backend=vm, run them
  * with vatrvm, and compare exit codes against the native (LLVM) backend. */
+/* Task 8: FFI + string + heap consistency. Compile a fixture with both the
+ * AOT and VM backends, run each, and assert they print the same stdout and
+ * agree on the exit status. */
+static void ffi_run_pair(const char *vatricc, const char *vatrvm,
+                         const char *fixtures, const char *tmp_dir,
+                         const char *name, const char *want_out,
+                         int want_exit) {
+    char src[1024], bc[1024], exe[1024];
+    snprintf(src, sizeof(src), "%s/%s.vatr", fixtures, name);
+    snprintf(bc, sizeof(bc), "%s/%s.vatbc", tmp_dir, name);
+    snprintf(exe, sizeof(exe), "%s/%s_exe", tmp_dir, name);
+
+    const char *cbc[] = {vatricc, src, "--backend=vm", "-o", bc, NULL};
+    CHECK_EQ(run_cmd(cbc, 1), 0);
+    char *vout = NULL;
+    const char *runvm[] = {vatrvm, bc, NULL};
+    int vexit = run_cmd_out(runvm, &vout);
+    CHECK_EQ(vexit, want_exit);
+    CHECK(vout && strcmp(vout, want_out) == 0);
+
+    const char *cbin[] = {vatricc, src, "-o", exe, NULL};
+    CHECK_EQ(run_cmd(cbin, 1), 0);
+    char *aout = NULL;
+    const char *runbin[] = {exe, NULL};
+    int aexit = run_cmd_out(runbin, &aout);
+    CHECK_EQ(aexit, want_exit);
+    CHECK(aout && strcmp(aout, want_out) == 0);
+
+    free(vout);
+    free(aout);
+}
+
 static void vm_backend_check(const char *vatricc, const char *vatrvm,
                              const char *fixtures, const char *tmp_dir) {
     char src[1024], bc[1024], exe[1024];
@@ -459,6 +491,34 @@ static void vm_backend_check(const char *vatricc, const char *vatrvm,
         const char *rm[] = {vatrvm, mb, NULL};
         CHECK_EQ(run_cmd_err(rm, &err), 3);
         CHECK(err && strstr(err, "VM") != NULL);
+        free(err);
+    }
+
+    /* 7) FFI string literal: AOT and VM both print the string, exit 0 */
+    ffi_run_pair(vatricc, vatrvm, fixtures, tmp_dir, "ffi_string",
+                 "Hello from Vatric!\n", 0);
+
+    /* 8) FFI heap: malloc + index store/load + free, AOT and VM agree */
+    ffi_run_pair(vatricc, vatrvm, fixtures, tmp_dir, "ffi_heap",
+                 "ABC\n", 0);
+
+    /* 8b) address-of + deref + __vatr_print builtin, AOT and VM agree */
+    ffi_run_pair(vatricc, vatrvm, fixtures, tmp_dir, "ffi_addr",
+                 "via __vatr_print\n", 0);
+
+    /* 9) out-of-bounds deref: VM reports a Runtime Error (exit 2) and never
+     * segfaults (run_cmd_out would return 128+SIGSEGV on a host crash). */
+    {
+        char src[1024], bc[1024];
+        snprintf(src, sizeof(src), "%s/ffi_oob.vatr", fixtures);
+        snprintf(bc, sizeof(bc), "%s/ffi_oob.vatbc", tmp_dir);
+        const char *coob[] = {vatricc, src, "--backend=vm", "-o", bc, NULL};
+        CHECK_EQ(run_cmd(coob, 1), 0);
+        char *err = NULL;
+        const char *roob[] = {vatrvm, bc, NULL};
+        CHECK_EQ(run_cmd_err(roob, &err), 2);
+        CHECK(err && strstr(err, "VM Runtime Error") != NULL);
+        CHECK(err && strstr(err, "out of bounds") != NULL);
         free(err);
     }
 }

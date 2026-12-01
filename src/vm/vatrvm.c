@@ -187,13 +187,24 @@ void vatr_vm_free(VatrVm *vm) {
 /* Interpreter                                                         */
 /* ------------------------------------------------------------------ */
 
-static int vm_rt_err(VatrError *err, uint64_t *stack, const char *fmt, ...) {
+/* A contiguous region of valid VM-addressable memory. Every pointer the
+ * interpreter dereferences must lie inside one of these regions: the module's
+ * string blob, the value stack, and each malloc'd block. Dereferencing outside
+ * every region is a runtime error (never a host SEGV). */
+typedef struct {
+    uintptr_t base;
+    size_t size;
+} Region;
+
+static int vm_rt_err(VatrError *err, uint64_t *stack, Region *regs,
+                     const char *fmt, ...) {
     char msg[256];
     va_list va;
     va_start(va, fmt);
     vsnprintf(msg, sizeof(msg), fmt, va);
     va_end(va);
     free(stack);
+    free(regs);
     vatr_error_set(err, VATR_ERR_CODEGEN, 0, 0, "VM Runtime Error: %s", msg);
     return 1;
 }
@@ -247,12 +258,123 @@ static const char *op_name(uint8_t op) {
     case VBC_OP_CALL: return "CALL";
     case VBC_OP_RET: return "RET";
     case VBC_OP_RETV: return "RETV";
+    case VBC_OP_ADDR: return "ADDR";
+    case VBC_OP_DEREF: return "DEREF";
+    case VBC_OP_STOREF: return "STOREF";
+    case VBC_OP_CALL_NATIVE: return "CALL_NATIVE";
     default: return "?";
     }
 }
 
 static double f2d(uint64_t b) { double d; memcpy(&d, &b, 8); return d; }
 static uint64_t d2f(double d) { uint64_t b; memcpy(&b, &d, 8); return b; }
+
+/* ------------------------------------------------------------------ */
+/* FFI: allocation registry + registered C natives                      */
+/* ------------------------------------------------------------------ */
+
+typedef struct {
+    Region *regs;
+    size_t nregs, cap;
+    const uint8_t *str_blob;
+    size_t str_len;
+    VatrError *err;
+    int failed;
+} NativeCtx;
+
+static int reg_contains(const NativeCtx *ctx, uintptr_t p, size_t sz) {
+    for (size_t i = 0; i < ctx->nregs; i++) {
+        const Region *r = &ctx->regs[i];
+        if (p >= r->base && p + sz <= r->base + r->size) return 1;
+    }
+    return 0;
+}
+
+static int reg_add(NativeCtx *ctx, uintptr_t base, size_t size) {
+    if (ctx->nregs == ctx->cap) {
+        size_t nc = ctx->cap ? ctx->cap * 2 : 8;
+        Region *nr = (Region *)realloc(ctx->regs, nc * sizeof(Region));
+        if (!nr) return -1;
+        ctx->regs = nr;
+        ctx->cap = nc;
+    }
+    ctx->regs[ctx->nregs].base = base;
+    ctx->regs[ctx->nregs].size = size;
+    ctx->nregs++;
+    return 0;
+}
+
+static void reg_remove(NativeCtx *ctx, uintptr_t base) {
+    for (size_t i = 0; i < ctx->nregs; i++) {
+        if (ctx->regs[i].base == base) {
+            memmove(&ctx->regs[i], &ctx->regs[i + 1],
+                    (ctx->nregs - i - 1) * sizeof(Region));
+            ctx->nregs--;
+            return;
+        }
+    }
+}
+
+typedef uint64_t (*VatrNativeFn)(NativeCtx *ctx, uint64_t *args, int nargs);
+
+/* __vatr_print(byte*) / puts(byte*): print the NUL-terminated string. */
+static uint64_t native_print(NativeCtx *ctx, uint64_t *args, int nargs) {
+    if (nargs < 1 || args[0] == 0) {
+        vatr_error_set(ctx->err, VATR_ERR_CODEGEN, 0, 0,
+                       "VM Runtime Error: null string pointer");
+        ctx->failed = 1;
+        return 0;
+    }
+    fputs((const char *)(uintptr_t)args[0], stdout);
+    fputc('\n', stdout);
+    return 0;
+}
+static uint64_t native_puts(NativeCtx *ctx, uint64_t *args, int nargs) {
+    if (nargs < 1 || args[0] == 0) {
+        vatr_error_set(ctx->err, VATR_ERR_CODEGEN, 0, 0,
+                       "VM Runtime Error: null string pointer");
+        ctx->failed = 1;
+        return 0;
+    }
+    return (uint64_t)puts((const char *)(uintptr_t)args[0]);
+}
+static uint64_t native_malloc(NativeCtx *ctx, uint64_t *args, int nargs) {
+    if (nargs < 1) return 0;
+    size_t sz = (size_t)args[0];
+    void *p = malloc(sz);
+    if (!p) {
+        vatr_error_set(ctx->err, VATR_ERR_CODEGEN, 0, 0,
+                       "VM Runtime Error: malloc(%zu) returned NULL", sz);
+        ctx->failed = 1;
+        return 0;
+    }
+    reg_add(ctx, (uintptr_t)p, sz);
+    return (uint64_t)(uintptr_t)p;
+}
+static uint64_t native_free(NativeCtx *ctx, uint64_t *args, int nargs) {
+    if (nargs < 1 || args[0] == 0) return 0;
+    uintptr_t p = (uintptr_t)args[0];
+    int found = 0;
+    for (size_t i = 0; i < ctx->nregs; i++)
+        if (ctx->regs[i].base == p) { found = 1; break; }
+    if (!found) {
+        vatr_error_set(ctx->err, VATR_ERR_CODEGEN, 0, 0,
+                       "VM Runtime Error: free of invalid pointer");
+        ctx->failed = 1;
+        return 0;
+    }
+    reg_remove(ctx, p);
+    free((void *)p);
+    return 0;
+}
+
+static const VatrNativeFn kNatives[] = {
+    [VATR_NATIVE_PRINT] = native_print,
+    [VATR_NATIVE_PUTS] = native_puts,
+    [VATR_NATIVE_MALLOC] = native_malloc,
+    [VATR_NATIVE_FREE] = native_free,
+};
+#define VATR_NATIVE_COUNT (sizeof(kNatives) / sizeof(kNatives[0]))
 
 int vatr_vm_run(const VatrVm *vm, int trace, int64_t *ret, VatrError *err) {
     uint64_t *stack = (uint64_t *)malloc(VM_STACK_CAP * sizeof(uint64_t));
@@ -272,8 +394,20 @@ int vatr_vm_run(const VatrVm *vm, int trace, int64_t *ret, VatrError *err) {
     const uint8_t *code = vm->code;
     const uint32_t code_len = vm->code_len;
 
+    /* Native FFI context. Register the two interpreter-owned memory regions the
+     * program may legally dereference: the module's string blob and the value
+     * stack itself (so `&x`/`*p` round-trips stay valid). malloc'd blocks are
+     * added/removed by the malloc/free natives. */
+    NativeCtx ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.str_blob = vm->str_blob;
+    ctx.str_len = vm->str_len;
+    ctx.err = err;
+    reg_add(&ctx, (uintptr_t)vm->str_blob, vm->str_len);
+    reg_add(&ctx, (uintptr_t)stack, VM_STACK_CAP * sizeof(uint64_t));
+
     /* helper macro: report a runtime error and unwind (never returns) */
-#define VM_FAIL(...) return vm_rt_err(err, stack, __VA_ARGS__)
+#define VM_FAIL(...) return vm_rt_err(err, stack, ctx.regs, __VA_ARGS__)
 
 #define PUSH(v)                                                          \
     do {                                                                 \
@@ -511,6 +645,72 @@ int vatr_vm_run(const VatrVm *vm, int trace, int64_t *ret, VatrError *err) {
             break;
         }
 
+        case VBC_OP_ADDR: {
+            uint8_t slot;
+            size_t o = pc + 1;
+            if (rd_u8(code, code_len, &o, &slot)) VM_FAIL("truncated ADDR");
+            uint32_t base = frames[fc - 1].base;
+            uint32_t n_loc = vm->funcs[frames[fc - 1].func].n_locals;
+            if ((uint32_t)slot >= n_loc) VM_FAIL("local slot %u out of range", slot);
+            PUSH((uint64_t)(uintptr_t)&stack[base + slot]);
+            pc += 2;
+            break;
+        }
+        case VBC_OP_DEREF: {
+            uint8_t sz;
+            size_t o = pc + 1;
+            if (rd_u8(code, code_len, &o, &sz)) VM_FAIL("truncated DEREF");
+            uint64_t p; POP1(p);
+            if (sz != 1 && sz != 2 && sz != 4 && sz != 8)
+                VM_FAIL("invalid dereference size %u", sz);
+            if (!reg_contains(&ctx, (uintptr_t)p, sz))
+                VM_FAIL("pointer dereference out of bounds (0x%llX, size %u)",
+                        (unsigned long long)p, (unsigned)sz);
+            uint64_t v = 0;
+            memcpy(&v, (void *)(uintptr_t)p, sz);
+            PUSH(v);
+            pc += 2;
+            break;
+        }
+        case VBC_OP_STOREF: {
+            uint8_t sz;
+            size_t o = pc + 1;
+            if (rd_u8(code, code_len, &o, &sz)) VM_FAIL("truncated STOREF");
+            uint64_t v, p; POP2(p, v); /* value on top, pointer below */
+            if (sz != 1 && sz != 2 && sz != 4 && sz != 8)
+                VM_FAIL("invalid store size %u", sz);
+            if (!reg_contains(&ctx, (uintptr_t)p, sz))
+                VM_FAIL("pointer store out of bounds (0x%llX, size %u)",
+                        (unsigned long long)p, (unsigned)sz);
+            memcpy((void *)(uintptr_t)p, &v, sz);
+            PUSH(v); /* the assignment expression yields the stored value */
+            pc += 2;
+            break;
+        }
+        case VBC_OP_CALL_NATIVE: {
+            uint8_t nid0, nid1, nargs, rt;
+            size_t o = pc + 1;
+            if (rd_u8(code, code_len, &o, &nid0)) VM_FAIL("truncated CALL_NATIVE");
+            if (rd_u8(code, code_len, &o, &nid1)) VM_FAIL("truncated CALL_NATIVE");
+            if (rd_u8(code, code_len, &o, &nargs)) VM_FAIL("truncated CALL_NATIVE");
+            if (rd_u8(code, code_len, &o, &rt)) VM_FAIL("truncated CALL_NATIVE");
+            uint16_t nid = (uint16_t)(nid0 | (nid1 << 8));
+            if (nid >= VATR_NATIVE_COUNT) VM_FAIL("unknown native id %u", nid);
+            if ((size_t)nargs > sp) VM_FAIL("native call: stack underflow");
+            uint64_t args[16];
+            if (nargs > 16) VM_FAIL("native call: too many args");
+            for (uint8_t i = 0; i < nargs; i++) args[nargs - 1 - i] = stack[--sp];
+            uint64_t res = kNatives[nid](&ctx, args, nargs);
+            if (ctx.failed) {
+                free(stack);
+                free(ctx.regs);
+                return 1;
+            }
+            if (rt != VBC_T_VOID) PUSH(res);
+            pc += 5;
+            break;
+        }
+
         default:
             VM_FAIL("illegal opcode 0x%02X at 0x%X", op, (unsigned)pc);
         }
@@ -518,6 +718,7 @@ int vatr_vm_run(const VatrVm *vm, int trace, int64_t *ret, VatrError *err) {
 
 halt:
     free(stack);
+    free(ctx.regs);
     return 0;
 #undef VM_FAIL
 #undef PUSH

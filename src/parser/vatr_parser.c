@@ -25,6 +25,8 @@ static int is_lexeme(const VatrToken *t, const char *s);
 static const char *kBuiltinTypes[] = {
     "bool", "i8", "u8", "i16", "u16", "i32", "u32", "i64", "u64",
     "isize", "usize", "f32", "f64",
+    /* `byte` is an alias for `u8` (byte is a byte string / byte pointer) */
+    "byte",
 };
 
 static int parser_is_builtin_type(const Parser *p, const VatrToken *t) {
@@ -348,7 +350,9 @@ static VatrNode *parse_unary(Parser *p) {
     case VATR_TOK_BANG:
     case VATR_TOK_TILDE:
     case VATR_TOK_MINUS:
-    case VATR_TOK_PLUS: {
+    case VATR_TOK_PLUS:
+    case VATR_TOK_STAR:    /* *p  dereference */
+    case VATR_TOK_AMP: {   /* &x  address-of */
         VatrTokenKind op = cur_kind(p);
         advance(p);
         VatrNode *operand = parse_unary(p);
@@ -497,12 +501,6 @@ static VatrNode *parse_type(Parser *p) {
     const VatrToken *t = cur(p);
     VatrNode *n = NULL;
     switch (cur_kind(p)) {
-    case VATR_TOK_STAR: {
-        advance(p);
-        n = new_node(p, VATR_NODE_TYPE_PTR, t);
-        n->u.type_ptr.pointee = parse_type(p);
-        break;
-    }
     case VATR_TOK_LBRACKET: {
         advance(p);
         n = new_node(p, VATR_NODE_TYPE_ARRAY, t);
@@ -530,9 +528,9 @@ static VatrNode *parse_type(Parser *p) {
         synchronize(p);
         return NULL;
     }
-    /* Postfix pointer: `float* x` / `float** x`. Consume any trailing `*`
-     * so the C-style spelling from kernel signatures is accepted in addition
-     * to the prefix spelling `*float x`. */
+    /* Postfix pointer: `float* x` / `float** x` / `byte* s`. Pointer types use
+     * the suffix (C/Java) spelling only; the prefix spelling `*float x` is
+     * rejected (there is no `*` case above). */
     while (check(p, VATR_TOK_STAR)) {
         const VatrToken *pt = cur(p);
         advance(p);
@@ -828,10 +826,35 @@ static VatrNode *parse_func(Parser *p) {
     n->u.func.ret_type = ret_type;
     n->u.func.access = access;
     n->u.func.body = NULL;
+    n->u.func.is_extern = 0;
     if (!expect(p, VATR_TOK_LPAREN)) return n;
     parse_params(p, &n->u.func.params);
     expect(p, VATR_TOK_RPAREN);
     n->u.func.body = parse_block(p);
+    return n;
+}
+
+/* `extern [public|private] ret_type name(params);` -- a foreign function
+ * declaration with no body. The symbol is resolved by the backend (libc
+ * function in AOT, a registered native in the VM). */
+static VatrNode *parse_extern(Parser *p) {
+    const VatrToken *t = expect(p, VATR_TOK_KW_EXTERN);
+    if (!t) return NULL;
+    VatrAccess access = VATR_ACCESS_PUBLIC;
+    if (check(p, VATR_TOK_KW_PUBLIC)) { advance(p); }
+    else if (check(p, VATR_TOK_KW_PRIVATE)) { access = VATR_ACCESS_PRIVATE; advance(p); }
+    VatrNode *ret_type = parse_type(p);
+    const VatrToken *name = expect(p, VATR_TOK_IDENTIFIER);
+    VatrNode *n = new_node(p, VATR_NODE_FUNC, t);
+    n->u.func.name = name ? *name : (VatrToken){0};
+    n->u.func.ret_type = ret_type;
+    n->u.func.access = access;
+    n->u.func.body = NULL;
+    n->u.func.is_extern = 1;
+    if (!expect(p, VATR_TOK_LPAREN)) return n;
+    parse_params(p, &n->u.func.params);
+    expect(p, VATR_TOK_RPAREN);
+    expect(p, VATR_TOK_SEMI); /* declaration ends with `;`, no body */
     return n;
 }
 
@@ -857,6 +880,7 @@ static VatrNode *parse_item(Parser *p) {
     switch (cur_kind(p)) {
     case VATR_TOK_KW_STRUCT: return parse_struct(p);
     case VATR_TOK_KW_KERNEL: return parse_kernel(p);
+    case VATR_TOK_KW_EXTERN: return parse_extern(p);
     case VATR_TOK_KW_PUBLIC:
     case VATR_TOK_KW_PRIVATE:
         if (peek_kind(p, 1) == VATR_TOK_KW_KERNEL) return parse_kernel(p);

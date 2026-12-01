@@ -182,7 +182,7 @@ static void test_field_access_ok(void) {
 }
 
 static void test_pointer_field_access_ok(void) {
-    TCtx c = run("struct S { u64 a; } void f(*S p) { var x = p->a; }");
+    TCtx c = run("struct S { u64 a; } void f(S* p) { var x = p->a; }");
     CHECK_EQ(c.tr.error_count, 0);
     free_t(&c);
 }
@@ -194,7 +194,7 @@ static void test_field_unknown(void) {
 }
 
 static void test_index_ptr(void) {
-    TCtx c = run("void f(*u64 p, u64 i) { var x = p[i]; }");
+    TCtx c = run("void f(u64* p, u64 i) { var x = p[i]; }");
     CHECK_EQ(c.tr.error_count, 0);
     free_t(&c);
 }
@@ -445,7 +445,7 @@ static void test_parallel_for_var_i64(void) {
 }
 
 static void test_parallel_for_capture_ptr(void) {
-    TCtx c = run("void f(*i64 a, i64 n) { parallel_for k in 0..n { a[k] = k; } }");
+    TCtx c = run("void f(i64* a, i64 n) { parallel_for k in 0..n { a[k] = k; } }");
     CHECK_EQ(c.tr.error_count, 0);
     free_t(&c);
 }

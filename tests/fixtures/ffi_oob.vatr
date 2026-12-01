@@ -1,0 +1,5 @@
+public int main() {
+    byte* buf = malloc(4);
+    buf[100] = 65;
+    return 0;
+}

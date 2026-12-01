@@ -217,6 +217,7 @@ static VatrType *primitive_type(TC *tc, const VatrToken *name) {
         {"f32", VATR_TYPE_F32, 4},    {"f64", VATR_TYPE_F64, 8},
         /* aliases: int->i32, float->f32 */
         {"int", VATR_TYPE_I32, 4},    {"float", VATR_TYPE_F32, 4},
+        {"byte", VATR_TYPE_U8, 1},    /* byte is an alias for u8 */
     };
     for (size_t i = 0; i < sizeof(prim) / sizeof(prim[0]); i++) {
         if (is_lexeme(name, prim[i].n)) {
@@ -464,6 +465,9 @@ static int compatible(TC *tc, const VatrType *dest, const VatrType *src,
     (void)tc;
     if (types_equal(dest, src)) return 1;
     if (!dest || !src) return 0;
+    /* Any object pointer converts to any other object pointer (C-like). This
+     * lets `byte* p = malloc(100)` (void* -> byte*) and `free(p)` work. */
+    if (dest->kind == VATR_TYPE_PTR && src->kind == VATR_TYPE_PTR) return 1;
     if (src_node && src_node->kind == VATR_NODE_INT_LIT &&
         is_int_kind(dest->kind) && is_int_kind(src->kind)) {
         return literal_fits(&src_node->u.int_lit.tok, dest->kind);
@@ -493,8 +497,14 @@ static int compatible(TC *tc, const VatrType *dest, const VatrType *src,
 }
 
 static int is_assignable(const VatrNode *n) {
-    return n && (n->kind == VATR_NODE_IDENT || n->kind == VATR_NODE_FIELD ||
-                 n->kind == VATR_NODE_INDEX);
+    if (!n) return 0;
+    if (n->kind == VATR_NODE_IDENT || n->kind == VATR_NODE_FIELD ||
+        n->kind == VATR_NODE_INDEX)
+        return 1;
+    /* `*p = v` -- dereference is assignable */
+    if (n->kind == VATR_NODE_UNARY && n->u.unary.op == VATR_TOK_STAR)
+        return 1;
+    return 0;
 }
 
 
@@ -672,6 +682,25 @@ static VatrType *check_unary(TC *tc, Scope *scope, const VatrNode *node) {
             type_error(tc, node, "'~' requires an integer operand");
         }
         return t;
+    case VATR_TOK_STAR:
+        /* `*p`: operand must be a pointer; result is the pointee type. */
+        if (t->kind != VATR_TYPE_PTR || !t->elem) {
+            type_error(tc, node, "'*' requires a pointer operand");
+            return type_of_primitive(tc, VATR_TYPE_INVALID, 0);
+        }
+        return t->elem;
+    case VATR_TOK_AMP:
+        /* `&x`: operand must be assignable; result is a pointer to it. */
+        if (!is_assignable(node->u.unary.operand)) {
+            type_error(tc, node, "'&' requires an assignable operand");
+            return type_of_primitive(tc, VATR_TYPE_INVALID, 0);
+        }
+        {
+            VatrType *pt = mk_type(tc, VATR_TYPE_PTR, sizeof(void *),
+                                   sizeof(void *));
+            pt->elem = t;
+            return pt;
+        }
     default:
         type_error(tc, node, "unsupported unary operator");
         return type_of_primitive(tc, VATR_TYPE_INVALID, 0);
@@ -1049,6 +1078,35 @@ static void check_kernel_body(TC *tc, const VatrNode *kn, VatrFuncSig *sig) {
     }
 }
 
+/* Register a compiler builtin function (no source body). If a function with the
+ * same name was already declared (e.g. an `extern` prototype), the user
+ * declaration wins and the builtin is not registered. */
+static void register_builtin(TC *tc, VatrArena *arena, const char *name,
+                             VatrType **params, size_t nparams,
+                             VatrType *ret) {
+    size_t nlen = strlen(name);
+    for (size_t i = 0; i < tc->func_count; i++) {
+        if (tc->funcs[i].name.length == nlen &&
+            memcmp(tc->funcs[i].name.start, name, nlen) == 0)
+            return;
+    }
+    if (tc->func_count == tc->func_cap) {
+        size_t nc = tc->func_cap ? tc->func_cap * 2 : 8;
+        tc->funcs = (VatrFuncSig *)grow(tc, tc->funcs, tc->func_count, nc,
+                                        sizeof(VatrFuncSig));
+        tc->func_cap = nc;
+    }
+    VatrFuncSig *sig = &tc->funcs[tc->func_count++];
+    memset(sig, 0, sizeof(*sig));
+    sig->name.start = name;
+    sig->name.length = nlen;
+    sig->param_count = (uint32_t)nparams;
+    sig->params = (VatrType **)vatr_arena_calloc(arena, 1, sizeof(VatrType *));
+    for (size_t i = 0; i < nparams; i++) sig->params[i] = params[i];
+    sig->ret_type = ret;
+    sig->is_builtin = 1;
+}
+
 /* ======================================================================= */
 /* Entry point                                                             */
 /* ======================================================================= */
@@ -1127,8 +1185,7 @@ VatrTypeResult vatr_typecheck(const VatrNode *program, VatrArena *arena,
         VatrFuncSig *sig = &tc.funcs[tc.func_count++];
         memset(sig, 0, sizeof(*sig));
         sig->is_kernel = n->kind == VATR_NODE_KERNEL;
-        if (sig->is_kernel) {
-            sig->name = n->u.kernel.name;
+        if (sig->is_kernel) {            sig->name = n->u.kernel.name;
             sig->param_count = n->u.kernel.params.count;
             sig->params = (VatrType **)vatr_arena_calloc(
                 arena, sig->param_count ? sig->param_count : 1,
@@ -1140,6 +1197,7 @@ VatrTypeResult vatr_typecheck(const VatrNode *program, VatrArena *arena,
             sig->ret_type = type_of_primitive(&tc, VATR_TYPE_VOID, 0);
         } else {
             sig->name = n->u.func.name;
+            sig->is_extern = n->u.func.is_extern;
             sig->param_count = n->u.func.params.count;
             sig->params = (VatrType **)vatr_arena_calloc(
                 arena, sig->param_count ? sig->param_count : 1,
@@ -1154,10 +1212,34 @@ VatrTypeResult vatr_typecheck(const VatrNode *program, VatrArena *arena,
         }
     }
 
+    /* Register the compiler-provided builtins that back the FFI: `puts`,
+     * `malloc` and `free` come from the C runtime, and `__vatr_print` is a
+     * Vatric helper that prints a NUL-terminated string plus a newline. The
+     * AOT backend lowers them to libc calls; the VM dispatches them as
+     * registered natives. Each is available without an `extern` declaration,
+     * but an explicit user prototype takes precedence. */
+    {
+        VatrType *u8p = mk_type(&tc, VATR_TYPE_PTR, sizeof(void *), sizeof(void *));
+        u8p->elem = type_of_primitive(&tc, VATR_TYPE_U8, 1);
+        VatrType *voidp = mk_type(&tc, VATR_TYPE_PTR, sizeof(void *), sizeof(void *));
+        VatrType *i32 = type_of_primitive(&tc, VATR_TYPE_I32, 4);
+        VatrType *u64 = type_of_primitive(&tc, VATR_TYPE_U64, 8);
+        VatrType *vo = type_of_primitive(&tc, VATR_TYPE_VOID, 0);
+
+        VatrType *print_params[1] = {u8p};
+        register_builtin(&tc, arena, "__vatr_print", print_params, 1, i32);
+        register_builtin(&tc, arena, "puts", print_params, 1, i32);
+        VatrType *malloc_params[1] = {u64};
+        register_builtin(&tc, arena, "malloc", malloc_params, 1, voidp);
+        VatrType *free_params[1] = {voidp};
+        register_builtin(&tc, arena, "free", free_params, 1, vo);
+    }
+
     /* pass 4: check bodies */
     for (size_t i = 0; i < items->count; i++) {
         const VatrNode *n = items->items[i];
         if (n->kind == VATR_NODE_FUNC) {
+            if (n->u.func.is_extern) continue; /* no body to check */
             VatrFuncSig *sig = find_func(&tc, &n->u.func.name);
             if (sig) check_func_body(&tc, n, sig);
         } else if (n->kind == VATR_NODE_KERNEL) {

@@ -136,7 +136,7 @@ static void test_func_params_types(void) {
 }
 
 static void test_kernel(void) {
-    PCtx c = parse_str("kernel mine(*u64 p) {}");
+    PCtx c = parse_str("kernel mine(u64* p) {}");
     VatrNode *k = item(&c, 0);
     CHECK_EQ(k->kind, VATR_NODE_KERNEL);
     check_lexeme(&k->u.kernel.name, "mine");

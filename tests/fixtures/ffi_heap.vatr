@@ -1,0 +1,12 @@
+extern public int puts(byte* s);
+
+public int main() {
+    byte* buf = malloc(16);
+    buf[0] = 65;
+    buf[1] = 66;
+    buf[2] = 67;
+    buf[3] = 0;
+    puts(buf);
+    free(buf);
+    return 0;
+}

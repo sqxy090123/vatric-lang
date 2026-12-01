@@ -1,0 +1,10 @@
+public int main() {
+    i64 x = 42;
+    i64* p = &x;
+    *p = 99;
+    if (x != 99) { return 1; }
+    if (*p != 99) { return 2; }
+    byte* s = "via __vatr_print";
+    __vatr_print(s);
+    return 0;
+}
