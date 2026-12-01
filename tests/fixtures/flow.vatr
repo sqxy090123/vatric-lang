@@ -1,0 +1,41 @@
+// Control-flow fixture: recursion, while, if/else-if/else.
+// Runs `main`, exits 7 when every check passes, else 0.
+
+u64 fact(u64 n) {
+    if (n <= 1) {
+        return 1;
+    } else {
+        return n * fact(n - 1);
+    }
+}
+
+u64 sum_to(u64 n) {
+    u64 i = 0;
+    u64 s = 0;
+    while (i < n) {
+        s = s + i;
+        i = i + 1;
+    }
+    return s;
+}
+
+i32 classify(i32 x) {
+    if (x < 0) {
+        return -1;
+    } else if (x == 0) {
+        return 0;
+    } else {
+        return 1;
+    }
+}
+
+i32 main() {
+    var f = fact(10);
+    var s = sum_to(11);
+    var c = classify(-5);
+    var ok = (f == 3628800) && (s == 55) && (c == -1);
+    if (ok) {
+        return 7;
+    }
+    return 0;
+}

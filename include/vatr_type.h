@@ -1,0 +1,141 @@
+#ifndef VATR_TYPE_H
+#define VATR_TYPE_H
+
+#include "vatr_arena.h"
+#include "vatr_ast.h"
+#include "vatr_error.h"
+#include "vatr_token.h"
+
+#include <stddef.h>
+#include <stdint.h>
+
+/*
+ * VatrType -- arena-allocated representation of a resolved type.
+ *
+ * Every VatrType is interned from the arena owned by the checker. size and
+ * align are computed byte sizes / alignments (1, 2, 4, 8 bytes). For arrays,
+ * elem + array_len give the element type and element count; size ==
+ * elem->size * array_len. For pointers, elem is the pointee. For structs,
+ * struct_def points to the definition record that carries the computed layout.
+ *
+ * Lifetime & ownership:
+ *   - All VatrType / VatrStructDef storage is owned by the arena passed to
+ *     vatr_typecheck; it stays valid until the arena is destroyed.
+ */
+
+typedef enum VatrTypeKind {
+    VATR_TYPE_INVALID = 0, /* error / unknown type */
+    VATR_TYPE_VOID,        /* no value (bare return, empty expr) */
+    VATR_TYPE_BOOL,
+    VATR_TYPE_I8,
+    VATR_TYPE_I16,
+    VATR_TYPE_I32,
+    VATR_TYPE_I64,
+    VATR_TYPE_U8,
+    VATR_TYPE_U16,
+    VATR_TYPE_U32,
+    VATR_TYPE_U64,
+    VATR_TYPE_ISIZE,
+    VATR_TYPE_USIZE,
+    VATR_TYPE_F32,
+    VATR_TYPE_F64,
+    VATR_TYPE_PTR,
+    VATR_TYPE_ARRAY,
+    VATR_TYPE_STRUCT,
+
+    VATR_TYPE_KIND_COUNT
+} VatrTypeKind;
+
+typedef struct VatrType VatrType;
+typedef struct VatrStructDef VatrStructDef;
+
+struct VatrType {
+    VatrTypeKind kind;
+    size_t size;  /* byte size */
+    size_t align; /* byte alignment */
+    VatrType *elem;        /* pointee for PTR, element for ARRAY */
+    size_t array_len;      /* element count for ARRAY */
+    VatrStructDef *struct_def; /* definition for STRUCT */
+};
+
+/* One resolved struct field with its computed offset and size. */
+typedef struct VatrFieldInfo {
+    VatrToken name;
+    VatrType *type;
+    size_t offset; /* byte offset within the struct */
+    size_t size;   /* byte size of the field */
+} VatrFieldInfo;
+
+/* A resolved struct definition with its computed layout. */
+struct VatrStructDef {
+    VatrToken name;
+    VatrType *self_type;   /* the struct's own VatrType */
+    VatrFieldInfo *fields; /* one per non-padding struct body element */
+    size_t field_count;
+    size_t size;   /* total struct size */
+    size_t align;  /* final alignment */
+    /* layout annotation as declared (0 when absent) */
+    int has_align;
+    uint64_t align_decl;
+    int has_pack;
+    uint64_t pack_decl;
+};
+
+/* A resolved function / kernel signature. */
+typedef struct VatrFuncSig {
+    VatrToken name;
+    VatrType **params;
+    size_t param_count;
+    VatrType *ret_type; /* VOID if no return annotation */
+    int is_kernel;
+} VatrFuncSig;
+
+typedef struct VatrTypeResult {
+    VatrArena *arena;
+    VatrError *errors;  /* type errors */
+    size_t error_count;
+    VatrError *warnings; /* warnings */
+    size_t warning_count;
+    VatrStructDef **structs; /* all struct defs, in declaration order */
+    size_t struct_count;
+    VatrFuncSig *functions; /* all function/kernel sigs */
+    size_t function_count;
+} VatrTypeResult;
+
+/*
+ * Type-checking options. Zero-initialised (or NULL) selects the strict
+ * default behaviour; see vatr_typecheck.
+ */
+typedef struct {
+    /*
+     * When nonzero, the checker additionally accepts implicit *widening*
+     * conversions of non-literal values in assignment / parameter-passing /
+     * return positions (e.g. an i32 value used where u64 is expected). Only
+     * same-category widening is allowed (int->int and float->float, to a
+     * strictly wider type). Implicit *narrowing* is rejected in both modes.
+     * Literal context derivation is always enabled, independent of this flag.
+     */
+    int relax_types;
+} VatrTypeOptions;
+
+/*
+ * Type-check a parsed program, resolving struct layouts and validating the
+ * body of every function/kernel. Returns a result whose storage lives in
+ * arena (which must outlive the result). The result includes a diagnostic
+ * list (errors) and a separate warning list.
+ *
+ * opts may be NULL, in which case the strict default behaviour is used.
+ *
+ * All results are collected, not fail-fast: the checker continues past errors
+ * so that several problems can be reported in one pass.
+ */
+VatrTypeResult vatr_typecheck(const VatrNode *program, VatrArena *arena,
+                              const VatrTypeOptions *opts);
+
+/* Print the computed struct layouts to out (one struct per block). */
+void vatr_type_dump_layout(FILE *out, const VatrTypeResult *res);
+
+/* Human-readable name of a type kind (e.g. "u64", "*mut u64"). */
+const char *vatr_type_kind_name(VatrTypeKind kind);
+
+#endif /* VATR_TYPE_H */

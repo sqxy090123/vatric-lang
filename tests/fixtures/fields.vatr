@@ -1,0 +1,19 @@
+// Struct field access (`.`) and mutable field assignment. Exits 11 when ok.
+struct Point {
+    public i32 x;
+    public i32 y;
+}
+
+i32 sum(Point p) {
+    return p.x + p.y;
+}
+
+i32 main() {
+    Point p;
+    p.x = 4;
+    p.y = 7;
+    var s = sum(p);
+    var ok = (s == 11) && (p.x == 4) && (p.y == 7);
+    if (ok) { return 11; }
+    return 0;
+}

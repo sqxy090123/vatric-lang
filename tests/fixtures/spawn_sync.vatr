@@ -1,0 +1,10 @@
+i64 work(i64 x) {
+    return x * 2;
+}
+i32 main() {
+    i64 h1 = spawn work(21);
+    i64 h2 = spawn work(50);
+    sync h1;
+    sync h2;
+    return 0;
+}

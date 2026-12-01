@@ -1,0 +1,24 @@
+// Bare `return;` in a void function plus a while-loop sum. Exits 17 when ok.
+// (No address-of/deref operators exist yet, so this fixture avoids pointers.)
+
+u64 sum_while(u64 n) {
+    u64 i = 0;
+    u64 s = 0;
+    while (i < n) {
+        s = s + i;
+        i = i + 1;
+    }
+    return s;
+}
+
+void run(u64 n) {
+    var _ = sum_while(n); /* void fn can still call helpers and loop */
+    return;
+}
+
+i32 main() {
+    run(5);
+    var ok = (sum_while(10) == 45);
+    if (ok) { return 17; }
+    return 0;
+}

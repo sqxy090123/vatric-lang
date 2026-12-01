@@ -1,0 +1,14 @@
+i32 main() {
+    [i64; 100] arr;
+    parallel_for k in 0..100 {
+        arr[k] = k;
+    }
+    i64 total = 0;
+    i64 i = 0;
+    while (i < 100) {
+        total = total + arr[i];
+        i = i + 1;
+    }
+    if (total == 4950) { return 0; }
+    return 1;
+}

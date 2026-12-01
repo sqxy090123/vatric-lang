@@ -1,0 +1,5 @@
+void parallel_fill(*i64 arr, i64 n) {
+    parallel_for k in 0..n {
+        arr[k] = k;
+    }
+}

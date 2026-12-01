@@ -1,0 +1,16 @@
+i32 main() {
+    [i64; 100] arr;
+    i64 i = 0;
+    while (i < 100) { arr[i] = 999; i = i + 1; }
+    parallel_for k in 0..100 {
+        arr[k] = k;
+    }
+    i64 bad = 0;
+    i64 j = 0;
+    while (j < 100) {
+        if (arr[j] != j) { bad = bad + 1; }
+        j = j + 1;
+    }
+    if (bad == 0) { return 0; }
+    return 1;
+}

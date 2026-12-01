@@ -1,0 +1,4 @@
+i32 main() {
+    parallel_for k in 0.0..1.0 { }
+    return 0;
+}

@@ -1,0 +1,13 @@
+// Array element assignment and pointer indexing. Exits 13 when checks pass.
+i32 main() {
+    [i32; 5] arr;
+    var i = 0;
+    while (i < 5) {
+        arr[i] = i * i;
+        i = i + 1;
+    }
+    var ok = (arr[0] == 0) && (arr[1] == 1) && (arr[2] == 4) &&
+             (arr[3] == 9) && (arr[4] == 16);
+    if (ok) { return 13; }
+    return 0;
+}

@@ -1,0 +1,65 @@
+cmake_minimum_required(VERSION 3.16)
+project(vatric_lang C)
+
+set(CMAKE_C_STANDARD 11)
+set(CMAKE_C_STANDARD_REQUIRED ON)
+set(CMAKE_C_EXTENSIONS OFF)
+
+if(NOT CMAKE_BUILD_TYPE)
+    set(CMAKE_BUILD_TYPE Debug)
+endif()
+
+# Locate LLVM (LLVM 14) via llvm-config-14.
+find_program(LLVM_CONFIG llvm-config-14)
+if(NOT LLVM_CONFIG)
+    message(FATAL_ERROR "llvm-config-14 not found; install llvm-14-dev")
+endif()
+execute_process(COMMAND ${LLVM_CONFIG} --includedir
+    OUTPUT_VARIABLE LLVM_INCLUDE_DIR OUTPUT_STRIP_TRAILING_WHITESPACE)
+execute_process(COMMAND ${LLVM_CONFIG} --libs core
+    OUTPUT_VARIABLE LLVM_LIBS OUTPUT_STRIP_TRAILING_WHITESPACE)
+execute_process(COMMAND ${LLVM_CONFIG} --ldflags
+    OUTPUT_VARIABLE LLVM_LDFLAGS OUTPUT_STRIP_TRAILING_WHITESPACE)
+
+add_library(vatric_core STATIC
+    src/util/vatr_arena.c
+    src/util/vatr_error.c
+    src/lexer/vatr_token.c
+    src/lexer/vatr_lexer.c
+    src/ast/vatr_ast.c
+    src/parser/vatr_parser.c
+    src/typecheck/vatr_type.c
+    src/ir/vatr_hir.c
+    src/backend/vatr_codegen.c
+)
+target_include_directories(vatric_core PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/include ${LLVM_INCLUDE_DIR})
+target_compile_options(vatric_core PRIVATE -Wall -Wextra -Wpedantic)
+target_link_libraries(vatric_core PUBLIC ${LLVM_LIBS})
+target_link_options(vatric_core PUBLIC ${LLVM_LDFLAGS})
+
+add_executable(vatricc src/main.c)
+target_link_libraries(vatricc PRIVATE vatric_core)
+target_compile_options(vatricc PRIVATE -Wall -Wextra -Wpedantic)
+
+enable_testing()
+add_executable(test_lexer tests/test_lexer.c)
+target_link_libraries(test_lexer PRIVATE vatric_core)
+target_compile_options(test_lexer PRIVATE -Wall -Wextra -Wpedantic)
+add_test(NAME test_lexer COMMAND test_lexer)
+
+add_executable(test_parser tests/test_parser.c)
+target_link_libraries(test_parser PRIVATE vatric_core)
+target_compile_options(test_parser PRIVATE -Wall -Wextra -Wpedantic)
+add_test(NAME test_parser COMMAND test_parser)
+
+add_executable(test_typecheck tests/test_typecheck.c)
+target_link_libraries(test_typecheck PRIVATE vatric_core)
+target_compile_options(test_typecheck PRIVATE -Wall -Wextra -Wpedantic)
+add_test(NAME test_typecheck COMMAND test_typecheck)
+
+add_executable(test_e2e tests/test_e2e.c)
+target_link_libraries(test_e2e PRIVATE vatric_core)
+target_compile_options(test_e2e PRIVATE -Wall -Wextra -Wpedantic)
+add_test(NAME test_e2e COMMAND test_e2e
+    $<TARGET_FILE:vatricc> ${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures)

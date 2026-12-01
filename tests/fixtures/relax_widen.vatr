@@ -1,0 +1,19 @@
+/* Requires --relax-types: widens i32 -> i64 in assignment, call arg and
+ * return positions. Compiles (and runs, exit 0) only under --relax-types. */
+i64 double_it(i64 x) { return x * 2; }
+
+i64 f() {
+    i32 small = 21;
+    u64 widened = small;      /* widen i32 -> u64 on assignment */
+    i64 via_call = double_it(small); /* widen i32 -> i64 on call arg */
+    i64 via_ret = small;      /* widen i32 -> i64 on return */
+    if (widened == 21) { return via_ret + via_call; }
+    return 0;
+}
+
+i32 main() {
+    i64 r = f();
+    /* 21 + 42 = 63 */
+    if (r == 63) { return 0; }
+    return 1;
+}

@@ -1,0 +1,21 @@
+// Layout fixture: three structs exercising align / pack / cache_line_pad.
+// Compiled to an object; layout_check.c links against it to verify that the
+// LLVM layout matches the C compiler's own layout of identical structs.
+
+struct CacheLine layout(align=64) {
+    public u64 a;
+    cache_line_pad 56;
+    public u64 cross;
+}
+
+struct Padded layout(pack=2, align=8) {
+    public u16 x;
+    public u32 y;
+    public u8 z;
+}
+
+struct Natural {
+    public u8 a;
+    public u64 b;
+    public u16 c;
+}

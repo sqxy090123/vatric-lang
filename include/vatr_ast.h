@@ -1,0 +1,310 @@
+#ifndef VATR_AST_H
+#define VATR_AST_H
+
+#include "vatr_arena.h"
+#include "vatr_token.h"
+
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+
+/*
+ * VatrNode -- single tagged-union AST node (confirmed design).
+ *
+ * Every node is allocated from the arena owned by the caller. Nodes reference
+ * each other by pointer; a node list is a growable array of pointers allocated
+ * from the same arena. The whole AST lives until the arena is destroyed.
+ *
+ * Lifetime & ownership:
+ *   - VatrNode / VatrNodeList storage is owned by the arena passed to the
+ *     parser. The caller must keep that arena alive as long as it uses the AST.
+ *   - VatrToken fields point into the token stream / source, which must
+ *     outlive the AST.
+ */
+
+/* Access control modifier for functions and struct fields. */
+typedef enum VatrAccess {
+    VATR_ACCESS_PUBLIC = 0,
+    VATR_ACCESS_PRIVATE = 1,
+} VatrAccess;
+
+typedef enum VatrNodeKind {
+    VATR_NODE_PROGRAM,
+
+    /* top-level items */
+    VATR_NODE_FUNC,
+    VATR_NODE_KERNEL,
+    VATR_NODE_STRUCT,
+
+    /* statements */
+    VATR_NODE_LET,
+    VATR_NODE_IF,
+    VATR_NODE_WHILE,
+    VATR_NODE_FOR,
+    VATR_NODE_RETURN,
+    VATR_NODE_PARALLEL_FOR,
+    VATR_NODE_BLOCK,
+    VATR_NODE_EXPR_STMT,
+
+    /* struct body elements */
+    VATR_NODE_STRUCT_FIELD,
+    VATR_NODE_CACHE_PAD,
+
+    /* parameters */
+    VATR_NODE_PARAM,
+
+    /* types */
+    VATR_NODE_TYPE_IDENT,
+    VATR_NODE_TYPE_PTR,
+    VATR_NODE_TYPE_ARRAY,
+
+    /* expressions */
+    VATR_NODE_INT_LIT,
+    VATR_NODE_FLOAT_LIT,
+    VATR_NODE_STRING_LIT,
+    VATR_NODE_BOOL_LIT,
+    VATR_NODE_IDENT,
+    VATR_NODE_BINARY,
+    VATR_NODE_UNARY,
+    VATR_NODE_CALL,
+    VATR_NODE_FIELD,
+    VATR_NODE_INDEX,
+    VATR_NODE_SPAWN,
+    VATR_NODE_SYNC,
+
+    VATR_NODE_KIND_COUNT
+} VatrNodeKind;
+
+/*
+ * VatrLayout -- first-class layout annotation for a struct definition.
+ * align/pack are 0 when absent; has_align/has_pack record presence so an
+ * explicit "align=0" can be distinguished from "not specified".
+ */
+typedef struct VatrLayout {
+    int has_align;
+    uint64_t align;
+    int has_pack;
+    uint64_t pack;
+} VatrLayout;
+
+typedef struct VatrNode VatrNode;
+
+typedef struct VatrNodeList {
+    VatrNode **items;
+    size_t count;
+    size_t cap;
+} VatrNodeList;
+
+/* --- payload structs (one per node kind) ------------------------------ */
+
+typedef struct {
+    VatrNodeList items;
+} VatrProgramNode;
+
+typedef struct {
+    VatrToken name;
+    VatrNodeList params;
+    VatrNode *ret_type; /* return type; `void` produces a TYPE_IDENT "void" */
+    VatrNode *body;     /* VATR_NODE_BLOCK */
+    VatrAccess access;  /* public/private */
+} VatrFuncNode;
+
+typedef struct {
+    VatrToken name;
+    VatrNodeList params;
+    VatrNode *body; /* VATR_NODE_BLOCK */
+} VatrKernelNode;
+
+typedef struct {
+    VatrToken name;
+    VatrLayout layout;  /* valid when has_layout != 0 */
+    int has_layout;
+    VatrNodeList fields;
+} VatrStructNode;
+
+typedef struct {
+    VatrToken name;
+    int is_const;   /* `const` => immutable binding */
+    VatrNode *type; /* NULL when inferred with `var` */
+    VatrNode *init; /* NULL for declarations without initialiser */
+} VatrLetNode;
+
+typedef struct {
+    VatrNode *cond;
+    VatrNode *then_body;
+    VatrNode *else_body; /* NULL if no else */
+} VatrIfNode;
+
+typedef struct {
+    VatrNode *cond;
+    VatrNode *body;
+} VatrWhileNode;
+
+typedef struct {
+    VatrNode *init; /* NULL if empty */
+    VatrNode *cond; /* NULL if empty */
+    VatrNode *step; /* NULL if empty */
+    VatrNode *body;
+} VatrForNode;
+
+typedef struct {
+    VatrNode *value; /* NULL for bare `return;` */
+} VatrReturnNode;
+
+typedef struct {
+    VatrToken var;    /* loop variable name */
+    VatrNode *start;  /* range start expression */
+    VatrNode *end;    /* range end expression */
+    VatrNode *body;
+} VatrParallelForNode;
+
+typedef struct {
+    VatrNodeList stmts;
+} VatrBlockNode;
+
+typedef struct {
+    VatrNode *expr;
+} VatrExprStmtNode;
+
+typedef struct {
+    VatrToken name;
+    VatrNode *type;
+    VatrAccess access; /* public/private */
+} VatrStructFieldNode;
+
+typedef struct {
+    uint64_t bytes;
+} VatrCachePadNode;
+
+typedef struct {
+    VatrToken name;
+    VatrNode *type; /* always present (`type name`) */
+} VatrParamNode;
+
+typedef struct {
+    VatrToken name;
+} VatrTypeIdentNode;
+
+typedef struct {
+    VatrNode *pointee;
+    int is_mut;
+} VatrTypePtrNode;
+
+typedef struct {
+    VatrNode *elem;
+    VatrNode *size; /* integer literal node, or NULL for unsized */
+} VatrTypeArrayNode;
+
+typedef struct {
+    VatrToken tok;
+} VatrIntLitNode;
+
+typedef struct {
+    VatrToken tok;
+} VatrFloatLitNode;
+
+typedef struct {
+    VatrToken tok;
+} VatrStringLitNode;
+
+typedef struct {
+    int value; /* 0 or 1 */
+} VatrBoolLitNode;
+
+typedef struct {
+    VatrToken name;
+} VatrIdentNode;
+
+typedef struct {
+    VatrTokenKind op; /* one of the binary operator tokens */
+    VatrNode *lhs;
+    VatrNode *rhs;
+} VatrBinaryNode;
+
+typedef struct {
+    VatrTokenKind op; /* one of ! ~ - + */
+    VatrNode *operand;
+} VatrUnaryNode;
+
+typedef struct {
+    VatrNode *callee;
+    VatrNodeList args;
+} VatrCallNode;
+
+typedef struct {
+    VatrNode *base;
+    VatrToken field;
+    int via_arrow; /* 1 for `->`, 0 for `.` */
+} VatrFieldNode;
+
+typedef struct {
+    VatrNode *base;
+    VatrNode *index;
+} VatrIndexNode;
+
+typedef struct {
+    VatrNode *call; /* the spawned call expression */
+} VatrSpawnNode;
+
+typedef struct {
+    VatrNode *handle; /* the spawn handle to join */
+} VatrSyncNode;
+
+struct VatrNode {
+    VatrNodeKind kind;
+    uint32_t line;
+    uint32_t col;
+    /* Resolved type annotation. Set by the type checker for expression nodes
+     * and `let` declarations; points to a VatrType owned by the checker's
+     * arena. NULL when the checker has not annotated this node (e.g. type
+     * nodes, statements other than let). Stored as void* so vatr_ast.h does
+     * not need to include vatr_type.h (which itself includes vatr_ast.h). */
+    void *resolved;
+    union {
+        VatrProgramNode program;
+        VatrFuncNode func;
+        VatrKernelNode kernel;
+        VatrStructNode strukt;
+        VatrLetNode let;
+        VatrIfNode if_stmt;
+        VatrWhileNode while_stmt;
+        VatrForNode for_stmt;
+        VatrReturnNode ret;
+        VatrParallelForNode parallel_for;
+        VatrBlockNode block;
+        VatrExprStmtNode expr_stmt;
+        VatrStructFieldNode struct_field;
+        VatrCachePadNode cache_pad;
+        VatrParamNode param;
+        VatrTypeIdentNode type_ident;
+        VatrTypePtrNode type_ptr;
+        VatrTypeArrayNode type_array;
+        VatrIntLitNode int_lit;
+        VatrFloatLitNode float_lit;
+        VatrStringLitNode string_lit;
+        VatrBoolLitNode bool_lit;
+        VatrIdentNode ident;
+        VatrBinaryNode binary;
+        VatrUnaryNode unary;
+        VatrCallNode call;
+        VatrFieldNode field;
+        VatrIndexNode index;
+        VatrSpawnNode spawn;
+        VatrSyncNode sync;
+    } u;
+};
+
+/* Human-readable name of a node kind, e.g. "func", "binary". */
+const char *vatr_node_kind_name(VatrNodeKind kind);
+
+/* Allocate a zeroed node of the given kind from the arena. NULL on OOM. */
+VatrNode *vatr_node_new(VatrArena *arena, VatrNodeKind kind,
+                        uint32_t line, uint32_t col);
+
+/* Append node to a list, growing the backing array from the arena. */
+void vatr_node_list_push(VatrArena *arena, VatrNodeList *list, VatrNode *node);
+
+/* Print the AST as an indented tree to out. */
+void vatr_ast_dump(FILE *out, const VatrNode *root);
+
+#endif /* VATR_AST_H */

@@ -1,0 +1,5 @@
+// Negative fixture: must fail to compile (bool + int mismatch).
+i32 main() {
+    var x = true + 1;
+    return x;
+}
