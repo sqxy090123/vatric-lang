@@ -59,8 +59,9 @@ i32 main() {
     byte* out_path = getenv("VATR_OUT");
     if (out_path == 0) { out_path = "test.vatbc"; }
 
-    /* The test program. */
-    byte* src = "var a = 1 + 2 * 3; return a;";
+    /* The program to compile: VATR_SRC if set, else the task's test program. */
+    byte* src = getenv("VATR_SRC");
+    if (src == 0) { src = "var a = 1 + 2 * 3; return a;"; }
     u64 srclen = 0;
     while (src[srclen] != 0) { srclen = srclen + 1; }
 

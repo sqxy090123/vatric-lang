@@ -15,7 +15,8 @@ use "../../stdlib/memory.vatr" as mem;
 /* Binary operators. Kept distinct from the lexer's TokenKind so the AST stays
  * semantically pure and is not polluted by the token vocabulary. */
 enum BinOp {
-    OP_ADD, OP_SUB, OP_MUL, OP_DIV
+    OP_ADD, OP_SUB, OP_MUL, OP_DIV,
+    OP_EQ, OP_NE, OP_LT, OP_LE, OP_GT, OP_GE
 }
 
 /* Expressions. `Binary` holds `Expr*` children to break the recursion.
@@ -30,8 +31,11 @@ enum Expr {
 /* Statements. */
 enum Stmt {
     VarDecl(byte*, Expr*),
+    AssignStmt(byte*, Expr*),
     ReturnStmt(Expr*),
-    ExprStmt(Expr*)
+    ExprStmt(Expr*),
+    IfStmt(Expr*, Stmt**, i64, Stmt**, i64),
+    WhileStmt(Expr*, Stmt**, i64)
 }
 
 /* A function parameter: `type name`. */
@@ -99,5 +103,29 @@ Stmt* new_return(mem::Arena* a, Expr* value) {
 Stmt* new_expr_stmt(mem::Arena* a, Expr* expr) {
     Stmt* s = mem::arena_alloc(a, node_sz());
     *s = Stmt::ExprStmt(expr);
+    return s;
+}
+
+Stmt* new_assign(mem::Arena* a, byte* name, Expr* value) {
+    Stmt* s = mem::arena_alloc(a, node_sz());
+    *s = Stmt::AssignStmt(name, value);
+    return s;
+}
+
+/* Allocate a Stmt* array from the arena (for if/while block bodies). */
+Stmt** new_stmt_array(mem::Arena* a, u64 cap) {
+    return mem::arena_alloc(a, cap * 8); /* one Stmt* slot = 8 bytes */
+}
+
+Stmt* new_if(mem::Arena* a, Expr* cond, Stmt** then_body, i64 nthen,
+             Stmt** else_body, i64 nelse) {
+    Stmt* s = mem::arena_alloc(a, node_sz());
+    *s = Stmt::IfStmt(cond, then_body, nthen, else_body, nelse);
+    return s;
+}
+
+Stmt* new_while(mem::Arena* a, Expr* cond, Stmt** body, i64 nbody) {
+    Stmt* s = mem::arena_alloc(a, node_sz());
+    *s = Stmt::WhileStmt(cond, body, nbody);
     return s;
 }

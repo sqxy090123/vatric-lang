@@ -766,6 +766,29 @@ static void codegen_check(const char *vatricc, const char *vatrvm,
     /* execute the emitted bytecode on the C interpreter: exit 7 = 1 + 2 * 3 */
     const char *run[] = {vatrvm, vatbc, NULL};
     CHECK_EQ(run_cmd(run, 1), 7);
+
+    /* backpatching: a while loop summing 0+1+2+3+4 must exit 10. This proves
+     * the JZ (exit) and JMP (loop-back) operands are patched correctly. */
+    setenv("VATR_SRC",
+           "var s = 0; var i = 0; while (i < 5) { s = s + i; i = i + 1; } "
+           "return s;", 1);
+    snprintf(vatbc, sizeof(vatbc), "%s/while.vatbc", tmp_dir);
+    setenv("VATR_OUT", vatbc, 1);
+    CHECK_EQ(run_cmd(gen, 1), 0);
+    const char *runw[] = {vatrvm, vatbc, NULL};
+    CHECK_EQ(run_cmd(runw, 1), 10);
+
+    /* backpatching: if/else selecting the max of 3 and 7 must exit 7. */
+    setenv("VATR_SRC",
+           "var a = 3; var b = 7; var m = 0; "
+           "if (a < b) { m = b; } else { m = a; } return m;", 1);
+    snprintf(vatbc, sizeof(vatbc), "%s/ifelse.vatbc", tmp_dir);
+    setenv("VATR_OUT", vatbc, 1);
+    CHECK_EQ(run_cmd(gen, 1), 0);
+    const char *rune[] = {vatrvm, vatbc, NULL};
+    CHECK_EQ(run_cmd(rune, 1), 7);
+    unsetenv("VATR_SRC");
+    unsetenv("VATR_OUT");
 }
 
 int main(int argc, char **argv) {

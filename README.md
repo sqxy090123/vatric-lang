@@ -312,6 +312,24 @@ vatrvm --trace prog.vatbc                       # 逐指令打印 [PC: 0xXXXX] O
 - 与 LLVM 后端一致性：同一程序在两个后端的退出码一致（e2e 校验）。
 - FFI 限制：VM 后端的 FFI 仅支持内建注册的 C 函数（如 `puts`、`malloc`、`free`），暂不支持动态链接库（`dlopen`/`dlsym`）。
 
+## 自举代码生成器（Vatric 写 Vatric 的后端）
+
+`std/codegen/` 用**纯 Vatric** 实现了一个 Vatric→VBC 代码生成器，打通完整自举闭环：
+
+```
+Vatric 源码 -> Lexer -> Parser (AST) -> Codegen (VBC) -> test.vatbc -> vatrvm
+```
+
+- `std/lexer/lexer.vatr`：词法分析器（标准库模块，含 `==`/`!=`/`<`/`<=`/`>`/`>=` 与行号）。
+- `std/parser/ast.vatr` + `std/parser/parser.vatr`：AST 定义 + 递归下降解析器（优先级攀登、括号、函数声明、`if`/`else`/`while`、赋值、错误恢复）。
+- `std/codegen/codegen.vatr`：把 AST 翻译成 VBC 字节码。`VecU8` 字节缓冲、`emit_u8/u32/u64/i64` 发射原语、后序遍历（先左后右再运算符）、以及**跳转回填**（`VecPatch` 记录占位符位置，`patch_le32` 回填相对偏移 `target - (patch_pos + 3)`，因为 VM 执行 `pc += off` 时 `pc` 指向 opcode）。
+- `std/codegen/main.vatr`：驱动——对源串 lexer→parser→codegen→组装 `.vatbc`→`fwrite`（校验写入字节数）。
+
+自举中发现并修复的真实编译器 bug：
+- **枚举作 struct 字段尺寸为 0**：枚举布局在 struct 布局之后才算，导致 `struct Token { TokenKind kind; }` 字段重叠。修复：枚举注册 + 布局提前到 struct 布局之前。
+- **自引用枚举无法解析自身类型**：`Expr::Binary(Expr*, ...)` 解析变体载荷时 `Expr` 尚未进类型表。修复：先预留所有枚举名 + self_type，再算布局。
+- **类型表增长丢失已注册类型**：`get_struct_entry`/`get_enum_entry` 用 `vatr_arena_calloc`（bump 分配，增长不拷贝旧内容），一旦超过初始容量，之前注册的 struct/enum 及其缓存 LLVM 命名类型全部丢失，后续查找重复 `LLVMStructCreateNamed` 产生编号重复类型，LLVM 校验失败。修复：增长时把旧条目拷贝到新块。
+
 ## 测试
 
 - `tests/test_lexer.c`、`tests/test_parser.c`、`tests/test_typecheck.c`：单元测试
@@ -319,5 +337,6 @@ vatrvm --trace prog.vatbc                       # 逐指令打印 [PC: 0xXXXX] O
 - 防作弊断言（任务 10）：① `--dump-ast` 嵌套缩进（match < while < if）；② `vec_dyn.vatr` 用 `while` 动态构建 VecInt 1000 元素，`vec_dyn_check.c` 独立计算真值比对；③ `vatrvm --trace` 断言 `NEW_ENUM/GET_PAYLOAD/STORE/LOAD` 且 SP 波动；④ `module/main.vatr` 跨模块（types.vatr + math.vatr）AOT/VM 比对。
 - 任务 11（dogfooding）：`lexer.vatr`（纯 Vatric 词法分析器，fopen/fread 读源文件 + Arena 存 lexeme + 手写 VecToken）编译后跑 `sample.vatr`，断言输出含 `IDENT(main)`/`NUMBER(42)`/`KEYWORD(var)`。
 - 任务 12（语言自我完善）：`char_break.vatr`（字符字面量 + break/continue）、`enum_firstclass.vatr`（枚举作字段/数组元素 + `==` 比较 + 自引用结构体）、`relax_binary.vatr`（`--relax-types` 下 u8 数组元素与 i64 无缝运算，严格模式拒绝）。
+- 任务 14（自举代码生成）：`std/codegen/main.vatr` 编译 `var a = 1 + 2 * 3; return a;` 为 `.vatbc`，`vatrvm` 执行退出码 7；另断言 `while` 求和 0+1+2+3+4=10、`if/else` 取 max(3,7)=7（验证跳转回填正确）。
 
 运行：`ctest --test-dir build`

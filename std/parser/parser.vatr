@@ -133,10 +133,16 @@ i64 parse_int(byte* s) {
 
 /* Precedence of a binary operator; higher binds tighter. */
 i64 prec_of(ast::BinOp op) {
-    if (op == ast::BinOp::OP_MUL) { return 2; }
-    if (op == ast::BinOp::OP_DIV) { return 2; }
-    if (op == ast::BinOp::OP_ADD) { return 1; }
-    if (op == ast::BinOp::OP_SUB) { return 1; }
+    if (op == ast::BinOp::OP_MUL) { return 4; }
+    if (op == ast::BinOp::OP_DIV) { return 4; }
+    if (op == ast::BinOp::OP_ADD) { return 3; }
+    if (op == ast::BinOp::OP_SUB) { return 3; }
+    if (op == ast::BinOp::OP_LT) { return 2; }
+    if (op == ast::BinOp::OP_LE) { return 2; }
+    if (op == ast::BinOp::OP_GT) { return 2; }
+    if (op == ast::BinOp::OP_GE) { return 2; }
+    if (op == ast::BinOp::OP_EQ) { return 1; }
+    if (op == ast::BinOp::OP_NE) { return 1; }
     return 0;
 }
 
@@ -172,27 +178,48 @@ ast::Expr* parse_primary(Parser* p) {
 }
 
 /* precedence climbing over + - * / */
+/* Precedence of a token that can be a binary operator; 0 if it is not one.
+ * Higher binds tighter: * / > + - > comparisons > equality. */
+i64 tok_prec(lx::TokenKind k) {
+    if (k == lx::TokenKind::STAR) { return 4; }
+    if (k == lx::TokenKind::SLASH) { return 4; }
+    if (k == lx::TokenKind::PLUS) { return 3; }
+    if (k == lx::TokenKind::MINUS) { return 3; }
+    if (k == lx::TokenKind::LT) { return 2; }
+    if (k == lx::TokenKind::LE) { return 2; }
+    if (k == lx::TokenKind::GT) { return 2; }
+    if (k == lx::TokenKind::GE) { return 2; }
+    if (k == lx::TokenKind::EQEQ) { return 1; }
+    if (k == lx::TokenKind::NEQ) { return 1; }
+    return 0;
+}
+
+/* The binary operator for a token that tok_prec rated nonzero. */
+ast::BinOp tok_binop(lx::TokenKind k) {
+    if (k == lx::TokenKind::STAR) { return ast::BinOp::OP_MUL; }
+    if (k == lx::TokenKind::SLASH) { return ast::BinOp::OP_DIV; }
+    if (k == lx::TokenKind::PLUS) { return ast::BinOp::OP_ADD; }
+    if (k == lx::TokenKind::MINUS) { return ast::BinOp::OP_SUB; }
+    if (k == lx::TokenKind::LT) { return ast::BinOp::OP_LT; }
+    if (k == lx::TokenKind::LE) { return ast::BinOp::OP_LE; }
+    if (k == lx::TokenKind::GT) { return ast::BinOp::OP_GT; }
+    if (k == lx::TokenKind::GE) { return ast::BinOp::OP_GE; }
+    if (k == lx::TokenKind::EQEQ) { return ast::BinOp::OP_EQ; }
+    return ast::BinOp::OP_NE;
+}
+
 ast::Expr* parse_binary(Parser* p, i64 min_prec) {
     if (p->failed != 0) { return 0; }
     ast::Expr* lhs = parse_primary(p);
     if (p->failed != 0) { return lhs; }
     while (true) {
         lx::Token t = p_peek(p);
-        ast::BinOp op = ast::BinOp::OP_ADD;
-        if (t.kind == lx::TokenKind::STAR) { op = ast::BinOp::OP_MUL; }
-        else {
-            if (t.kind == lx::TokenKind::SLASH) { op = ast::BinOp::OP_DIV; }
-            else {
-                if (t.kind == lx::TokenKind::PLUS) { op = ast::BinOp::OP_ADD; }
-                else {
-                    if (t.kind == lx::TokenKind::MINUS) { op = ast::BinOp::OP_SUB; }
-                    else { break; }
-                }
-            }
-        }
-        if (prec_of(op) < min_prec) { break; }
+        i64 prec = tok_prec(t.kind);
+        if (prec == 0) { break; }
+        if (prec < min_prec) { break; }
         p_advance(p);
-        ast::Expr* rhs = parse_binary(p, prec_of(op) + 1);
+        ast::BinOp op = tok_binop(t.kind);
+        ast::Expr* rhs = parse_binary(p, prec + 1);
         lhs = ast::new_binary(p->a, lhs, op, rhs);
     }
     return lhs;
@@ -203,6 +230,54 @@ ast::Expr* parse_expr(Parser* p) {
 }
 
 /* ---- statements ---- */
+
+/* Parse `{ stmt* }` into an arena-allocated array of Stmt*. Returns the array
+ * and writes the count to *n_out. Uses a fixed body capacity (Vatric has no
+ * vectors here). */
+ast::Stmt** parse_block(Parser* p, i64* n_out) {
+    *n_out = 0;
+    p_expect(p, lx::TokenKind::LBRACE, "expected '{' to open a block");
+    ast::Stmt** body = ast::new_stmt_array(p->a, body_cap());
+    i64 n = 0;
+    while (p_check(p, lx::TokenKind::RBRACE) == 0 &&
+           p_check(p, lx::TokenKind::EOF) == 0 && p->failed == 0) {
+        ast::Stmt* s = parse_stmt(p);
+        if (p->failed != 0 || s == 0) { break; }
+        body[n] = s;
+        n = n + 1;
+    }
+    p_expect(p, lx::TokenKind::RBRACE, "expected '}' to close a block");
+    *n_out = n;
+    return body;
+}
+
+ast::Stmt* parse_if(Parser* p) {
+    p_advance(p); /* 'if' */
+    p_expect(p, lx::TokenKind::LPAREN, "expected '(' after 'if'");
+    ast::Expr* cond = parse_expr(p);
+    p_expect(p, lx::TokenKind::RPAREN, "expected ')' after if condition");
+    i64 nthen = 0;
+    ast::Stmt** then_body = parse_block(p, &nthen);
+    i64 nelse = 0;
+    ast::Stmt** else_body = 0;
+    if (p_kw(p, "else") != 0) {
+        p_advance(p); /* 'else' */
+        else_body = parse_block(p, &nelse);
+    }
+    if (p->failed != 0) { return 0; }
+    return ast::new_if(p->a, cond, then_body, nthen, else_body, nelse);
+}
+
+ast::Stmt* parse_while(Parser* p) {
+    p_advance(p); /* 'while' */
+    p_expect(p, lx::TokenKind::LPAREN, "expected '(' after 'while'");
+    ast::Expr* cond = parse_expr(p);
+    p_expect(p, lx::TokenKind::RPAREN, "expected ')' after while condition");
+    i64 nbody = 0;
+    ast::Stmt** body = parse_block(p, &nbody);
+    if (p->failed != 0) { return 0; }
+    return ast::new_while(p->a, cond, body, nbody);
+}
 
 ast::Stmt* parse_stmt(Parser* p) {
     if (p->failed != 0) { return 0; }
@@ -224,6 +299,23 @@ ast::Stmt* parse_stmt(Parser* p) {
         p_expect(p, lx::TokenKind::SEMI, "expected ';' after return value");
         if (p->failed != 0) { return 0; }
         return ast::new_return(p->a, value);
+    }
+
+    if (p_kw(p, "if") != 0) { return parse_if(p); }
+    if (p_kw(p, "while") != 0) { return parse_while(p); }
+
+    /* assignment: IDENT '=' expr ';'  (the '=' here is ASSIGN, not EQEQ) */
+    if (t.kind == lx::TokenKind::IDENT) {
+        lx::TokenKind n = lx::TokenKind::EOF;
+        if (p->pos + 1 < p->toks->length) { n = p->toks->data[p->pos + 1].kind; }
+        if (n == lx::TokenKind::EQUAL) {
+            lx::Token name = p_advance(p);
+            p_advance(p); /* '=' */
+            ast::Expr* value = parse_expr(p);
+            p_expect(p, lx::TokenKind::SEMI, "expected ';' after assignment");
+            if (p->failed != 0) { return 0; }
+            return ast::new_assign(p->a, name.value, value);
+        }
     }
 
     /* expression statement */

@@ -31,6 +31,12 @@ byte* kind_name(lex::TokenKind k) {
     if (k == lex::TokenKind::SEMI) { return "SEMI"; }
     if (k == lex::TokenKind::EQUAL) { return "EQUAL"; }
     if (k == lex::TokenKind::COMMA) { return "COMMA"; }
+    if (k == lex::TokenKind::EQEQ) { return "EQEQ"; }
+    if (k == lex::TokenKind::NEQ) { return "NEQ"; }
+    if (k == lex::TokenKind::LT) { return "LT"; }
+    if (k == lex::TokenKind::LE) { return "LE"; }
+    if (k == lex::TokenKind::GT) { return "GT"; }
+    if (k == lex::TokenKind::GE) { return "GE"; }
     if (k == lex::TokenKind::EOF) { return "EOF"; }
     return "?";
 }

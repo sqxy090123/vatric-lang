@@ -133,9 +133,12 @@ void ppatch(VecPatch* p, u64 pos) {
 }
 
 /* Rewrite the 4-byte little-endian operand at `patch_pos` with the relative
- * offset from (patch_pos + 4) to `target`. Both are code-buffer offsets. */
+ * offset from (patch_pos + 3) to `target`. patch_pos is the position of the
+ * operand (right after the opcode byte), and the VM computes its target as
+ * pc + 4 + off where pc is the OPCODE position (= patch_pos - 1), so the base
+ * is (patch_pos - 1) + 4 = patch_pos + 3. */
 void patch_le32(VecU8* code, u64 patch_pos, u64 target) {
-    u64 off = target - (patch_pos + 4);
+    u64 off = target - (patch_pos + 3);
     code->data[patch_pos + 0] = low8(off);
     code->data[patch_pos + 1] = low8(off >> 8);
     code->data[patch_pos + 2] = low8(off >> 16);
@@ -187,6 +190,21 @@ u64 ctx_lookup(Ctx* ctx, byte* name) {
 void emit_slot(VecU8* c, u64 slot) { pushb(c, low8(slot)); }
 
 /* ---- expression emission (post-order: lhs, rhs, operator) ---- */
+/* Map an AST binary operator to its VBC opcode. Comparisons produce a 0/1
+ * value on the stack (the VM's EQ/NE/ILT... push a bool). */
+u8 binop_opcode(ast::BinOp op) {
+    if (op == ast::BinOp::OP_ADD) { return op_add(); }
+    if (op == ast::BinOp::OP_SUB) { return op_sub(); }
+    if (op == ast::BinOp::OP_MUL) { return op_mul(); }
+    if (op == ast::BinOp::OP_DIV) { return op_idiv(); }
+    if (op == ast::BinOp::OP_EQ) { return op_eq(); }
+    if (op == ast::BinOp::OP_NE) { return op_ne(); }
+    if (op == ast::BinOp::OP_LT) { return op_ilt(); }
+    if (op == ast::BinOp::OP_LE) { return op_ile(); }
+    if (op == ast::BinOp::OP_GT) { return op_igt(); }
+    return op_ige();
+}
+
 void emit_expr(VecU8* c, Ctx* ctx, ast::Expr* e) {
     if (e == 0) { return; }
     match (*e) {
@@ -202,18 +220,18 @@ void emit_expr(VecU8* c, Ctx* ctx, ast::Expr* e) {
         ast::Expr::Binary(lhs, op, rhs) => {
             emit_expr(c, ctx, lhs);
             emit_expr(c, ctx, rhs);
-            if (op == ast::BinOp::OP_ADD) { emit_u8(c, op_add()); }
-            else {
-                if (op == ast::BinOp::OP_SUB) { emit_u8(c, op_sub()); }
-                else {
-                    if (op == ast::BinOp::OP_MUL) { emit_u8(c, op_mul()); }
-                    else {
-                        if (op == ast::BinOp::OP_DIV) { emit_u8(c, op_idiv()); }
-                    }
-                }
-            }
+            emit_u8(c, binop_opcode(op));
         }
         _ => { }
+    }
+}
+
+/* Emit a block body (an array of Stmt*). */
+void emit_block(VecU8* c, Ctx* ctx, ast::Stmt** body, i64 n) {
+    i64 i = 0;
+    while (i < n) {
+        emit_stmt(c, ctx, body[i]);
+        i = i + 1;
     }
 }
 
@@ -227,6 +245,12 @@ void emit_stmt(VecU8* c, Ctx* ctx, ast::Stmt* s) {
             emit_u8(c, op_store());
             emit_slot(c, slot);
         }
+        ast::Stmt::AssignStmt(name, value) => {
+            u64 slot = ctx_lookup(ctx, name);
+            emit_expr(c, ctx, value);
+            emit_u8(c, op_store());
+            emit_slot(c, slot);
+        }
         ast::Stmt::ReturnStmt(value) => {
             emit_expr(c, ctx, value);
             emit_u8(c, op_ret());
@@ -234,6 +258,42 @@ void emit_stmt(VecU8* c, Ctx* ctx, ast::Stmt* s) {
         ast::Stmt::ExprStmt(expr) => {
             emit_expr(c, ctx, expr);
             emit_u8(c, op_pop());
+        }
+        ast::Stmt::IfStmt(cond, then_body, nthen, else_body, nelse) => {
+            /* cond; JZ else_or_end; then...; JMP end; else...; end: */
+            emit_expr(c, ctx, cond);
+            emit_u8(c, op_jz());
+            u64 jz_pos = c->len;
+            emit_u32(c, 0);              /* placeholder: to else or end */
+            emit_block(c, ctx, then_body, nthen);
+            if (nelse > 0) {
+                emit_u8(c, op_jmp());
+                u64 jmp_pos = c->len;
+                emit_u32(c, 0);          /* placeholder: to end */
+                u64 else_start = c->len;
+                patch_le32(c, jz_pos, else_start);   /* cond false -> else */
+                emit_block(c, ctx, else_body, nelse);
+                u64 end = c->len;
+                patch_le32(c, jmp_pos, end);         /* then done -> end */
+            } else {
+                u64 end = c->len;
+                patch_le32(c, jz_pos, end);          /* cond false -> end */
+            }
+        }
+        ast::Stmt::WhileStmt(cond, body, nbody) => {
+            /* top: cond; JZ end; body...; JMP top; end: */
+            u64 top = c->len;
+            emit_expr(c, ctx, cond);
+            emit_u8(c, op_jz());
+            u64 jz_pos = c->len;
+            emit_u32(c, 0);              /* placeholder: to end */
+            emit_block(c, ctx, body, nbody);
+            emit_u8(c, op_jmp());
+            u64 jmp_pos = c->len;
+            emit_u32(c, 0);              /* placeholder: to top */
+            u64 end = c->len;
+            patch_le32(c, jz_pos, end);          /* cond false -> end */
+            patch_le32(c, jmp_pos, top);         /* loop back -> cond */
         }
         _ => { }
     }
