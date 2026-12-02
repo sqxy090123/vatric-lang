@@ -704,10 +704,10 @@ ast::StructDef* parse_struct(Parser* p) {
     u64 nfields = 0;
     while (p_check(p, lx::TokenKind::RBRACE) == 0 &&
            p_check(p, lx::TokenKind::EOF) == 0) {
-        /* type: IDENT optionally followed by '*' (pointer type) */
+        /* type: IDENT optionally followed by '*'s (pointer type; MatchArm** etc.) */
         lx::Token fty = p_expect(p, lx::TokenKind::IDENT, "expected field type");
         u8 fty_ptr = 0;
-        if (p_check(p, lx::TokenKind::STAR) != 0) { p_advance(p); fty_ptr = 1; }
+        while (p_check(p, lx::TokenKind::STAR) != 0) { p_advance(p); fty_ptr = 1; }
         lx::Token fname = p_expect(p, lx::TokenKind::IDENT, "expected field name");
         p_expect(p, lx::TokenKind::SEMI, "expected ';' after field");
         if (p->failed != 0) { return 0; }
@@ -742,7 +742,7 @@ ast::EnumDef* parse_enum(Parser* p) {
             while (p_check(p, lx::TokenKind::RPAREN) == 0) {
                 lx::Token pty = p_expect(p, lx::TokenKind::IDENT, "expected payload type");
                 u8 pty_ptr = 0;
-                if (p_check(p, lx::TokenKind::STAR) != 0) { p_advance(p); pty_ptr = 1; }
+                while (p_check(p, lx::TokenKind::STAR) != 0) { p_advance(p); pty_ptr = 1; }
                 if (np < call_arg_cap()) {
                     ptys[np] = ast::make_type_name(p->a, pty.value, pty_ptr);
                     np = np + 1;

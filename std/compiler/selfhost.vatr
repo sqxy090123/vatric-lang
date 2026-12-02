@@ -1577,7 +1577,7 @@ StructDef* parse_struct(Parser* p) {
         
         Token fty = p_expect(p, TokenKind::IDENT, "expected field type");
         u8 fty_ptr = 0;
-        if (p_check(p, TokenKind::STAR) != 0) { p_advance(p); fty_ptr = 1; }
+        while (p_check(p, TokenKind::STAR) != 0) { p_advance(p); fty_ptr = 1; }
         Token fname = p_expect(p, TokenKind::IDENT, "expected field name");
         p_expect(p, TokenKind::SEMI, "expected ';' after field");
         if (p->failed != 0) { return 0; }
@@ -1612,7 +1612,7 @@ EnumDef* parse_enum(Parser* p) {
             while (p_check(p, TokenKind::RPAREN) == 0) {
                 Token pty = p_expect(p, TokenKind::IDENT, "expected payload type");
                 u8 pty_ptr = 0;
-                if (p_check(p, TokenKind::STAR) != 0) { p_advance(p); pty_ptr = 1; }
+                while (p_check(p, TokenKind::STAR) != 0) { p_advance(p); pty_ptr = 1; }
                 if (np < call_arg_cap()) {
                     ptys[np] = make_type_name(p->a, pty.value, pty_ptr);
                     np = np + 1;
@@ -3526,8 +3526,13 @@ void emit_c_stmt(CEmitCtx* cx, Out* o, Stmt* s, u64 ind) {
         Stmt::BreakStmt => { out_str(o, "break;\n"); }
         Stmt::ContinueStmt => { out_str(o, "continue;\n"); }
         Stmt::DerefAssign(target, value) => {
+            
+
             out_str(o, "*");
-            emit_c_expr(cx, o, target);
+            match (*target) {
+                Expr::Deref(inner) => { emit_c_expr(cx, o, inner); }
+                _ => { emit_c_expr(cx, o, target); }
+            }
             out_str(o, " = ");
             emit_c_expr(cx, o, value);
             out_str(o, ";\n");
