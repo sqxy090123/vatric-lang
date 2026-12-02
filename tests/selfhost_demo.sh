@@ -53,3 +53,19 @@ if [ "$prc" -ne 7 ]; then
     exit 1
 fi
 echo "selfhost_ptr: OK (ADDR/DEREF/STOREF pointer layer, vatrvm exit 7)"
+
+# 5) Struct + member access + malloc (task 16 step 2b).
+VATR_IN="$SRC_ROOT/tests/fixtures/selfhost_struct.vatr" \
+VATR_OUT="$WORK/struct.vatbc" \
+"$WORK/vatc_vatr"
+
+set +e
+"$VATRVM" "$WORK/struct.vatbc"
+src=$?
+set -e
+
+if [ "$src" -ne 7 ]; then
+    echo "selfhost_struct: expected exit 7, got $src" >&2
+    exit 1
+fi
+echo "selfhost_struct: OK (struct + member access + malloc, vatrvm exit 7)"

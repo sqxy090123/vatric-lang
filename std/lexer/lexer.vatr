@@ -18,7 +18,7 @@ enum TokenKind {
     LPAREN, RPAREN, LBRACE, RBRACE,
     PLUS, MINUS, STAR, SLASH, SEMI, EQUAL,
     EQEQ, NEQ, LT, LE, GT, GE,
-    COMMA, AMP, EOF
+    COMMA, AMP, ARROW, EOF
 }
 
 /* A token: `kind` holds a TokenKind, `value` is the lexeme text. */
@@ -269,8 +269,12 @@ void lex(byte* src, u64 len, mem::Arena* a, VecToken* toks) {
                                 vt_push(toks, make_token(TokenKind::LE, "<=", line));
                                 pos = pos + 2;
                             } else {
-                                if (c == '>' && n == '=') {
-                                    vt_push(toks, make_token(TokenKind::GE, ">=", line));
+                            if (c == '>' && n == '=') {
+                                vt_push(toks, make_token(TokenKind::GE, ">=", line));
+                                pos = pos + 2;
+                            } else {
+                                if (c == '-' && n == '>') {
+                                    vt_push(toks, make_token(TokenKind::ARROW, "->", line));
                                     pos = pos + 2;
                                 } else {
                                     if (c == '<') {
@@ -300,6 +304,7 @@ void lex(byte* src, u64 len, mem::Arena* a, VecToken* toks) {
                 }
             }
         }
+    }
     }
     vt_push(toks, make_token(TokenKind::EOF, "", line));
 }

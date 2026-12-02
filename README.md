@@ -365,6 +365,26 @@ vatrvm    -> demo.vatbc -> exit 202   (count_primes(50)+collatz_len(27)+fib(10)+
 
 这两处 + 前面的解析器健壮性修复，都是自举路上「用 Vatric 编译器处理真实 Vatric 源码」时暴露的真实缺陷。
 
+### 指针 / 堆层（任务 16 步骤 2：进行中）
+
+向编译 `memory.vatr`（Arena 分配器）推进的指针/堆层扩展。分两块落地，都已跑通并做成 `selfhost_demo` 回归测试：
+
+**2a. ADDR / DEREF / STOREF（取址 / 解引用读 / 解引用写）**——已跑通：
+- 词法：新增 `&`（AMP）token（`*` 已有）。
+- AST：`Expr::AddrOf`、`Expr::Deref`、`Stmt::DerefAssign`。
+- 解析：前缀 `&`/`*` 在 `parse_primary` 绑定最紧（`*p + 1` 解析为 `(*p)+1`）；`*p = v;` 解析为 DerefAssign。
+- 代码生成：`ADDR slot`（`&var`）、`DEREF size`（`*p` 读）、`STOREF size`（`*p = v` 写），全部 8 字节（`ptr_size()`）。
+- 验证：`var x=5; var p=&x; *p=7; return *p;` → exit 7；只读解引用、解引用赋值算术、双重解引用均正确。
+
+**2b. struct + 成员访问 + malloc**——已跑通：
+- 词法：新增 `->`（ARROW）token。
+- AST：`Expr::Member(base, field)`、`Stmt::MemberAssign(base, field, value)`、`StructDef`/`FieldDef`，`Program` 增加 `structs`/`nstructs`。
+- 解析：`parse_struct` 解析 `struct Name { type field; ... }`；`parse_primary` 加 `->field` 后缀（可链式 `a->b->c`）；`base->field = v;` 解析为 MemberAssign。
+- 代码生成：共享**字段偏移表**（字段名 → 字节偏移，`compile_program` 从 struct 定义一次性构建，跨函数共享）；`base->field` = `base + offset` 再 `DEREF`；`base->field = v` = 地址 `base+offset` + `STOREF`；`malloc`/`free` 通过 VM 原生注册表 `CALL_NATIVE`（malloc=2, free=3）。
+- 验证：`struct Point{i64 x;i64 y}` + `malloc` + `p->x=3;p->y=4;return p->x+p->y;` → exit 7；复杂场景（成员读写、`o->a=o->a+o->b`）→ exit 50。
+
+**仍缺（通往编译 memory.vatr 的最后部分）**：真正的类型跟踪（当前用「字段名 → 偏移」全局表，假设字段名跨 struct 唯一；memory.vatr 恰好满足）、指针算术 `&arr[i]`/`p[i]`、enum/match、以及 VM 端 `getenv`/`fopen`/`fread`/`fwrite`/`fclose` 原生函数（编译器 driver 的文件 IO 依赖它们）。
+
 ## 测试
 
 - `tests/test_lexer.c`、`tests/test_parser.c`、`tests/test_typecheck.c`：单元测试

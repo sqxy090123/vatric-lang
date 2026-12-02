@@ -1,0 +1,18 @@
+/* selfhost_struct.vatr -- struct + member access + malloc regression
+ * (task 16, step 2b).
+ *
+ * Exercises struct definitions, malloc (via the VM's CALL_NATIVE), member
+ * store (p->x = v), and member load (p->x), all compiled by vatc_vatr and run
+ * on vatrvm.
+ *
+ * main returns 7: p->x = 3, p->y = 4, return p->x + p->y = 7.
+ */
+
+struct Point { i64 x; i64 y; }
+
+func main() {
+    var p = malloc(16);
+    p->x = 3;
+    p->y = 4;
+    return p->x + p->y;
+}

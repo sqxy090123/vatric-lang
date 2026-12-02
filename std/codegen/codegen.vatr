@@ -52,6 +52,7 @@ void pushb(VecU8* v, u8 b) {
 /* ---- opcode constants (Vatric has no top-level variables) ---- */
 u8 op_halt()     { return 0x00; }
 u8 op_push_i64() { return 0x02; }
+u8 op_push_u64() { return 0x03; }
 u8 op_load()     { return 0x06; }
 u8 op_store()    { return 0x07; }
 u8 op_pop()      { return 0x09; }
@@ -173,10 +174,18 @@ struct Ctx {
     u64* cont_sites;   /* [LOOP_MAX * BRK_MAX] */
     u64* cont_n;       /* [LOOP_MAX] */
     u64 loop_depth;
+    /* struct field-offset table -- shared across the program; maps a field
+     * name to its byte offset (built once by compile_program from the struct
+     * defs). Field names are assumed unique across structs in this subset. */
+    byte** field_names;
+    u64* field_offsets;
+    u64 nfield_offsets;
+    u64 field_off_cap;
 }
 
 u64 loop_max() { return 8; }
 u64 brk_max() { return 32; }
+u64 field_off_cap0() { return 64; }   /* initial struct field-offset table size */
 
 
 void ctx_init(Ctx* ctx) {
@@ -193,6 +202,10 @@ void ctx_init(Ctx* ctx) {
     ctx->brk_n = malloc(loop_max() * 8);
     ctx->cont_sites = malloc(loop_max() * brk_max() * 8);
     ctx->cont_n = malloc(loop_max() * 8);
+    ctx->field_names = malloc(field_off_cap0() * 8);
+    ctx->field_offsets = malloc(field_off_cap0() * 8);
+    ctx->nfield_offsets = 0;
+    ctx->field_off_cap = field_off_cap0();
 }
 
 /* Install the (shared) function table into a per-function Ctx. */
@@ -210,6 +223,58 @@ u64 func_lookup(Ctx* ctx, byte* name) {
         i = i + 1;
     }
     return 0xFFFFFFFFFFFFFFFF;
+}
+
+/* Register a struct's fields in the shared offset table. Field i of a struct
+ * lives at byte offset i * ptr_size() (all fields are 8 bytes in this subset).
+ * Field names are assumed unique across structs. */
+void register_struct(Ctx* ctx, byte* sname, ast::FieldDef* fields, u64 nfields) {
+    u64 i = 0;
+    while (i < nfields) {
+        if (ctx->nfield_offsets == ctx->field_off_cap) {
+            u64 nc = ctx->field_off_cap * 2;
+            byte** nn = malloc(nc * 8);
+            u64* no = malloc(nc * 8);
+            u64 j = 0;
+            while (j < ctx->nfield_offsets) {
+                nn[j] = ctx->field_names[j];
+                no[j] = ctx->field_offsets[j];
+                j = j + 1;
+            }
+            free(ctx->field_names);
+            free(ctx->field_offsets);
+            ctx->field_names = nn;
+            ctx->field_offsets = no;
+            ctx->field_off_cap = nc;
+        }
+        ctx->field_names[ctx->nfield_offsets] = fields[i].name;
+        ctx->field_offsets[ctx->nfield_offsets] = i * 8;
+        ctx->nfield_offsets = ctx->nfield_offsets + 1;
+        i = i + 1;
+    }
+}
+
+/* Byte offset of a field, or 0 if unknown (0 is a valid offset; unknown field
+ * names are a programming error in this untyped subset). */
+u64 field_offset(Ctx* ctx, byte* name) {
+    u64 i = 0;
+    while (i < ctx->nfield_offsets) {
+        if (lx::streq(ctx->field_names[i], name) != 0) {
+            return ctx->field_offsets[i];
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+u8 op_call_native() { return 0x2C; }   /* CALL_NATIVE nid_lo nid_hi nargs rt */
+
+/* Map a builtin/native function name to its VM native id, or 0xFFFF if the
+ * name is not a registered native (then it is a normal Vatric function call). */
+u64 native_lookup(byte* name) {
+    if (lx::streq(name, "malloc") != 0) { return 2; }   /* VATR_NATIVE_MALLOC */
+    if (lx::streq(name, "free") != 0) { return 3; }     /* VATR_NATIVE_FREE */
+    return 0xFFFF;
 }
 
 /* Declare a new local; returns its slot index. */
@@ -308,16 +373,41 @@ void emit_expr(VecU8* c, Ctx* ctx, ast::Expr* e) {
             emit_u8(c, binop_opcode(op));
         }
         ast::Expr::Call(name, args, nargs) => {
-            /* Push args LEFT-TO-RIGHT so the VM's base = sp - n_params points
-             * at the first argument (which becomes local slot 0). */
-            u64 i = 0;
-            while (i < nargs) {
-                emit_expr(c, ctx, args[i]);
-                i = i + 1;
+            /* Externs (malloc/free) dispatch through the VM's native registry
+             * via CALL_NATIVE; everything else is a normal Vatric CALL. */
+            u64 nid = native_lookup(name);
+            if (nid != 0xFFFF) {
+                u64 i = 0;
+                while (i < nargs) {
+                    emit_expr(c, ctx, args[i]);
+                    i = i + 1;
+                }
+                emit_u8(c, op_call_native());
+                emit_u8(c, low8(nid));
+                emit_u8(c, low8(nid / 256));
+                emit_u8(c, low8(nargs));
+                emit_u8(c, bc_type_i64()); /* non-void so the result is pushed */
+            } else {
+                /* Push args LEFT-TO-RIGHT so the VM's base = sp - n_params
+                 * points at the first argument (which becomes local slot 0). */
+                u64 i = 0;
+                while (i < nargs) {
+                    emit_expr(c, ctx, args[i]);
+                    i = i + 1;
+                }
+                u64 idx = func_lookup(ctx, name);
+                emit_u8(c, op_call());
+                emit_u32(c, idx);
             }
-            u64 idx = func_lookup(ctx, name);
-            emit_u8(c, op_call());
-            emit_u32(c, idx);
+        }
+        ast::Expr::Member(base, field) => {
+            /* `base->field`: address = base + offset(field), then DEREF. */
+            emit_expr(c, ctx, base);
+            emit_u8(c, op_push_u64());
+            emit_u64(c, field_offset(ctx, field));
+            emit_u8(c, op_add());
+            emit_u8(c, op_deref());
+            emit_u8(c, ptr_size());
         }
         ast::Expr::AddrOf(inner) => {
             /* Only `&var` (address of a local slot) is supported for now. */
@@ -373,6 +463,17 @@ void emit_stmt(VecU8* c, Ctx* ctx, ast::Stmt* s) {
                 ast::Expr::Deref(ptr) => { emit_expr(c, ctx, ptr); }
                 _ => { }
             }
+            emit_expr(c, ctx, value);
+            emit_u8(c, op_storef());
+            emit_u8(c, ptr_size());
+        }
+        ast::Stmt::MemberAssign(base, field, value) => {
+            /* `base->field = value`: address = base + offset(field); STOREF
+             * pops (ptr, value) with value on top, so emit address then value. */
+            emit_expr(c, ctx, base);
+            emit_u8(c, op_push_u64());
+            emit_u64(c, field_offset(ctx, field));
+            emit_u8(c, op_add());
             emit_expr(c, ctx, value);
             emit_u8(c, op_storef());
             emit_u8(c, ptr_size());
@@ -1003,6 +1104,17 @@ void compile_program(ast::Program* prog, VecU8* code, VecFunc* funcs) {
     if (nf > 0) { nfalloc = nf; }
     byte** fnames = malloc(nfalloc * 8);
 
+    /* shared struct field-offset table: register every struct's fields once so
+     * member access in any function can resolve its byte offset. */
+    Ctx sctx;
+    ctx_init(&sctx);
+    u64 si = 0;
+    while (si < prog->nstructs) {
+        ast::StructDef* sd = prog->structs[si];
+        register_struct(&sctx, sd->name, sd->fields, sd->nfields);
+        si = si + 1;
+    }
+
     /* pass 1: register names + signatures */
     u64 i = 0;
     while (i < nf) {
@@ -1026,6 +1138,11 @@ void compile_program(ast::Program* prog, VecU8* code, VecFunc* funcs) {
         Ctx ctx;
         ctx_init(&ctx);
         ctx_set_ftable(&ctx, fnames, nf, nf);
+        /* share the struct field-offset table across all functions */
+        ctx.field_names = sctx.field_names;
+        ctx.field_offsets = sctx.field_offsets;
+        ctx.nfield_offsets = sctx.nfield_offsets;
+        ctx.field_off_cap = sctx.field_off_cap;
         /* params occupy local slots 0 .. nparams-1 (VM: base = sp - n_params) */
         u64 pi = 0;
         while (pi < fd->nparams) {
@@ -1043,4 +1160,6 @@ void compile_program(ast::Program* prog, VecU8* code, VecFunc* funcs) {
         funcs->data[i].code_len = code->len - off;
         i = i + 1;
     }
+    free(sctx.field_names);
+    free(sctx.field_offsets);
 }

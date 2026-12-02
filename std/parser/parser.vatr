@@ -162,53 +162,68 @@ ast::Expr* parse_primary(Parser* p) {
     /* Prefix `&` (address-of) and `*` (dereference) bind tightest: they are
      * handled here, inside the innermost expression level, so `*p + 1` parses
      * as `(*p) + 1`. */
+    ast::Expr* e = 0;
     if (t.kind == lx::TokenKind::AMP) {
         p_advance(p);
         ast::Expr* operand = parse_primary(p);
         if (p->failed != 0) { return 0; }
-        return ast::new_addr_of(p->a, operand);
-    }
-    if (t.kind == lx::TokenKind::STAR) {
-        p_advance(p);
-        ast::Expr* operand = parse_primary(p);
-        if (p->failed != 0) { return 0; }
-        return ast::new_deref(p->a, operand);
-    }
-    if (t.kind == lx::TokenKind::NUMBER) {
-        p_advance(p);
-        return ast::new_int_lit(p->a, parse_int(t.value));
-    }
-    if (t.kind == lx::TokenKind::IDENT) {
-        p_advance(p);
-        /* `name` is a bare variable; `name(args)` is a function call. */
-        if (p_check(p, lx::TokenKind::LPAREN) == 0) {
-            return ast::new_var(p->a, t.value);
-        }
-        p_advance(p); /* '(' */
-        ast::Expr** args = ast::new_expr_array(p->a, call_arg_cap());
-        u64 nargs = 0;
-        if (p_check(p, lx::TokenKind::RPAREN) == 0) {
-            while (true) {
-                ast::Expr* a = parse_expr(p);
-                if (p->failed != 0) { return 0; }
-                args[nargs] = a;
-                nargs = nargs + 1;
-                if (p_match(p, lx::TokenKind::COMMA) != 0) { continue; }
-                break;
+        e = ast::new_addr_of(p->a, operand);
+    } else {
+        if (t.kind == lx::TokenKind::STAR) {
+            p_advance(p);
+            ast::Expr* operand = parse_primary(p);
+            if (p->failed != 0) { return 0; }
+            e = ast::new_deref(p->a, operand);
+        } else {
+            if (t.kind == lx::TokenKind::NUMBER) {
+                p_advance(p);
+                e = ast::new_int_lit(p->a, parse_int(t.value));
+            } else {
+                if (t.kind == lx::TokenKind::IDENT) {
+                    p_advance(p);
+                    /* `name` is a bare variable; `name(args)` is a function call. */
+                    if (p_check(p, lx::TokenKind::LPAREN) == 0) {
+                        e = ast::new_var(p->a, t.value);
+                    } else {
+                        p_advance(p); /* '(' */
+                        ast::Expr** args = ast::new_expr_array(p->a, call_arg_cap());
+                        u64 nargs = 0;
+                        if (p_check(p, lx::TokenKind::RPAREN) == 0) {
+                            while (true) {
+                                ast::Expr* a = parse_expr(p);
+                                if (p->failed != 0) { return 0; }
+                                args[nargs] = a;
+                                nargs = nargs + 1;
+                                if (p_match(p, lx::TokenKind::COMMA) != 0) { continue; }
+                                break;
+                            }
+                        }
+                        p_expect(p, lx::TokenKind::RPAREN, "expected ')' after call arguments");
+                        if (p->failed != 0) { return 0; }
+                        e = ast::new_call(p->a, t.value, args, nargs);
+                    }
+                } else {
+                    if (t.kind == lx::TokenKind::LPAREN) {
+                        p_advance(p);
+                        e = parse_expr(p);
+                        p_expect(p, lx::TokenKind::RPAREN, "expected ')'");
+                    } else {
+                        p_error(p, "expected expression", t);
+                        return 0;
+                    }
+                }
             }
         }
-        p_expect(p, lx::TokenKind::RPAREN, "expected ')' after call arguments");
+    }
+    if (p->failed != 0) { return 0; }
+    /* Postfix member access: `base->field` (chains, e.g. `a->b->c`). */
+    while (p_check(p, lx::TokenKind::ARROW) != 0) {
+        p_advance(p); /* '->' */
+        lx::Token field = p_expect(p, lx::TokenKind::IDENT, "expected field name after '->'");
         if (p->failed != 0) { return 0; }
-        return ast::new_call(p->a, t.value, args, nargs);
+        e = ast::new_member(p->a, e, field.value);
     }
-    if (t.kind == lx::TokenKind::LPAREN) {
-        p_advance(p);
-        ast::Expr* inner = parse_expr(p);
-        p_expect(p, lx::TokenKind::RPAREN, "expected ')'");
-        return inner;
-    }
-    p_error(p, "expected expression", t);
-    return 0;
+    return e;
 }
 
 /* precedence climbing over + - * / */
@@ -330,6 +345,29 @@ ast::Stmt* parse_stmt(Parser* p) {
         return ast::new_deref_assign(p->a, ast::new_deref(p->a, ptr), value);
     }
 
+    /* member assignment: `base->field = value;` */
+    if (t.kind == lx::TokenKind::IDENT) {
+        lx::TokenKind n = lx::TokenKind::EOF;
+        if (p->pos + 1 < p->toks->length) { n = p->toks->data[p->pos + 1].kind; }
+        if (n == lx::TokenKind::ARROW) {
+            ast::Expr* base = parse_primary(p); /* parses `base->field` */
+            if (p->failed != 0) { return 0; }
+            p_expect(p, lx::TokenKind::EQUAL, "expected '=' in member assignment");
+            ast::Expr* value = parse_expr(p);
+            if (p->failed != 0) { return 0; }
+            p_expect(p, lx::TokenKind::SEMI, "expected ';' after member assignment");
+            if (p->failed != 0) { return 0; }
+            /* base is `base->field`; split it into (base, field). */
+            byte* field = 0;
+            ast::Expr* b = 0;
+            match (*base) {
+                ast::Expr::Member(bb, ff) => { b = bb; field = ff; }
+                _ => { }
+            }
+            return ast::new_member_assign(p->a, b, field, value);
+        }
+    }
+
     if (p_kw(p, "var") != 0) {
         p_advance(p);
         lx::Token name = p_expect(p, lx::TokenKind::IDENT, "expected variable name");
@@ -387,11 +425,12 @@ ast::Stmt* parse_stmt(Parser* p) {
 /* Fixed capacities for arena-allocated arrays (Vatric has no vectors here). */
 u64 param_cap() { return 16; }
 u64 call_arg_cap() { return 16; }
+u64 field_cap() { return 32; }   /* max fields per struct (generous fixed cap) */
 u64 param_sz() { return 16; }   /* ast::Param = byte* + byte* */
 u64 body_cap() { return 64; }
 u64 ptr_sz() { return 8; }      /* one ast::Stmt* slot */
 u64 funcdecl_sz() { return 48; }/* ast::FuncDecl = 5 words */
-u64 program_sz() { return 16; } /* ast::Program = 2 words */
+u64 program_sz() { return 32; } /* ast::Program = funcs + nfuncs + structs + nstructs */
 
 /* func IDENT '(' params? ')' '{' stmt* '}'  (params: `type name` comma-list) */
 ast::FuncDecl* parse_func(Parser* p) {
@@ -448,24 +487,64 @@ ast::FuncDecl* parse_func(Parser* p) {
     return fd;
 }
 
+/* struct Name { type field; ... } -- field types are parsed and skipped; the
+ * code generator computes offsets from declaration order (all fields are
+ * ptr_size() = 8 bytes in the current subset). */
+ast::StructDef* parse_struct(Parser* p) {
+    if (p->failed != 0) { return 0; }
+    p_advance(p); /* 'struct' */
+    lx::Token name = p_expect(p, lx::TokenKind::IDENT, "expected struct name");
+    p_expect(p, lx::TokenKind::LBRACE, "expected '{' to open struct body");
+    if (p->failed != 0) { return 0; }
+    ast::FieldDef* fields = ast::new_field_array(p->a, field_cap());
+    u64 nfields = 0;
+    while (p_check(p, lx::TokenKind::RBRACE) == 0 &&
+           p_check(p, lx::TokenKind::EOF) == 0) {
+        /* type: IDENT optionally followed by '*' (pointer type) */
+        p_expect(p, lx::TokenKind::IDENT, "expected field type");
+        if (p_check(p, lx::TokenKind::STAR) != 0) { p_advance(p); }
+        lx::Token fname = p_expect(p, lx::TokenKind::IDENT, "expected field name");
+        p_expect(p, lx::TokenKind::SEMI, "expected ';' after field");
+        if (p->failed != 0) { return 0; }
+        if (nfields < field_cap()) {
+            fields[nfields].name = fname.value;
+            fields[nfields].ty = 0; /* type name unused for layout */
+            nfields = nfields + 1;
+        }
+    }
+    p_expect(p, lx::TokenKind::RBRACE, "expected '}' to close struct body");
+    if (p->failed != 0) { return 0; }
+    return ast::new_struct_def(p->a, name.value, fields, nfields);
+}
+
 /* program: a sequence of function declarations. */
 ast::Program* parse_program(Parser* p) {
-    /* A function needs at least 3 tokens ("func name"), so the token count is
-     * a safe upper bound on the number of functions; size the array from it
+    /* A function or struct needs at least 3 tokens, so the token count is a
+     * safe upper bound on the number of declarations; size the arrays from it
      * rather than a fixed capacity so large inputs cannot overflow. */
     ast::FuncDecl** funcs = mem::arena_alloc(p->a, p->toks->length * ptr_sz());
     u64 n = 0;
+    ast::StructDef** structs = ast::new_struct_array(p->a, p->toks->length);
+    u64 nstructs = 0;
     while (p_check(p, lx::TokenKind::EOF) == 0) {
         u64 pos_before = p->pos;
-        ast::FuncDecl* fd = parse_func(p);
-        if (fd != 0) {
-            funcs[n] = fd;
-            n = n + 1;
-            continue;
+        if (p_kw(p, "struct") != 0) {
+            ast::StructDef* sd = parse_struct(p);
+            if (sd != 0) {
+                structs[nstructs] = sd;
+                nstructs = nstructs + 1;
+                continue;
+            }
+        } else {
+            ast::FuncDecl* fd = parse_func(p);
+            if (fd != 0) {
+                funcs[n] = fd;
+                n = n + 1;
+                continue;
+            }
         }
         /* Recover from a declaration we could not parse. If recovery made no
-         * progress (e.g. an unsupported top-level construct such as `struct`,
-         * `enum` or `extern`), force-advance so the loop cannot spin. */
+         * progress, force-advance so the loop cannot spin. */
         p_synchronize(p);
         if (p->pos == pos_before) { p_advance(p); }
         if (p_check(p, lx::TokenKind::EOF) != 0) { break; }
@@ -473,5 +552,7 @@ ast::Program* parse_program(Parser* p) {
     ast::Program* prog = mem::arena_alloc(p->a, program_sz());
     prog->funcs = funcs;
     prog->nfuncs = n;
+    prog->structs = structs;
+    prog->nstructs = nstructs;
     return prog;
 }
