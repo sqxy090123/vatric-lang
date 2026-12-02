@@ -88,6 +88,41 @@ struct Program {
     u64 nfuncs;
     StructDef** structs;
     u64 nstructs;
+    EnumDef** enums;
+    u64 nenums;
+}
+
+/* An enum variant: `Name(payload_ty1, payload_ty2, ...)`. The payload is a
+ * list of type names; binding names are supplied by match arms. */
+struct Variant {
+    byte* name;
+    byte** payload_tys;
+    u64 npayloads;
+}
+
+/* An enum definition: `enum Name { Variant(...), ... }`. Lowered to a C struct
+ * with an i32 tag plus a union of per-variant payload structs. */
+struct EnumDef {
+    byte* name;
+    Variant* variants;
+    u64 nvariants;
+}
+
+/* One match arm: `Module::Enum::Variant(b1, b2) => { body }`. Binds the
+ * variant's payloads to b1, b2, ... within the body. */
+struct MatchArm {
+    byte* variant_name;
+    byte** bindings;
+    u64 nbindings;
+    Stmt** body;
+    u64 nbody;
+}
+
+/* A match statement: `match (expr) { arm, arm, ... }`. */
+struct MatchStmt {
+    Expr* expr;
+    MatchArm** arms;
+    u64 nargs;
 }
 
 /* Fixed arena stride for one AST node (Expr / Stmt). The largest variant
@@ -202,6 +237,51 @@ StructDef* new_struct_def(mem::Arena* a, byte* name, FieldDef* fields, u64 nfiel
 
 StructDef** new_struct_array(mem::Arena* a, u64 cap) {
     return mem::arena_alloc(a, cap * 8);
+}
+
+/* ---- enum / match helpers ---- */
+u64 variant_sz() { return 24; }    /* Variant = byte* + byte** + u64 */
+u64 enumdef_sz() { return 24; }    /* EnumDef = byte* + Variant* + u64 */
+u64 matcharm_sz() { return 40; }   /* MatchArm = byte* + byte** + u64 + Stmt** + u64 */
+u64 matchstmt_sz() { return 16; }  /* MatchStmt = Expr* + MatchArm* + u64 */
+
+Variant* new_variant_array(mem::Arena* a, u64 cap) {
+    return mem::arena_alloc(a, cap * variant_sz());
+}
+
+EnumDef* new_enum_def(mem::Arena* a, byte* name, Variant* variants, u64 nvariants) {
+    EnumDef* ed = mem::arena_alloc(a, enumdef_sz());
+    ed->name = name;
+    ed->variants = variants;
+    ed->nvariants = nvariants;
+    return ed;
+}
+
+EnumDef** new_enum_array(mem::Arena* a, u64 cap) {
+    return mem::arena_alloc(a, cap * 8);
+}
+
+MatchArm** new_match_arm_array(mem::Arena* a, u64 cap) {
+    return mem::arena_alloc(a, cap * 8);
+}
+
+MatchArm* new_match_arm(mem::Arena* a, byte* variant_name, byte** bindings,
+                        u64 nbindings, Stmt** body, u64 nbody) {
+    MatchArm* ma = mem::arena_alloc(a, matcharm_sz());
+    ma->variant_name = variant_name;
+    ma->bindings = bindings;
+    ma->nbindings = nbindings;
+    ma->body = body;
+    ma->nbody = nbody;
+    return ma;
+}
+
+MatchStmt* new_match_stmt(mem::Arena* a, Expr* expr, MatchArm** arms, u64 nargs) {
+    MatchStmt* ms = mem::arena_alloc(a, matchstmt_sz());
+    ms->expr = expr;
+    ms->arms = arms;
+    ms->nargs = nargs;
+    return ms;
 }
 
 /* `*target = value` -- store through a pointer. */

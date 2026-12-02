@@ -345,6 +345,56 @@ ast::Stmt* parse_while(Parser* p) {
     return ast::new_while(p->a, cond, body, nbody);
 }
 
+/* match (expr) { Module::Enum::Variant(b1, b2) => { body } ... }
+ * The variant name is the last IDENT segment before the binding list. */
+ast::Stmt* parse_match_stmt(Parser* p) {
+    p_advance(p); /* 'match' */
+    p_expect(p, lx::TokenKind::LPAREN, "expected '(' after 'match'");
+    ast::Expr* expr = parse_expr(p);
+    p_expect(p, lx::TokenKind::RPAREN, "expected ')' after match expression");
+    p_expect(p, lx::TokenKind::LBRACE, "expected '{' to open match body");
+    if (p->failed != 0) { return 0; }
+    ast::MatchArm** arms = ast::new_match_arm_array(p->a, body_cap());
+    u64 nargs = 0;
+    while (p_check(p, lx::TokenKind::RBRACE) == 0 &&
+           p_check(p, lx::TokenKind::EOF) == 0) {
+        /* pattern: IDENT (SCOPE IDENT)* -- last segment is the variant name */
+        lx::Token seg = p_expect(p, lx::TokenKind::IDENT, "expected pattern");
+        byte* vname = seg.value;
+        while (p_check(p, lx::TokenKind::SCOPE) != 0) {
+            p_advance(p); /* '::' */
+            seg = p_expect(p, lx::TokenKind::IDENT, "expected name after '::'");
+            vname = seg.value;
+        }
+        /* optional binding list: (b1, b2, ...) */
+        byte** bindings = mem::arena_alloc(p->a, call_arg_cap() * 8);
+        u64 nbind = 0;
+        if (p_match(p, lx::TokenKind::LPAREN) != 0) {
+            while (p_check(p, lx::TokenKind::RPAREN) == 0) {
+                lx::Token b = p_expect(p, lx::TokenKind::IDENT, "expected binding name");
+                if (nbind < call_arg_cap()) { bindings[nbind] = b.value; nbind = nbind + 1; }
+                if (p_match(p, lx::TokenKind::COMMA) != 0) { continue; }
+                break;
+            }
+            p_expect(p, lx::TokenKind::RPAREN, "expected ')' after bindings");
+        }
+        /* '=>' is '=' followed by '>' */
+        p_expect(p, lx::TokenKind::EQUAL, "expected '=>' in match arm");
+        p_expect(p, lx::TokenKind::GT, "expected '>' after '=' in match arm");
+        if (p->failed != 0) { return 0; }
+        u64 nbody = 0;
+        ast::Stmt** body = parse_block(p, &nbody);
+        if (p->failed != 0) { return 0; }
+        if (nargs < body_cap()) {
+            arms[nargs] = ast::new_match_arm(p->a, vname, bindings, nbind, body, nbody);
+            nargs = nargs + 1;
+        }
+    }
+    p_expect(p, lx::TokenKind::RBRACE, "expected '}' to close match body");
+    if (p->failed != 0) { return 0; }
+    return ast::new_match_stmt(p->a, expr, arms, nargs);
+}
+
 ast::Stmt* parse_stmt(Parser* p) {
     if (p->failed != 0) { return 0; }
     lx::Token t = p_peek(p);
@@ -406,6 +456,7 @@ ast::Stmt* parse_stmt(Parser* p) {
 
     if (p_kw(p, "if") != 0) { return parse_if(p); }
     if (p_kw(p, "while") != 0) { return parse_while(p); }
+    if (p_kw(p, "match") != 0) { return parse_match_stmt(p); }
     if (p_kw(p, "break") != 0) {
         p_advance(p);
         p_expect(p, lx::TokenKind::SEMI, "expected ';' after 'break'");
@@ -502,7 +553,7 @@ u64 param_sz() { return 16; }   /* ast::Param = byte* + byte* */
 u64 body_cap() { return 64; }
 u64 ptr_sz() { return 8; }      /* one ast::Stmt* slot */
 u64 funcdecl_sz() { return 48; }/* ast::FuncDecl = 5 words */
-u64 program_sz() { return 32; } /* ast::Program = funcs + nfuncs + structs + nstructs */
+u64 program_sz() { return 48; } /* ast::Program = funcs+nfuncs+structs+nstructs+enums+nenums */
 
 /* func IDENT '(' params? ')' '{' stmt* '}'  (params: `type name` comma-list) */
 /* Shared tail of both function forms: `( params ) { body }` -> FuncDecl.
@@ -615,6 +666,51 @@ ast::StructDef* parse_struct(Parser* p) {
     return ast::new_struct_def(p->a, name.value, fields, nfields);
 }
 
+/* enum Name { Variant(ty, ...), ... } -- each variant has a name and an
+ * optional parenthesized list of payload type names. */
+ast::EnumDef* parse_enum(Parser* p) {
+    if (p->failed != 0) { return 0; }
+    p_advance(p); /* 'enum' */
+    lx::Token name = p_expect(p, lx::TokenKind::IDENT, "expected enum name");
+    p_expect(p, lx::TokenKind::LBRACE, "expected '{' to open enum body");
+    if (p->failed != 0) { return 0; }
+    ast::Variant* variants = ast::new_variant_array(p->a, field_cap());
+    u64 nvariants = 0;
+    while (p_check(p, lx::TokenKind::RBRACE) == 0 &&
+           p_check(p, lx::TokenKind::EOF) == 0) {
+        lx::Token vname = p_expect(p, lx::TokenKind::IDENT, "expected variant name");
+        if (p->failed != 0) { return 0; }
+        byte** ptys = ast::new_expr_array(p->a, call_arg_cap()); /* reuse Expr* array as byte** */
+        u64 np = 0;
+        if (p_match(p, lx::TokenKind::LPAREN) != 0) {
+            while (p_check(p, lx::TokenKind::RPAREN) == 0) {
+                lx::Token pty = p_expect(p, lx::TokenKind::IDENT, "expected payload type");
+                u8 pty_ptr = 0;
+                if (p_check(p, lx::TokenKind::STAR) != 0) { p_advance(p); pty_ptr = 1; }
+                if (np < call_arg_cap()) {
+                    ptys[np] = ast::make_type_name(p->a, pty.value, pty_ptr);
+                    np = np + 1;
+                }
+                if (p_match(p, lx::TokenKind::COMMA) != 0) { continue; }
+                break;
+            }
+            p_expect(p, lx::TokenKind::RPAREN, "expected ')' after variant payload");
+        }
+        if (p->failed != 0) { return 0; }
+        if (nvariants < field_cap()) {
+            variants[nvariants].name = vname.value;
+            variants[nvariants].payload_tys = ptys;
+            variants[nvariants].npayloads = np;
+            nvariants = nvariants + 1;
+        }
+        if (p_match(p, lx::TokenKind::COMMA) != 0) { continue; }
+        break;
+    }
+    p_expect(p, lx::TokenKind::RBRACE, "expected '}' to close enum body");
+    if (p->failed != 0) { return 0; }
+    return ast::new_enum_def(p->a, name.value, variants, nvariants);
+}
+
 /* program: a sequence of function declarations. */
 ast::Program* parse_program(Parser* p) {
     /* A function or struct needs at least 3 tokens, so the token count is a
@@ -624,6 +720,8 @@ ast::Program* parse_program(Parser* p) {
     u64 n = 0;
     ast::StructDef** structs = ast::new_struct_array(p->a, p->toks->length);
     u64 nstructs = 0;
+    ast::EnumDef** enums = ast::new_enum_array(p->a, p->toks->length);
+    u64 nenums = 0;
     while (p_check(p, lx::TokenKind::EOF) == 0) {
         u64 pos_before = p->pos;
         if (p_kw(p, "struct") != 0) {
@@ -634,7 +732,15 @@ ast::Program* parse_program(Parser* p) {
                 continue;
             }
         } else {
-            if (p_kw(p, "func") != 0) {
+            if (p_kw(p, "enum") != 0) {
+                ast::EnumDef* ed = parse_enum(p);
+                if (ed != 0) {
+                    enums[nenums] = ed;
+                    nenums = nenums + 1;
+                    continue;
+                }
+            } else {
+                if (p_kw(p, "func") != 0) {
                 ast::FuncDecl* fd = parse_func(p);
                 if (fd != 0) {
                     funcs[n] = fd;
@@ -669,6 +775,7 @@ ast::Program* parse_program(Parser* p) {
                 }
             }
         }
+        }
         /* Recover from a declaration we could not parse. If recovery made no
          * progress, force-advance so the loop cannot spin. */
         p_synchronize(p);
@@ -680,5 +787,7 @@ ast::Program* parse_program(Parser* p) {
     prog->nfuncs = n;
     prog->structs = structs;
     prog->nstructs = nstructs;
+    prog->enums = enums;
+    prog->nenums = nenums;
     return prog;
 }
