@@ -141,19 +141,19 @@ u8 digit_char_i(i64 d) {
 
 /* Map a Vatric type name to its C equivalent. Handles pointer types by
  * mapping the base and re-appending '*'. */
-void out_ctype(Out* o, byte* ty) {
+void out_ctype(CEmitCtx* cx, Out* o, byte* ty) {
     u64 n = 0;
     while (ty[n] != 0) { n = n + 1; }
     if (n > 0 && ty[n - 1] == '*') {
-        out_ctype_base(o, ty, n - 1);
+        out_ctype_base(cx, o, ty, n - 1);
         out_ch(o, '*');
         return;
     }
-    out_ctype_base(o, ty, n);
+    out_ctype_base(cx, o, ty, n);
 }
 
 /* Emit the C type for a non-pointer type name of length n. */
-void out_ctype_base(Out* o, byte* ty, u64 n) {
+void out_ctype_base(CEmitCtx* cx, Out* o, byte* ty, u64 n) {
     if (n == 0) { out_str(o, "int64_t"); return; }  /* inferred/empty -> int64_t */
     if (n == 3 && ty[0] == 'i' && ty[1] == '6' && ty[2] == '4') { out_str(o, "int64_t"); return; }
     if (n == 3 && ty[0] == 'u' && ty[1] == '6' && ty[2] == '4') { out_str(o, "uint64_t"); return; }
@@ -161,7 +161,13 @@ void out_ctype_base(Out* o, byte* ty, u64 n) {
     if (n == 2 && ty[0] == 'u' && ty[1] == '8') { out_str(o, "uint8_t"); return; }
     if (n == 3 && ty[0] == 'i' && ty[1] == '3' && ty[2] == '2') { out_str(o, "int32_t"); return; }
     if (n == 4 && ty[0] == 'v' && ty[1] == 'o' && ty[2] == 'i' && ty[3] == 'd') { out_str(o, "void"); return; }
-    /* struct name: C needs the 'struct' keyword */
+    /* A payload-less enum lowers to a plain C enum: emit the bare name. A
+     * payload enum (or struct) needs the 'struct' keyword. */
+    if (cx != 0 && cectx_is_simple(cx, ty) != 0) {
+        u64 i = 0;
+        while (i < n) { out_ch(o, ty[i]); i = i + 1; }
+        return;
+    }
     out_str(o, "struct ");
     u64 i = 0;
     while (i < n) { out_ch(o, ty[i]); i = i + 1; }
@@ -200,6 +206,24 @@ void out_binsym(Out* o, ast::BinOp op) {
 struct CEmitCtx {
     ast::EnumDef** enums;
     u64 nenums;
+}
+
+/* Is `name` a payload-less enum (lowered to a plain C enum)? */
+u8 cectx_is_simple(CEmitCtx* cx, byte* name) {
+    u64 i = 0;
+    while (i < cx->nenums) {
+        ast::EnumDef* ed = cx->enums[i];
+        if (streq_eq(ed->name, name) != 0) {
+            u64 v = 0;
+            while (v < ed->nvariants) {
+                if (ed->variants[v].npayloads > 0) { return 0; }
+                v = v + 1;
+            }
+            return 1;
+        }
+        i = i + 1;
+    }
+    return 0;
 }
 
 /* Resolve the tag (declaration-order index) of a variant within an enum. */
@@ -284,11 +308,19 @@ void emit_c_expr(CEmitCtx* cx, Out* o, ast::Expr* e) {
             if ((op == ast::BinOp::OP_EQ || op == ast::BinOp::OP_NE) &&
                 (lhs_ctor != 0 || rhs_ctor != 0)) {
                 u64 tag = cectx_tag(cx, ctor_name, ctor_var);
+                u8 simple = cectx_is_simple(cx, ctor_name);
+                if (simple != 0) {
+                    /* Simple enum: compare the C enum values directly. */
+                    emit_c_expr(cx, o, lhs);
+                    out_binsym(o, op);
+                    emit_c_expr(cx, o, rhs);
+                } else {
                 if (lhs_ctor != 0) { out_u64(o, tag); }
                 else { out_str(o, "("); emit_c_expr(cx, o, lhs); out_str(o, ").tag"); }
                 out_binsym(o, op);
                 if (rhs_ctor != 0) { out_u64(o, tag); }
                 else { out_str(o, "("); emit_c_expr(cx, o, rhs); out_str(o, ").tag"); }
+                }
             } else {
                 out_str(o, "(");
                 emit_c_expr(cx, o, lhs);
@@ -329,7 +361,11 @@ void emit_c_expr(CEmitCtx* cx, Out* o, ast::Expr* e) {
             out_str(o, "]");
         }
         ast::Expr::EnumConstruct(ename, vname, args, nargs) => {
-            /* (struct EnumName){ .tag = TAG, .payload.Variant._0 = arg0, ... } */
+            /* A payload-less enum's variant is a plain C enum constant: emit its
+             * name. A payload enum lowers to a tagged-struct literal. */
+            if (cectx_is_simple(cx, ename) != 0) {
+                out_str(o, vname);
+            } else {
             u64 tag = cectx_tag(cx, ename, vname);
             out_str(o, "(struct ");
             out_str(o, ename);
@@ -348,6 +384,7 @@ void emit_c_expr(CEmitCtx* cx, Out* o, ast::Expr* e) {
                 i = i + 1;
             }
             out_str(o, " } }");
+            }
         }
         _ => { }
     }
@@ -373,7 +410,7 @@ void emit_c_stmt(CEmitCtx* cx, Out* o, ast::Stmt* s, u64 ind) {
                     _ => { out_str(o, "int64_t"); }
                 }
             } else {
-                out_ctype(o, ty);
+                out_ctype(cx, o, ty);
             }
             out_str(o, " ");
             out_str(o, name);
@@ -475,7 +512,7 @@ void emit_c_stmt(CEmitCtx* cx, Out* o, ast::Stmt* s, u64 ind) {
                 u64 b = 0;
                 while (b < arm->nbindings && vr != 0 && b < vr->npayloads) {
                     out_str(o, "        ");
-                    out_ctype(o, vr->payload_tys[b]);
+                    out_ctype(cx, o, vr->payload_tys[b]);
                     out_str(o, " ");
                     out_str(o, arm->bindings[b]);
                     out_str(o, " = (");
@@ -506,14 +543,14 @@ void emit_c_func(CEmitCtx* cx, Out* o, ast::FuncDecl* fd) {
     if (streq_eq(fd->name, "main") != 0) {
         out_str(o, "int main(void) {\n");
     } else {
-        out_ctype(o, fd->ret);
+        out_ctype(cx, o, fd->ret);
         out_str(o, " ");
         out_str(o, fd->name);
         out_str(o, "(");
         u64 pi = 0;
         while (pi < fd->nparams) {
             if (pi > 0) { out_str(o, ", "); }
-            out_ctype(o, fd->params[pi].ty);
+            out_ctype(cx, o, fd->params[pi].ty);
             out_str(o, " ");
             out_str(o, fd->params[pi].name);
             pi = pi + 1;
@@ -529,11 +566,14 @@ void emit_c_func(CEmitCtx* cx, Out* o, ast::FuncDecl* fd) {
 void emit_c_program(Out* o, ast::Program* prog) {
     out_str(o, "#include <stdint.h>\n");
     out_str(o, "#include <stdlib.h>\n\n");
+    CEmitCtx cx;
+    cx.enums = prog->enums;
+    cx.nenums = prog->nenums;
     u64 i = 0;
     /* Enums are emitted before structs: a struct field may reference an enum
      * type (e.g. `TokenKind kind`), so the enum definitions must come first. */
     while (i < prog->nenums) {
-        emit_c_enum(o, prog->enums[i]);
+        emit_c_enum(&cx, o, prog->enums[i]);
         i = i + 1;
     }
     out_str(o, "\n");
@@ -546,7 +586,7 @@ void emit_c_program(Out* o, ast::Program* prog) {
         u64 f = 0;
         while (f < sd->nfields) {
             out_str(o, "    ");
-            out_ctype(o, sd->fields[f].ty);
+            out_ctype(&cx, o, sd->fields[f].ty);
             out_str(o, " ");
             out_str(o, sd->fields[f].name);
             out_str(o, ";\n");
@@ -556,9 +596,6 @@ void emit_c_program(Out* o, ast::Program* prog) {
         i = i + 1;
     }
     out_str(o, "\n");
-    CEmitCtx cx;
-    cx.enums = prog->enums;
-    cx.nenums = prog->nenums;
     i = 0;
     while (i < prog->nfuncs) {
         emit_c_func(&cx, o, prog->funcs[i]);
@@ -570,19 +607,43 @@ void emit_c_program(Out* o, ast::Program* prog) {
  * payload; };`. Each variant becomes a member struct in the union whose fields
  * are the payload types named _0, _1, ... (binding names come from match
  * arms). The tag value of variant k is k (declaration order). */
-void emit_c_enum(Out* o, ast::EnumDef* ed) {
+void emit_c_enum(CEmitCtx* cx, Out* o, ast::EnumDef* ed) {
+    /* A payload-less enum (every variant has no fields, e.g. TokenKind, BinOp)
+     * lowers to a plain C enum so `==` / `!=` compare integers directly. A
+     * payload enum lowers to a tagged struct. */
+    u8 has_payload = 0;
+    u64 v = 0;
+    while (v < ed->nvariants) {
+        if (ed->variants[v].npayloads > 0) { has_payload = 1; }
+        v = v + 1;
+    }
+    if (has_payload == 0) {
+        out_str(o, "typedef enum {\n");
+        v = 0;
+        while (v < ed->nvariants) {
+            out_str(o, "    ");
+            out_str(o, ed->variants[v].name);
+            if (v + 1 < ed->nvariants) { out_str(o, ","); }
+            out_str(o, "\n");
+            v = v + 1;
+        }
+        out_str(o, "} ");
+        out_str(o, ed->name);
+        out_str(o, ";\n\n");
+        return;
+    }
     out_str(o, "struct ");
     out_str(o, ed->name);
     out_str(o, " {\n");
     out_str(o, "    int32_t tag;\n");
     out_str(o, "    union {\n");
-    u64 v = 0;
+    v = 0;
     while (v < ed->nvariants) {
         ast::Variant* vr = &ed->variants[v];
         out_str(o, "        struct { ");
         u64 p = 0;
         while (p < vr->npayloads) {
-            out_ctype(o, vr->payload_tys[p]);
+            out_ctype(cx, o, vr->payload_tys[p]);
             out_str(o, " _");
             out_u64(o, p);
             out_str(o, "; ");

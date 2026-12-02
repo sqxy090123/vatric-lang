@@ -624,7 +624,7 @@ ast::FuncDecl* parse_func_tail(Parser* p, byte* name, byte* ret) {
         while (true) {
             lx::Token ty = p_expect(p, lx::TokenKind::IDENT, "expected parameter type");
             u8 ty_ptr = 0;
-            if (p_check(p, lx::TokenKind::STAR) != 0) { p_advance(p); ty_ptr = 1; }
+            while (p_check(p, lx::TokenKind::STAR) != 0) { p_advance(p); ty_ptr = 1; }
             lx::Token pn = p_expect(p, lx::TokenKind::IDENT, "expected parameter name");
             if (p->failed != 0) { return 0; }
             params[nparams].name = pn.value;
