@@ -1,0 +1,29 @@
+/* rand_struct_enum: struct + payload enum + match + field access. LLVM-only. */
+enum Shape {
+    Circle(i64),
+    Rect(i64, i64),
+    Point
+}
+struct Holder {
+    public i64 tag;
+    public i64 val;
+}
+i64 area(Shape s) {
+    match (s) {
+        Shape::Circle(r) => { return 3 * r * r; }
+        Shape::Rect(w, h) => { return w * h; }
+        Shape::Point => { return 0; }
+        _ => { return 1; }
+    }
+}
+i64 main() {
+    var a = area(Shape::Circle(2));
+    var b = area(Shape::Rect(3, 4));
+    var c = area(Shape::Point);
+    Holder h;
+    h.tag = 65;
+    h.val = 7;
+    var total = a + b + c + h.val;
+    if (h.tag == 65) { return total + 1; }
+    return total;
+}

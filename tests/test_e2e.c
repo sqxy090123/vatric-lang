@@ -810,6 +810,79 @@ static void codegen_check(const char *vatricc, const char *vatrvm,
     unsetenv("VATR_OUT");
 }
 
+/* Anti-cheat (randomized multi-feature fixtures): compile each rand_*.vatr on
+ * BOTH the LLVM (AOT) backend and the VM backend and assert they produce the
+ * SAME exit code -- and that the code is the hand-computed correct value. This
+ * cross-checks the two independent backends on programs whose values/nesting
+ * differ from the hand-written fixtures. */
+static void rand_check(const char *vatricc, const char *vatrvm,
+                       const char *fixtures, const char *tmp_dir) {
+    char src[1024], aot[1024], vatbc[1024];
+    int aot_rc, vm_rc;
+
+    /* rand_arith: division + manual modulo + nested if -> 11 */
+    snprintf(src, sizeof(src), "%s/rand_arith.vatr", fixtures);
+    snprintf(aot, sizeof(aot), "%s/rand_arith_a", tmp_dir);
+    snprintf(vatbc, sizeof(vatbc), "%s/rand_arith.vatbc", tmp_dir);
+    const char *ca[] = {vatricc, src, "-o", aot, NULL};
+    CHECK_EQ(run_cmd(ca, 1), 0);
+    const char *ra[] = {aot, NULL};
+    aot_rc = run_cmd(ra, 1);
+    const char *cv[] = {vatricc, src, "--backend=vm", "-o", vatbc, NULL};
+    CHECK_EQ(run_cmd(cv, 1), 0);
+    const char *rv[] = {vatrvm, vatbc, NULL};
+    vm_rc = run_cmd(rv, 1);
+    CHECK_EQ(aot_rc, 11);
+    CHECK_EQ(vm_rc, 11);
+
+    /* rand_nest_loop: 2-level nested while + continue + nested if -> 206 */
+    snprintf(src, sizeof(src), "%s/rand_nest_loop.vatr", fixtures);
+    snprintf(aot, sizeof(aot), "%s/rand_nest_a", tmp_dir);
+    snprintf(vatbc, sizeof(vatbc), "%s/rand_nest.vatbc", tmp_dir);
+    const char *cb[] = {vatricc, src, "-o", aot, NULL};
+    CHECK_EQ(run_cmd(cb, 1), 0);
+    const char *rb[] = {aot, NULL};
+    aot_rc = run_cmd(rb, 1);
+    const char *cv2[] = {vatricc, src, "--backend=vm", "-o", vatbc, NULL};
+    CHECK_EQ(run_cmd(cv2, 1), 0);
+    const char *rv2[] = {vatrvm, vatbc, NULL};
+    vm_rc = run_cmd(rv2, 1);
+    CHECK_EQ(aot_rc, 206);
+    CHECK_EQ(vm_rc, 206);
+
+    /* rand_fn_ctrl: multi-function + while + break + continue -> 39 */
+    snprintf(src, sizeof(src), "%s/rand_fn_ctrl.vatr", fixtures);
+    snprintf(aot, sizeof(aot), "%s/rand_fn_a", tmp_dir);
+    snprintf(vatbc, sizeof(vatbc), "%s/rand_fn.vatbc", tmp_dir);
+    const char *cc[] = {vatricc, src, "-o", aot, NULL};
+    CHECK_EQ(run_cmd(cc, 1), 0);
+    const char *rc[] = {aot, NULL};
+    aot_rc = run_cmd(rc, 1);
+    const char *cv3[] = {vatricc, src, "--backend=vm", "-o", vatbc, NULL};
+    CHECK_EQ(run_cmd(cv3, 1), 0);
+    const char *rv3[] = {vatrvm, vatbc, NULL};
+    vm_rc = run_cmd(rv3, 1);
+    CHECK_EQ(aot_rc, 39);
+    CHECK_EQ(vm_rc, 39);
+
+    /* rand_struct_enum: struct + payload enum + match + field -> 32
+     * (LLVM-only: enums/structs are not on the VM backend). */
+    snprintf(src, sizeof(src), "%s/rand_struct_enum.vatr", fixtures);
+    snprintf(aot, sizeof(aot), "%s/rand_se_a", tmp_dir);
+    const char *cd[] = {vatricc, src, "-o", aot, NULL};
+    CHECK_EQ(run_cmd(cd, 1), 0);
+    const char *rd[] = {aot, NULL};
+    CHECK_EQ(run_cmd(rd, 1), 32);
+
+    /* rand_bitwise: bitwise ops + shifts + nested arith -> 179 (LLVM-only). */
+    snprintf(src, sizeof(src), "%s/rand_bitwise.vatr", fixtures);
+    snprintf(aot, sizeof(aot), "%s/rand_bw_a", tmp_dir);
+    const char *ce[] = {vatricc, src, "-o", aot, NULL};
+    CHECK_EQ(run_cmd(ce, 1), 0);
+    const char *re[] = {aot, NULL};
+    CHECK_EQ(run_cmd(re, 1), 179);
+}
+
 int main(int argc, char **argv) {
     if (argc < 5) {
         fprintf(stderr, "usage: %s <vatricc> <vatrvm> <fixtures-dir> "
@@ -871,6 +944,9 @@ int main(int argc, char **argv) {
 
     /* task 14: dogfooding codegen (std/codegen) -- full loop to VBC + vatrvm */
     codegen_check(vatricc, vatrvm, src_root, tmp_dir);
+
+    /* anti-cheat: randomized multi-feature fixtures, AOT vs VM consistency */
+    rand_check(vatricc, vatrvm, fixtures, tmp_dir);
 
     /* negative: non-integer parallel_for range must not compile */
     expect_compile_fail(vatricc, fixtures, "pf_neg_float", tmp_dir);

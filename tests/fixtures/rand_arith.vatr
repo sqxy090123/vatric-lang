@@ -1,0 +1,13 @@
+/* Anti-cheat (randomized): division + manual modulo + nested if.
+ * Different values/structure from arith.vatr. VM-safe (arith + compare). */
+i32 main() {
+    var a = 23;
+    var b = 7;
+    var q = a / b;         /* 3 */
+    var r = a - q * b;     /* 2 */
+    var sum = q * 10 + r;  /* 32 */
+    if (sum == 32) {
+        if (r < q) { return 11; }
+    }
+    return 0;
+}

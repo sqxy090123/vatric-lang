@@ -1,0 +1,15 @@
+/* Anti-cheat (randomized): multi-function calls + while + break + continue.
+ * Different functions/values from spawn_sync.vatr. VM-safe. */
+i32 add(i32 a, i32 b) { return a + b; }
+i32 mul(i32 a, i32 b) { return a * b; }
+i32 main() {
+    var sum = 0;
+    var i = 0;
+    while (i < 8) {
+        if (i == 6) { break; }
+        if (i == 2) { i = i + 1; continue; }
+        sum = add(sum, mul(i, 3));
+        i = i + 1;
+    }
+    return sum;   /* 39 */
+}

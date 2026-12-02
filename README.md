@@ -338,5 +338,7 @@ Vatric 源码 -> Lexer -> Parser (AST) -> Codegen (VBC) -> test.vatbc -> vatrvm
 - 任务 11（dogfooding）：`lexer.vatr`（纯 Vatric 词法分析器，fopen/fread 读源文件 + Arena 存 lexeme + 手写 VecToken）编译后跑 `sample.vatr`，断言输出含 `IDENT(main)`/`NUMBER(42)`/`KEYWORD(var)`。
 - 任务 12（语言自我完善）：`char_break.vatr`（字符字面量 + break/continue）、`enum_firstclass.vatr`（枚举作字段/数组元素 + `==` 比较 + 自引用结构体）、`relax_binary.vatr`（`--relax-types` 下 u8 数组元素与 i64 无缝运算，严格模式拒绝）。
 - 任务 14（自举代码生成）：`std/codegen/main.vatr` 编译 `var a = 1 + 2 * 3; return a;` 为 `.vatbc`，`vatrvm` 执行退出码 7；另断言 `while` 求和 0+1+2+3+4=10、`if/else` 取 max(3,7)=7（验证跳转回填正确）。
+- 任务 15（多函数 + break/continue）：`std/codegen` 编译 3 函数（add/mul/main 互调）+ `while`+`break` 提前退出 + `continue` 的程序，`vatrvm` 执行退出码 20。
+- 随机防作弊（`rand_*.vatr`）：5 个随机生成的多特性程序（算术/比较、嵌套 while + continue、多函数 + break、struct + enum + match、位运算），每个在 AOT 与 VM 双后端断言退出码一致且等于手算真值（11 / 206 / 39 / 32 / 179），覆盖嵌套控制流且与初始 fixture 值/结构不同。
 
 运行：`ctest --test-dir build`

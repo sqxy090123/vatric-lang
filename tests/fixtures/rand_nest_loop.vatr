@@ -1,0 +1,18 @@
+/* Anti-cheat (randomized): 2-level nested while + continue + nested if.
+ * Distinct nesting shape from flow.vatr. VM-safe. */
+i32 main() {
+    var total = 0;
+    var i = 0;
+    var j = 0;
+    while (i < 4) {
+        j = 0;
+        while (j < 3) {
+            if (j == 2) { j = j + 1; continue; }
+            if (i == 3) { total = total + 100; }
+            total = total + i * j;
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return total;   /* 206 */
+}

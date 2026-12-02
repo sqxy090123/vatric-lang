@@ -698,10 +698,10 @@ static void emit_stmt(VbcCtx *c, Buf *code, const VatrNode *s) {
         /* Patch break sites to jump here (end of loop), continue to top. */
         for (size_t i = saved_brk_n; i < c->brk_n; i++)
             buf_patch_s32(code, c->brk_sites[i],
-                          (int32_t)(code->len - (c->brk_sites[i] + 4)));
+                          (int32_t)(code->len - (c->brk_sites[i] + 3)));
         for (size_t i = saved_cont_n; i < c->cont_n; i++)
             buf_patch_s32(code, c->cont_sites[i],
-                          (int32_t)(top - (c->cont_sites[i] + 4)));
+                          (int32_t)(top - (c->cont_sites[i] + 3)));
         c->brk_n = saved_brk_n;
         c->cont_n = saved_cont_n;
         break;
@@ -759,10 +759,10 @@ static void emit_stmt(VbcCtx *c, Buf *code, const VatrNode *s) {
         /* Patch break sites to end of loop, continue to the step block. */
         for (size_t i = saved_brk_n; i < c->brk_n; i++)
             buf_patch_s32(code, c->brk_sites[i],
-                          (int32_t)(code->len - (c->brk_sites[i] + 4)));
+                          (int32_t)(code->len - (c->brk_sites[i] + 3)));
         for (size_t i = saved_cont_n; i < c->cont_n; i++)
             buf_patch_s32(code, c->cont_sites[i],
-                          (int32_t)(cont_target - (c->cont_sites[i] + 4)));
+                          (int32_t)(cont_target - (c->cont_sites[i] + 3)));
         c->brk_n = saved_brk_n;
         c->cont_n = saved_cont_n;
         scope_pop(c);
