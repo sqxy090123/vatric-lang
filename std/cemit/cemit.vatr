@@ -190,6 +190,8 @@ void out_binsym(Out* o, ast::BinOp op) {
         ast::BinOp::OP_LE => { out_str(o, " <= "); }
         ast::BinOp::OP_GT => { out_str(o, " > "); }
         ast::BinOp::OP_GE => { out_str(o, " >= "); }
+        ast::BinOp::OP_AND => { out_str(o, " && "); }
+        ast::BinOp::OP_OR => { out_str(o, " || "); }
     }
 }
 

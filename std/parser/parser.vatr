@@ -279,16 +279,18 @@ ast::Expr* parse_primary(Parser* p) {
 /* Precedence of a token that can be a binary operator; 0 if it is not one.
  * Higher binds tighter: * / > + - > comparisons > equality. */
 i64 tok_prec(lx::TokenKind k) {
-    if (k == lx::TokenKind::STAR) { return 4; }
-    if (k == lx::TokenKind::SLASH) { return 4; }
-    if (k == lx::TokenKind::PLUS) { return 3; }
-    if (k == lx::TokenKind::MINUS) { return 3; }
-    if (k == lx::TokenKind::LT) { return 2; }
-    if (k == lx::TokenKind::LE) { return 2; }
-    if (k == lx::TokenKind::GT) { return 2; }
-    if (k == lx::TokenKind::GE) { return 2; }
-    if (k == lx::TokenKind::EQEQ) { return 1; }
-    if (k == lx::TokenKind::NEQ) { return 1; }
+    if (k == lx::TokenKind::ANDAND) { return 1; }
+    if (k == lx::TokenKind::OROR) { return 1; }
+    if (k == lx::TokenKind::STAR) { return 6; }
+    if (k == lx::TokenKind::SLASH) { return 6; }
+    if (k == lx::TokenKind::PLUS) { return 5; }
+    if (k == lx::TokenKind::MINUS) { return 5; }
+    if (k == lx::TokenKind::LT) { return 4; }
+    if (k == lx::TokenKind::LE) { return 4; }
+    if (k == lx::TokenKind::GT) { return 4; }
+    if (k == lx::TokenKind::GE) { return 4; }
+    if (k == lx::TokenKind::EQEQ) { return 3; }
+    if (k == lx::TokenKind::NEQ) { return 3; }
     return 0;
 }
 
@@ -303,6 +305,8 @@ ast::BinOp tok_binop(lx::TokenKind k) {
     if (k == lx::TokenKind::GT) { return ast::BinOp::OP_GT; }
     if (k == lx::TokenKind::GE) { return ast::BinOp::OP_GE; }
     if (k == lx::TokenKind::EQEQ) { return ast::BinOp::OP_EQ; }
+    if (k == lx::TokenKind::ANDAND) { return ast::BinOp::OP_AND; }
+    if (k == lx::TokenKind::OROR) { return ast::BinOp::OP_OR; }
     return ast::BinOp::OP_NE;
 }
 

@@ -16,7 +16,8 @@ use "../../stdlib/memory.vatr" as mem;
  * semantically pure and is not polluted by the token vocabulary. */
 enum BinOp {
     OP_ADD, OP_SUB, OP_MUL, OP_DIV,
-    OP_EQ, OP_NE, OP_LT, OP_LE, OP_GT, OP_GE
+    OP_EQ, OP_NE, OP_LT, OP_LE, OP_GT, OP_GE,
+    OP_AND, OP_OR
 }
 
 /* Expressions. `Binary` holds `Expr*` children to break the recursion.

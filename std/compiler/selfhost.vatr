@@ -122,7 +122,8 @@ enum TokenKind {
     LPAREN, RPAREN, LBRACE, RBRACE,
     PLUS, MINUS, STAR, SLASH, SEMI, EQUAL,
     EQEQ, NEQ, LT, LE, GT, GE,
-    COMMA, AMP, ARROW, LBRACKET, RBRACKET, DOT, COLON, SCOPE, EOF
+    COMMA, AMP, ARROW, LBRACKET, RBRACKET, DOT, COLON, SCOPE,
+    ANDAND, OROR, EOF
 }
 
 
@@ -435,7 +436,15 @@ void lex(byte* src, u64 len, Arena* a, VecToken* toks) {
                         vt_push(toks, make_token(TokenKind::EQEQ, "==", line));
                         pos = pos + 2;
                     } else {
-                        if (c == '!' && n == '=') {
+                        if (c == '&' && n == '&') {
+                            vt_push(toks, make_token(TokenKind::ANDAND, "&&", line));
+                            pos = pos + 2;
+                        } else {
+                            if (c == '|' && n == '|') {
+                                vt_push(toks, make_token(TokenKind::OROR, "||", line));
+                                pos = pos + 2;
+                            } else {
+                            if (c == '!' && n == '=') {
                             vt_push(toks, make_token(TokenKind::NEQ, "!=", line));
                             pos = pos + 2;
                         } else {
@@ -480,6 +489,8 @@ void lex(byte* src, u64 len, Arena* a, VecToken* toks) {
         }
     }
     }
+    }
+    }
     vt_push(toks, make_token(TokenKind::EOF, "", line));
 }
 
@@ -503,7 +514,8 @@ void lex(byte* src, u64 len, Arena* a, VecToken* toks) {
 
 enum BinOp {
     OP_ADD, OP_SUB, OP_MUL, OP_DIV,
-    OP_EQ, OP_NE, OP_LT, OP_LE, OP_GT, OP_GE
+    OP_EQ, OP_NE, OP_LT, OP_LE, OP_GT, OP_GE,
+    OP_AND, OP_OR
 }
 
 
@@ -1137,16 +1149,18 @@ Expr* parse_primary(Parser* p) {
 
 
 i64 tok_prec(TokenKind k) {
-    if (k == TokenKind::STAR) { return 4; }
-    if (k == TokenKind::SLASH) { return 4; }
-    if (k == TokenKind::PLUS) { return 3; }
-    if (k == TokenKind::MINUS) { return 3; }
-    if (k == TokenKind::LT) { return 2; }
-    if (k == TokenKind::LE) { return 2; }
-    if (k == TokenKind::GT) { return 2; }
-    if (k == TokenKind::GE) { return 2; }
-    if (k == TokenKind::EQEQ) { return 1; }
-    if (k == TokenKind::NEQ) { return 1; }
+    if (k == TokenKind::ANDAND) { return 1; }
+    if (k == TokenKind::OROR) { return 1; }
+    if (k == TokenKind::STAR) { return 6; }
+    if (k == TokenKind::SLASH) { return 6; }
+    if (k == TokenKind::PLUS) { return 5; }
+    if (k == TokenKind::MINUS) { return 5; }
+    if (k == TokenKind::LT) { return 4; }
+    if (k == TokenKind::LE) { return 4; }
+    if (k == TokenKind::GT) { return 4; }
+    if (k == TokenKind::GE) { return 4; }
+    if (k == TokenKind::EQEQ) { return 3; }
+    if (k == TokenKind::NEQ) { return 3; }
     return 0;
 }
 
@@ -1161,6 +1175,8 @@ BinOp tok_binop(TokenKind k) {
     if (k == TokenKind::GT) { return BinOp::OP_GT; }
     if (k == TokenKind::GE) { return BinOp::OP_GE; }
     if (k == TokenKind::EQEQ) { return BinOp::OP_EQ; }
+    if (k == TokenKind::ANDAND) { return BinOp::OP_AND; }
+    if (k == TokenKind::OROR) { return BinOp::OP_OR; }
     return BinOp::OP_NE;
 }
 
@@ -1315,12 +1331,21 @@ Stmt* parse_stmt(Parser* p) {
             p_expect(p, TokenKind::SEMI, "expected ';' after member assignment");
             if (p->failed != 0) { return 0; }
             
+
+
+
             byte* field = 0;
             u8 is_dot = 0;
             Expr* b = 0;
+            u8 is_index = 0;
+            Expr* idx = 0;
             match (*base) {
                 Expr::Member(bb, ff, idot) => { b = bb; field = ff; is_dot = idot; }
+                Expr::Index(ib, ii) => { b = ib; idx = ii; is_index = 1; }
                 _ => { }
+            }
+            if (is_index != 0) {
+                return new_index_store(p->a, b, idx, value);
             }
             return new_member_assign(p->a, b, field, is_dot, value);
         }
@@ -3250,6 +3275,8 @@ void out_binsym(Out* o, BinOp op) {
         BinOp::OP_LE => { out_str(o, " <= "); }
         BinOp::OP_GT => { out_str(o, " > "); }
         BinOp::OP_GE => { out_str(o, " >= "); }
+        BinOp::OP_AND => { out_str(o, " && "); }
+        BinOp::OP_OR => { out_str(o, " || "); }
     }
 }
 
