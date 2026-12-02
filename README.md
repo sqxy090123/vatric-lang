@@ -411,10 +411,20 @@ vatrvm    -> demo.vatbc -> exit 202   (count_primes(50)+collatz_len(27)+fib(10)+
 
 **结果**：memory.vatr 现在编译到 **133 字节** `.vatbc`（从 30 字节/0 函数大幅提升）——它的函数首次在解析后存活。
 
-**通往 memory.vatr 在 VM 上全跑通的剩余项**：
-- **struct 按值返回**：`Arena arena_new()` 返回 24 字节 struct，而 VM 的 `RET` 只返回一个 8 字节槽。这在 **C-Target 路径（子任务 E，gcc 原生按值返回 struct）** 下自然解决——进一步印证 C-Target 是 Stage 1/2 自举接力的路线。
-- **整 struct 拷贝**：`nb[i] = a->blocks[i]`（24 字节结构体赋值，VM 单次 `STOREF` 只写 8 字节）。
-- **子任务 E（C-Target 生成器）**：让 codegen 支持 `--target=c` 输出 .c 并经 gcc 编译成原生可执行文件，是双后端自举接力的关键。
+### memory.vatr 经 C-Target 编译，Arena 真正能工作（Phase 2 里程碑）
+
+**memory.vatr 经 C-Target 路径（`VATR_TARGET=c`）编译成合法 C，且 Arena 分配器真正能工作**。为让三个函数（arena_new/arena_alloc/arena_free）全部发射，修复了多个真实缺陷：
+- **C 式函数检测支持指针返回类型**：`BlockMeta* probe(...)` 是 `IDENT '*' IDENT '('`，原先只认 `IDENT IDENT '('` 导致 arena_alloc/arena_free 被丢弃。
+- **混合后缀**：`a->blocks[i].data`（成员→索引→成员）原先因两个独立后缀循环而丢尾部 `.data`，现合并为单循环处理 `->`/`.`/`[idx]` 任意顺序。
+- **成员访问记录 `.`/`->`**：Member/MemberAssign 记录 is_dot，C 发射器据此选 `.` 还是 `->`。
+- **VarDecl 记录声明类型**：C 式类型化声明记录类型，C 发射器发射声明类型（`struct Arena a;`），支持无初始化形式。
+- **C 发射器补全**：out_ctype 映射 byte/u8/i32/i64/u64、struct 加 `struct` 关键字、处理指针类型和 void；emit_c_expr/emit_c_stmt 补 AddrOf/Deref/Member/Index/MemberAssign/DerefAssign/IndexStore。
+
+**验证**：memory.vatr 经 C-Target → memory.c（gcc -Wall 零警告零错误，3 个函数）→ 链接测试程序 → Arena 分配内存、读写正确（PASS）。
+
+**发现的语言语义问题**：Vatric 的 `&&` **不短路**——`if (target != 0 && streq_lit(target, "c"))` 在 VATR_TARGET 未设时以 target==0 调用 streq_lit，解引用 NULL → 段错误。已用嵌套 if 规避。这是需要重访的根本语义缺口。
+
+**剩余**：memory.vatr 在 VM 路径仍受限（struct 按值返回、整 struct 拷贝）。C-Target 路径是 Stage 1/2 自举接力的路线。
 
 ## 测试
 
