@@ -69,3 +69,28 @@ future interactions.
   - Vatric type system is strict, no casts, no implicit widening; u64*u8 is a
     type error (use literal 8 not ptr_size() for strides). No argv in main.
   - Commit + push after each milestone; master tracks origin/master.
+
+[Project Knowledge Summary]
+- Date: 2026-12-02
+- Context: Task 16 true self-hosting, Stage 1 (C-Target). Debugging why
+  selfhost.vatr functions were dropped by the mother compiler.
+- Category: Build & Troubleshooting
+- Instructions:
+  - Diagnostic: `VATR_TARGET=c VATR_IN=selfhost.vatr VATR_OUT=compiler2.c
+    ./vatc_<x>` then `gcc -c compiler2.c` — count `grep -cE '^\}$' compiler2.c`
+    (each top-level } = one emitted function). Target 130.
+  - A function that PARSES but is NOT EMITTED means an inner statement set
+    p->failed=1 (recovered by p_synchronize); the enclosing parse_cfunc still
+    returns the FuncDecl only if the body's closing '}' was reached.
+  - BUGS FIXED (emitted funcs 7 -> 64): indexed member assign v->data[i]=t
+    (SIGSEGV root cause -> IndexStore); && / || binary ops; string literals;
+    'else if' chains (parse_block expected '{'); enum == comparison (compare
+    .tag); *e = EnumConstruct (cemit double-star); multi-star pointer types in
+    struct fields / enum payloads / fn params (consume all '*'s); bare
+    'return;'; payload-less enums lower to C enums (TokenKind, BinOp);
+    true/false -> 1/0.
+  - NEXT BLOCKER: double-pointer typed local declaration `Expr** args = ...`
+    (parse_primary line ~1063). parse_stmt's typed-decl lookahead only handles
+    single '*' (k1==STAR,k2==IDENT); double '*' needs k4 lookahead. Two fix
+    attempts caused SIGSEGV — needs careful re-implementation. Blocks
+    parse_primary and ~66 parser/codegen/driver functions.
