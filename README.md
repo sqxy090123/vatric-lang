@@ -383,7 +383,28 @@ vatrvm    -> demo.vatbc -> exit 202   (count_primes(50)+collatz_len(27)+fib(10)+
 - 代码生成：共享**字段偏移表**（字段名 → 字节偏移，`compile_program` 从 struct 定义一次性构建，跨函数共享）；`base->field` = `base + offset` 再 `DEREF`；`base->field = v` = 地址 `base+offset` + `STOREF`；`malloc`/`free` 通过 VM 原生注册表 `CALL_NATIVE`（malloc=2, free=3）。
 - 验证：`struct Point{i64 x;i64 y}` + `malloc` + `p->x=3;p->y=4;return p->x+p->y;` → exit 7；复杂场景（成员读写、`o->a=o->a+o->b`）→ exit 50。
 
-**仍缺（通往编译 memory.vatr 的最后部分）**：真正的类型跟踪（当前用「字段名 → 偏移」全局表，假设字段名跨 struct 唯一；memory.vatr 恰好满足）、指针算术 `&arr[i]`/`p[i]`、enum/match、以及 VM 端 `getenv`/`fopen`/`fread`/`fwrite`/`fclose` 原生函数（编译器 driver 的文件 IO 依赖它们）。
+### 子任务 A：Scope Stack 符号表（已跑通）
+
+为精确类型查找（`base->field`）和指针步长打基础，把 codegen 符号表从扁平「名字→slot」重构为**作用域栈**：
+- `Ctx` 增加 `types[]`（每 slot 的声明类型）、`max_locals`（高水位，因为作用域弹出会截断 `nlocals`）、作用域栈（`scope_starts[]` + `scope_depth`）。
+- `ctx_declare(name, ty)` 记录名字 + 声明类型；`ctx_lookup` **从高到低**查找（内层优先），正确处理**变量遮蔽**；`ctx_scope_push/pop` 进入/退出作用域（弹出截断 `nlocals`，被遮蔽的外层名字重新可见）。
+- `emit_block` 围绕块体压/弹作用域；函数参数在函数最外层作用域声明（带 `Param.ty` 类型）。
+- 验证：while 内遮蔽（外层 `x=1` 在内层 `x=5` 作用域结束后还原，`y=5`，返回 6）；if 内遮蔽（返回 1）；嵌套遮蔽（返回 1）；指针程序经作用域栈仍正确（返回 9）。
+
+### 子任务 B：指针算术 `p[i]` / `&p[i]` / `p[i]=v`（已跑通）
+
+带**类型步长**的指针索引，向 memory.vatr 的 `&a->blocks[i]`/`cur->data[j]` 推进：
+- 词法：新增 `[`/`]`（LBRACKET/RBRACKET）。
+- AST：`Expr::Index(base, index)`、`Stmt::IndexStore(base, index, value)`；`make_type_name` 构造 `T`/`T*` 类型串；`parse_struct`/`parse_func` 现在记录完整类型名（`i64*` 等指针类型）。
+- 解析：`[index]` 后缀（可链式 `a->blocks[i]`）；`expr[index] = value` 解析为 IndexStore；`&base[index]` 在 AddrOf 分支处理。
+- 代码生成：struct 尺寸表 + `size_of_type`/`elem_stride`/`stride_of_expr`；`base[idx]` = `base + idx*步长` 再 `DEREF`；`&base[idx]` 只算地址不 DEREF；`base[idx]=v` = 地址 + `STOREF`。步长按基类型推导——`byte*` 步长 1，`struct*` 步长为 struct 尺寸。
+- 验证：`i64*` 数组 `p[i]` 读写求和（exit 90）；类型化 `struct*` 数组 `&arr[i]` + `q->x`（步长 16，exit 13）。
+
+### 关键发现：memory.vatr 的真正门槛
+
+诚实评估后：**memory.vatr 不用 enum/match**（0 次），所以原定的「子任务 C（VM enum/match）」对编译它并非必需。它真正的门槛是——**memory.vatr 用 C 式类型化 Vatric 写成**（`byte* arena_alloc(Arena* a, u64 n)`、`BlockMeta* cur = ...`、`u64 needed = ...`），而当前 Vatric 解析器只认 `func`/`var` 玩具子集，不接受这些。因此 `vatc_vatr` 现在编译 memory.vatr 会把所有函数静默丢弃。
+
+**通往 memory.vatr 的关键路径**（重排后）：先让解析器接受 **C 式类型化声明**（带返回类型的函数 + 类型化局部变量）。一旦解析器能读 memory.vatr 语法，子任务 B 的步长机制（已就绪）可直接用上。enum/match（子任务 C）和 VM 文件 IO 原生（子任务 D）推后——前者 memory.vatr 用不到，后者走 C-Target 路径（子任务 E，借 gcc libc）可绕开。
 
 ## 测试
 
