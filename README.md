@@ -324,11 +324,14 @@ Vatric 源码 -> Lexer -> Parser (AST) -> Codegen (VBC) -> test.vatbc -> vatrvm
 - `std/parser/ast.vatr` + `std/parser/parser.vatr`：AST 定义 + 递归下降解析器（优先级攀登、括号、函数声明、`if`/`else`/`while`、赋值、错误恢复）。
 - `std/codegen/codegen.vatr`：把 AST 翻译成 VBC 字节码。`VecU8` 字节缓冲、`emit_u8/u32/u64/i64` 发射原语、后序遍历（先左后右再运算符）、以及**跳转回填**（`VecPatch` 记录占位符位置，`patch_le32` 回填相对偏移 `target - (patch_pos + 3)`，因为 VM 执行 `pc += off` 时 `pc` 指向 opcode）。
 - `std/codegen/main.vatr`：驱动——对源串 lexer→parser→codegen→组装 `.vatbc`→`fwrite`（校验写入字节数）。
+- **多函数**：`compile_program` 两遍扫描——Pass 1 注册所有函数名→索引（前向引用可解析），Pass 2 把每个函数体发射进**同一个共享 code blob**（相对跳转偏移不受函数数量影响）。`CALL func_idx` 从左到右压入实参（VM `base = sp - n_params`，arg0 → 局部槽 0）；函数表 `name→idx` 由 `Ctx` 共享。
+- **break/continue**：`Ctx` 内建 loop 栈，进入 `while` 压帧，`break`/`continue` 把跳转占位符记入当前帧，`while` 结束统一回填到 `end`/`cond`。
 
 自举中发现并修复的真实编译器 bug：
 - **枚举作 struct 字段尺寸为 0**：枚举布局在 struct 布局之后才算，导致 `struct Token { TokenKind kind; }` 字段重叠。修复：枚举注册 + 布局提前到 struct 布局之前。
 - **自引用枚举无法解析自身类型**：`Expr::Binary(Expr*, ...)` 解析变体载荷时 `Expr` 尚未进类型表。修复：先预留所有枚举名 + self_type，再算布局。
 - **类型表增长丢失已注册类型**：`get_struct_entry`/`get_enum_entry` 用 `vatr_arena_calloc`（bump 分配，增长不拷贝旧内容），一旦超过初始容量，之前注册的 struct/enum 及其缓存 LLVM 命名类型全部丢失，后续查找重复 `LLVMStructCreateNamed` 产生编号重复类型，LLVM 校验失败。修复：增长时把旧条目拷贝到新块。
+- **跳转回填基址 off-by-one（C VM 后端 + Vatric codegen 都有）**：VM 计算 `t = pc + 4 + off`（`pc` 指向 opcode），回填基址应为 `操作数位置 + 3`。C 版 `vatr_bc.c` 的 break/continue 与 Vatric codegen 最初都用 `+ 4`，导致所有 if/while/break 跳转提前一字节（`illegal opcode 0xFF`、结果错误）。随机多特性探针程序暴露了 C VM 后端的这处；两处均已修复。
 
 ## 测试
 
