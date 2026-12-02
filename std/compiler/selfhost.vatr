@@ -1234,7 +1234,18 @@ Stmt* parse_if(Parser* p) {
     Stmt** else_body = 0;
     if (p_kw(p, "else") != 0) {
         p_advance(p); 
-        else_body = parse_block(p, &nelse);
+        
+
+
+        if (p_kw(p, "if") != 0) {
+            Stmt* nested = parse_if(p);
+            if (p->failed != 0) { return 0; }
+            else_body = new_stmt_array(p->a, 1);
+            else_body[0] = nested;
+            nelse = 1;
+        } else {
+            else_body = parse_block(p, &nelse);
+        }
     }
     if (p->failed != 0) { return 0; }
     return new_if(p->a, cond, then_body, nthen, else_body, nelse);
@@ -3352,11 +3363,35 @@ void emit_c_expr(CEmitCtx* cx, Out* o, Expr* e) {
         }
         Expr::Var(name) => { out_str(o, name); }
         Expr::Binary(lhs, op, rhs) => {
-            out_str(o, "(");
-            emit_c_expr(cx, o, lhs);
-            out_binsym(o, op);
-            emit_c_expr(cx, o, rhs);
-            out_str(o, ")");
+            
+
+            u8 lhs_ctor = 0;
+            u8 rhs_ctor = 0;
+            byte* ctor_name = 0;
+            byte* ctor_var = 0;
+            match (*lhs) {
+                Expr::EnumConstruct(en, vn, _, _) => { lhs_ctor = 1; ctor_name = en; ctor_var = vn; }
+                _ => { }
+            }
+            match (*rhs) {
+                Expr::EnumConstruct(en, vn, _, _) => { rhs_ctor = 1; ctor_name = en; ctor_var = vn; }
+                _ => { }
+            }
+            if ((op == BinOp::OP_EQ || op == BinOp::OP_NE) &&
+                (lhs_ctor != 0 || rhs_ctor != 0)) {
+                u64 tag = cectx_tag(cx, ctor_name, ctor_var);
+                if (lhs_ctor != 0) { out_u64(o, tag); }
+                else { out_str(o, "("); emit_c_expr(cx, o, lhs); out_str(o, ").tag"); }
+                out_binsym(o, op);
+                if (rhs_ctor != 0) { out_u64(o, tag); }
+                else { out_str(o, "("); emit_c_expr(cx, o, rhs); out_str(o, ").tag"); }
+            } else {
+                out_str(o, "(");
+                emit_c_expr(cx, o, lhs);
+                out_binsym(o, op);
+                emit_c_expr(cx, o, rhs);
+                out_str(o, ")");
+            }
         }
         Expr::Call(name, args, nargs) => {
             out_str(o, name);

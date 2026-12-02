@@ -267,11 +267,35 @@ void emit_c_expr(CEmitCtx* cx, Out* o, ast::Expr* e) {
         }
         ast::Expr::Var(name) => { out_str(o, name); }
         ast::Expr::Binary(lhs, op, rhs) => {
-            out_str(o, "(");
-            emit_c_expr(cx, o, lhs);
-            out_binsym(o, op);
-            emit_c_expr(cx, o, rhs);
-            out_str(o, ")");
+            /* Enum equality compares tags only: C cannot compare two tagged
+             * structs with == / !=, so lower `e == Enum::V` to a tag compare. */
+            u8 lhs_ctor = 0;
+            u8 rhs_ctor = 0;
+            byte* ctor_name = 0;
+            byte* ctor_var = 0;
+            match (*lhs) {
+                ast::Expr::EnumConstruct(en, vn, _, _) => { lhs_ctor = 1; ctor_name = en; ctor_var = vn; }
+                _ => { }
+            }
+            match (*rhs) {
+                ast::Expr::EnumConstruct(en, vn, _, _) => { rhs_ctor = 1; ctor_name = en; ctor_var = vn; }
+                _ => { }
+            }
+            if ((op == ast::BinOp::OP_EQ || op == ast::BinOp::OP_NE) &&
+                (lhs_ctor != 0 || rhs_ctor != 0)) {
+                u64 tag = cectx_tag(cx, ctor_name, ctor_var);
+                if (lhs_ctor != 0) { out_u64(o, tag); }
+                else { out_str(o, "("); emit_c_expr(cx, o, lhs); out_str(o, ").tag"); }
+                out_binsym(o, op);
+                if (rhs_ctor != 0) { out_u64(o, tag); }
+                else { out_str(o, "("); emit_c_expr(cx, o, rhs); out_str(o, ").tag"); }
+            } else {
+                out_str(o, "(");
+                emit_c_expr(cx, o, lhs);
+                out_binsym(o, op);
+                emit_c_expr(cx, o, rhs);
+                out_str(o, ")");
+            }
         }
         ast::Expr::Call(name, args, nargs) => {
             out_str(o, name);
@@ -406,8 +430,13 @@ void emit_c_stmt(CEmitCtx* cx, Out* o, ast::Stmt* s, u64 ind) {
         ast::Stmt::BreakStmt => { out_str(o, "break;\n"); }
         ast::Stmt::ContinueStmt => { out_str(o, "continue;\n"); }
         ast::Stmt::DerefAssign(target, value) => {
+            /* `*ptr = value`: the target is parsed as Deref(ptr); emit a single
+             * `*ptr` (not `**ptr`), then the value. */
             out_str(o, "*");
-            emit_c_expr(cx, o, target);
+            match (*target) {
+                ast::Expr::Deref(inner) => { emit_c_expr(cx, o, inner); }
+                _ => { emit_c_expr(cx, o, target); }
+            }
             out_str(o, " = ");
             emit_c_expr(cx, o, value);
             out_str(o, ";\n");
