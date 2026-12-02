@@ -29,13 +29,13 @@ enum Expr {
     Call(byte*, Expr**, u64),
     AddrOf(Expr*),
     Deref(Expr*),
-    Member(Expr*, byte*),
+    Member(Expr*, byte*, u8),
     Index(Expr*, Expr*)
 }
 
 /* Statements. */
 enum Stmt {
-    VarDecl(byte*, Expr*),
+    VarDecl(byte*, byte*, Expr*),
     AssignStmt(byte*, Expr*),
     ReturnStmt(Expr*),
     ExprStmt(Expr*),
@@ -44,7 +44,7 @@ enum Stmt {
     BreakStmt,
     ContinueStmt,
     DerefAssign(Expr*, Expr*),
-    MemberAssign(Expr*, byte*, Expr*),
+    MemberAssign(Expr*, byte*, u8, Expr*),
     IndexStore(Expr*, Expr*, Expr*)
 }
 
@@ -139,10 +139,11 @@ Expr* new_deref(mem::Arena* a, Expr* inner) {
     return e;
 }
 
-/* `base->field` -- member access through a pointer. */
-Expr* new_member(mem::Arena* a, Expr* base, byte* field) {
+/* `base->field` (is_dot=0) or `base.field` (is_dot=1) -- member access.
+ * The access kind is recorded so the C-Target emitter can choose '.' vs '->'. */
+Expr* new_member(mem::Arena* a, Expr* base, byte* field, u8 is_dot) {
     Expr* e = mem::arena_alloc(a, node_sz());
-    *e = Expr::Member(base, field);
+    *e = Expr::Member(base, field, is_dot);
     return e;
 }
 
@@ -154,10 +155,10 @@ Expr* new_index(mem::Arena* a, Expr* base, Expr* index) {
     return e;
 }
 
-/* `base->field = value` -- store through a member pointer. */
-Stmt* new_member_assign(mem::Arena* a, Expr* base, byte* field, Expr* value) {
+/* `base->field = value` (is_dot=0) or `base.field = value` (is_dot=1). */
+Stmt* new_member_assign(mem::Arena* a, Expr* base, byte* field, u8 is_dot, Expr* value) {
     Stmt* s = mem::arena_alloc(a, node_sz());
-    *s = Stmt::MemberAssign(base, field, value);
+    *s = Stmt::MemberAssign(base, field, is_dot, value);
     return s;
 }
 
@@ -210,9 +211,9 @@ Stmt* new_deref_assign(mem::Arena* a, Expr* target, Expr* value) {
     return s;
 }
 
-Stmt* new_var_decl(mem::Arena* a, byte* name, Expr* init) {
+Stmt* new_var_decl(mem::Arena* a, byte* name, byte* ty, Expr* init) {
     Stmt* s = mem::arena_alloc(a, node_sz());
-    *s = Stmt::VarDecl(name, init);
+    *s = Stmt::VarDecl(name, ty, init);
     return s;
 }
 

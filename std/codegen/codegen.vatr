@@ -503,7 +503,7 @@ u64 stride_of_expr(Ctx* ctx, ast::Expr* base) {
             u64 slot = ctx_lookup(ctx, name);
             return elem_stride(ctx, ctx_type_of(ctx, slot));
         }
-        ast::Expr::Member(b, field) => {
+        ast::Expr::Member(b, field, is_dot) => {
             return elem_stride(ctx, field_type(ctx, field));
         }
         _ => { return 8; }
@@ -555,7 +555,7 @@ void emit_expr(VecU8* c, Ctx* ctx, ast::Expr* e) {
                 emit_u32(c, idx);
             }
         }
-        ast::Expr::Member(base, field) => {
+        ast::Expr::Member(base, field, is_dot) => {
             /* `base->field`: address = base + offset(field), then DEREF. */
             emit_expr(c, ctx, base);
             emit_u8(c, op_push_u64());
@@ -625,10 +625,10 @@ void emit_block(VecU8* c, Ctx* ctx, ast::Stmt** body, u64 n) {
 void emit_stmt(VecU8* c, Ctx* ctx, ast::Stmt* s) {
     if (s == 0) { return; }
     match (*s) {
-        ast::Stmt::VarDecl(name, init) => {
-            /* `var` is untyped in the current parser; the type is recorded as
-             * "" (inferred) until type inference (subtask B) fills it in. */
-            u64 slot = ctx_declare(ctx, name, "");
+        ast::Stmt::VarDecl(name, ty, init) => {
+            /* Record the declared type ("" for `var`, the type name for
+             * C-style declarations) so stride/type lookup can use it. */
+            u64 slot = ctx_declare(ctx, name, ty);
             emit_expr(c, ctx, init);
             emit_u8(c, op_store());
             emit_slot(c, slot);
@@ -651,9 +651,9 @@ void emit_stmt(VecU8* c, Ctx* ctx, ast::Stmt* s) {
             emit_u8(c, op_storef());
             emit_u8(c, ptr_size());
         }
-        ast::Stmt::MemberAssign(base, field, value) => {
-            /* `base->field = value`: address = base + offset(field); STOREF
-             * pops (ptr, value) with value on top, so emit address then value. */
+        ast::Stmt::MemberAssign(base, field, is_dot, value) => {
+            /* `base->field = value` (VM: both . and -> treated as pointer
+             * member access -- base + offset then STOREF). */
             emit_expr(c, ctx, base);
             emit_u8(c, op_push_u64());
             emit_u64(c, field_offset(ctx, field));

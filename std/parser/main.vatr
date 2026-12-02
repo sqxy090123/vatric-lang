@@ -150,7 +150,9 @@ u64 print_expr(byte* buf, u64 p, ast::Expr* e) {
 u64 print_stmt(byte* buf, u64 p, ast::Stmt* s) {
     if (s == 0) { return append_str(buf, p, "null"); }
     match (*s) {
-        ast::Stmt::VarDecl(name, init) => {
+        ast::Stmt::VarDecl(name, ty, init) => {
+            /* Print the classic VarDecl(name, init) form (the declared type is
+             * recorded in the AST but not shown in the dump). */
             p = append_str(buf, p, "VarDecl(");
             p = append_str(buf, p, name);
             p = append_str(buf, p, ", ");

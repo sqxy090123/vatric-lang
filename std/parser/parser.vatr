@@ -216,13 +216,15 @@ ast::Expr* parse_primary(Parser* p) {
         }
     }
     if (p->failed != 0) { return 0; }
-    /* Postfix member access: `base->field` or `base.field` (chains). */
+    /* Postfix member access: `base->field` (is_dot=0) or `base.field` (is_dot=1). */
     while (p_check(p, lx::TokenKind::ARROW) != 0 ||
            p_check(p, lx::TokenKind::DOT) != 0) {
+        u8 is_dot = 0;
+        if (p_check(p, lx::TokenKind::DOT) != 0) { is_dot = 1; }
         p_advance(p); /* '->' or '.' */
         lx::Token field = p_expect(p, lx::TokenKind::IDENT, "expected field name after member access");
         if (p->failed != 0) { return 0; }
-        e = ast::new_member(p->a, e, field.value);
+        e = ast::new_member(p->a, e, field.value, is_dot);
     }
     /* Postfix indexing: `base[index]` (chains, e.g. `a->blocks[i]`). */
     while (p_check(p, lx::TokenKind::LBRACKET) != 0) {
@@ -367,14 +369,15 @@ ast::Stmt* parse_stmt(Parser* p) {
             if (p->failed != 0) { return 0; }
             p_expect(p, lx::TokenKind::SEMI, "expected ';' after member assignment");
             if (p->failed != 0) { return 0; }
-            /* base is `base->field`; split it into (base, field). */
+            /* base is `base->field` / `base.field`; split into (base, field). */
             byte* field = 0;
+            u8 is_dot = 0;
             ast::Expr* b = 0;
             match (*base) {
-                ast::Expr::Member(bb, ff) => { b = bb; field = ff; }
+                ast::Expr::Member(bb, ff, idot) => { b = bb; field = ff; is_dot = idot; }
                 _ => { }
             }
-            return ast::new_member_assign(p->a, b, field, value);
+            return ast::new_member_assign(p->a, b, field, is_dot, value);
         }
     }
 
@@ -385,7 +388,7 @@ ast::Stmt* parse_stmt(Parser* p) {
         ast::Expr* init = parse_expr(p);
         p_expect(p, lx::TokenKind::SEMI, "expected ';' after var declaration");
         if (p->failed != 0) { return 0; }
-        return ast::new_var_decl(p->a, name.value, init);
+        return ast::new_var_decl(p->a, name.value, "", init);
     }
 
     if (p_kw(p, "return") != 0) {
@@ -430,8 +433,9 @@ ast::Stmt* parse_stmt(Parser* p) {
         if (k1 == lx::TokenKind::STAR && k2 == lx::TokenKind::IDENT &&
             k3 == lx::TokenKind::SEMI) { is_typed_decl = 1; has_init = 0; }
         if (is_typed_decl != 0) {
-            p_advance(p); /* type IDENT */
-            if (p_check(p, lx::TokenKind::STAR) != 0) { p_advance(p); }
+            lx::Token ty = p_advance(p); /* type IDENT */
+            u8 ty_ptr = 0;
+            if (p_check(p, lx::TokenKind::STAR) != 0) { p_advance(p); ty_ptr = 1; }
             lx::Token name = p_expect(p, lx::TokenKind::IDENT, "expected variable name");
             ast::Expr* init = 0;
             if (has_init != 0) {
@@ -440,7 +444,8 @@ ast::Stmt* parse_stmt(Parser* p) {
             }
             p_expect(p, lx::TokenKind::SEMI, "expected ';' after declaration");
             if (p->failed != 0) { return 0; }
-            return ast::new_var_decl(p->a, name.value, init);
+            byte* tyname = ast::make_type_name(p->a, ty.value, ty_ptr);
+            return ast::new_var_decl(p->a, name.value, tyname, init);
         }
     }
 

@@ -139,15 +139,30 @@ u8 digit_char_i(i64 d) {
     return '9';
 }
 
-/* Map a Vatric type name to its C equivalent. */
+/* Map a Vatric type name to its C equivalent. Handles pointer types by
+ * mapping the base and re-appending '*'. */
 void out_ctype(Out* o, byte* ty) {
-    if (streq_eq(ty, "i64") != 0) { out_str(o, "int64_t"); return; }
-    if (streq_eq(ty, "u64") != 0) { out_str(o, "uint64_t"); return; }
-    if (streq_eq(ty, "byte") != 0) { out_str(o, "uint8_t"); return; }
-    if (streq_eq(ty, "u8") != 0) { out_str(o, "uint8_t"); return; }
-    if (streq_eq(ty, "i32") != 0) { out_str(o, "int32_t"); return; }
-    /* struct or pointer type: emit as-is (T / T*) */
-    out_str(o, ty);
+    u64 n = 0;
+    while (ty[n] != 0) { n = n + 1; }
+    if (n > 0 && ty[n - 1] == '*') {
+        out_ctype_base(o, ty, n - 1);
+        out_ch(o, '*');
+        return;
+    }
+    out_ctype_base(o, ty, n);
+}
+
+/* Emit the C type for a non-pointer type name of length n. */
+void out_ctype_base(Out* o, byte* ty, u64 n) {
+    if (n == 3 && ty[0] == 'i' && ty[1] == '6' && ty[2] == '4') { out_str(o, "int64_t"); return; }
+    if (n == 3 && ty[0] == 'u' && ty[1] == '6' && ty[2] == '4') { out_str(o, "uint64_t"); return; }
+    if (n == 4 && ty[0] == 'b' && ty[1] == 'y' && ty[2] == 't' && ty[3] == 'e') { out_str(o, "uint8_t"); return; }
+    if (n == 2 && ty[0] == 'u' && ty[1] == '8') { out_str(o, "uint8_t"); return; }
+    if (n == 3 && ty[0] == 'i' && ty[1] == '3' && ty[2] == '2') { out_str(o, "int32_t"); return; }
+    /* struct name: C needs the 'struct' keyword */
+    out_str(o, "struct ");
+    u64 i = 0;
+    while (i < n) { out_ch(o, ty[i]); i = i + 1; }
 }
 
 u8 streq_eq(byte* a, byte* b) {
@@ -200,6 +215,26 @@ void emit_c_expr(Out* o, ast::Expr* e) {
             }
             out_str(o, ")");
         }
+        ast::Expr::AddrOf(inner) => {
+            out_str(o, "&");
+            emit_c_expr(o, inner);
+        }
+        ast::Expr::Deref(inner) => {
+            out_str(o, "*");
+            emit_c_expr(o, inner);
+        }
+        ast::Expr::Member(base, field, is_dot) => {
+            emit_c_expr(o, base);
+            /* pointer base uses '->', value base uses '.' */
+            if (is_dot != 0) { out_str(o, "."); } else { out_str(o, "->"); }
+            out_str(o, field);
+        }
+        ast::Expr::Index(base, idx) => {
+            emit_c_expr(o, base);
+            out_str(o, "[");
+            emit_c_expr(o, idx);
+            out_str(o, "]");
+        }
         _ => { }
     }
 }
@@ -210,12 +245,16 @@ void emit_c_stmt(Out* o, ast::Stmt* s, u64 ind) {
     u64 k = 0;
     while (k < ind) { out_str(o, "    "); k = k + 1; }
     match (*s) {
-        ast::Stmt::VarDecl(name, init) => {
-            /* local vars are int64_t in the subset (enough for the demo) */
-            out_str(o, "int64_t ");
+        ast::Stmt::VarDecl(name, ty, init) => {
+            /* Emit the declared type (var -> int64_t in the subset). For a
+             * no-initializer declaration, emit `Type name;` without '='. */
+            out_ctype(o, ty);
+            out_str(o, " ");
             out_str(o, name);
-            out_str(o, " = ");
-            emit_c_expr(o, init);
+            if (init != 0) {
+                out_str(o, " = ");
+                emit_c_expr(o, init);
+            }
             out_str(o, ";\n");
         }
         ast::Stmt::AssignStmt(name, value) => {
@@ -264,6 +303,29 @@ void emit_c_stmt(Out* o, ast::Stmt* s, u64 ind) {
         }
         ast::Stmt::BreakStmt => { out_str(o, "break;\n"); }
         ast::Stmt::ContinueStmt => { out_str(o, "continue;\n"); }
+        ast::Stmt::DerefAssign(target, value) => {
+            out_str(o, "*");
+            emit_c_expr(o, target);
+            out_str(o, " = ");
+            emit_c_expr(o, value);
+            out_str(o, ";\n");
+        }
+        ast::Stmt::MemberAssign(base, field, is_dot, value) => {
+            emit_c_expr(o, base);
+            if (is_dot != 0) { out_str(o, "."); } else { out_str(o, "->"); }
+            out_str(o, field);
+            out_str(o, " = ");
+            emit_c_expr(o, value);
+            out_str(o, ";\n");
+        }
+        ast::Stmt::IndexStore(base, idx, value) => {
+            emit_c_expr(o, base);
+            out_str(o, "[");
+            emit_c_expr(o, idx);
+            out_str(o, "] = ");
+            emit_c_expr(o, value);
+            out_str(o, ";\n");
+        }
         _ => { }
     }
 }
