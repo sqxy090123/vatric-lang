@@ -216,10 +216,11 @@ ast::Expr* parse_primary(Parser* p) {
         }
     }
     if (p->failed != 0) { return 0; }
-    /* Postfix member access: `base->field` (chains, e.g. `a->b->c`). */
-    while (p_check(p, lx::TokenKind::ARROW) != 0) {
-        p_advance(p); /* '->' */
-        lx::Token field = p_expect(p, lx::TokenKind::IDENT, "expected field name after '->'");
+    /* Postfix member access: `base->field` or `base.field` (chains). */
+    while (p_check(p, lx::TokenKind::ARROW) != 0 ||
+           p_check(p, lx::TokenKind::DOT) != 0) {
+        p_advance(p); /* '->' or '.' */
+        lx::Token field = p_expect(p, lx::TokenKind::IDENT, "expected field name after member access");
         if (p->failed != 0) { return 0; }
         e = ast::new_member(p->a, e, field.value);
     }
@@ -354,12 +355,12 @@ ast::Stmt* parse_stmt(Parser* p) {
         return ast::new_deref_assign(p->a, ast::new_deref(p->a, ptr), value);
     }
 
-    /* member assignment: `base->field = value;` */
+    /* member assignment: `base->field = value;` or `base.field = value;` */
     if (t.kind == lx::TokenKind::IDENT) {
         lx::TokenKind n = lx::TokenKind::EOF;
         if (p->pos + 1 < p->toks->length) { n = p->toks->data[p->pos + 1].kind; }
-        if (n == lx::TokenKind::ARROW) {
-            ast::Expr* base = parse_primary(p); /* parses `base->field` */
+        if (n == lx::TokenKind::ARROW || n == lx::TokenKind::DOT) {
+            ast::Expr* base = parse_primary(p); /* parses `base->field` / `base.field` */
             if (p->failed != 0) { return 0; }
             p_expect(p, lx::TokenKind::EQUAL, "expected '=' in member assignment");
             ast::Expr* value = parse_expr(p);
@@ -406,6 +407,41 @@ ast::Stmt* parse_stmt(Parser* p) {
         p_advance(p);
         p_expect(p, lx::TokenKind::SEMI, "expected ';' after 'continue'");
         return ast::new_continue(p->a);
+    }
+
+    /* typed local declaration: `Type name = expr;` or `Type* name = expr;`
+     * Distinguished from plain assignment (IDENT '=') by the extra IDENT. */
+    if (t.kind == lx::TokenKind::IDENT) {
+        lx::TokenKind k1 = lx::TokenKind::EOF;
+        lx::TokenKind k2 = lx::TokenKind::EOF;
+        lx::TokenKind k3 = lx::TokenKind::EOF;
+        if (p->pos + 1 < p->toks->length) { k1 = p->toks->data[p->pos + 1].kind; }
+        if (p->pos + 2 < p->toks->length) { k2 = p->toks->data[p->pos + 2].kind; }
+        if (p->pos + 3 < p->toks->length) { k3 = p->toks->data[p->pos + 3].kind; }
+        u8 is_typed_decl = 0;
+        u8 has_init = 0;
+        if (k1 == lx::TokenKind::IDENT && k2 == lx::TokenKind::EQUAL) {
+            is_typed_decl = 1; has_init = 1;
+        }
+        if (k1 == lx::TokenKind::STAR && k2 == lx::TokenKind::IDENT &&
+            k3 == lx::TokenKind::EQUAL) { is_typed_decl = 1; has_init = 1; }
+        /* no-initializer form: `Type name;` or `Type* name;` */
+        if (k1 == lx::TokenKind::IDENT && k2 == lx::TokenKind::SEMI) { is_typed_decl = 1; has_init = 0; }
+        if (k1 == lx::TokenKind::STAR && k2 == lx::TokenKind::IDENT &&
+            k3 == lx::TokenKind::SEMI) { is_typed_decl = 1; has_init = 0; }
+        if (is_typed_decl != 0) {
+            p_advance(p); /* type IDENT */
+            if (p_check(p, lx::TokenKind::STAR) != 0) { p_advance(p); }
+            lx::Token name = p_expect(p, lx::TokenKind::IDENT, "expected variable name");
+            ast::Expr* init = 0;
+            if (has_init != 0) {
+                p_expect(p, lx::TokenKind::EQUAL, "expected '=' in declaration");
+                init = parse_expr(p);
+            }
+            p_expect(p, lx::TokenKind::SEMI, "expected ';' after declaration");
+            if (p->failed != 0) { return 0; }
+            return ast::new_var_decl(p->a, name.value, init);
+        }
     }
 
     /* assignment: IDENT '=' expr ';'  (the '=' here is ASSIGN, not EQEQ) */
@@ -459,16 +495,11 @@ u64 funcdecl_sz() { return 48; }/* ast::FuncDecl = 5 words */
 u64 program_sz() { return 32; } /* ast::Program = funcs + nfuncs + structs + nstructs */
 
 /* func IDENT '(' params? ')' '{' stmt* '}'  (params: `type name` comma-list) */
-ast::FuncDecl* parse_func(Parser* p) {
-    if (p->failed != 0) { return 0; }
-    lx::Token t = p_peek(p);
-    if (p_kw(p, "func") == 0) {
-        p_error(p, "expected 'func'", t);
-        return 0;
-    }
-    p_advance(p);
-    lx::Token name = p_expect(p, lx::TokenKind::IDENT, "expected function name");
+/* Shared tail of both function forms: `( params ) { body }` -> FuncDecl.
+ * `name` and `ret` are already consumed/resolved by the caller. */
+ast::FuncDecl* parse_func_tail(Parser* p, byte* name, byte* ret) {
     p_expect(p, lx::TokenKind::LPAREN, "expected '(' after function name");
+    if (p->failed != 0) { return 0; }
 
     ast::Param* params = mem::arena_alloc(p->a, param_cap() * param_sz());
     u64 nparams = 0;
@@ -488,6 +519,7 @@ ast::FuncDecl* parse_func(Parser* p) {
     }
     p_expect(p, lx::TokenKind::RPAREN, "expected ')' after parameters");
     p_expect(p, lx::TokenKind::LBRACE, "expected '{' to open function body");
+    if (p->failed != 0) { return 0; }
 
     ast::Stmt** body = mem::arena_alloc(p->a, body_cap() * ptr_sz());
     u64 nbody = 0;
@@ -506,13 +538,40 @@ ast::FuncDecl* parse_func(Parser* p) {
     if (p->failed != 0) { return 0; }
 
     ast::FuncDecl* fd = mem::arena_alloc(p->a, funcdecl_sz());
-    fd->name = name.value;
-    fd->ret = "";
+    fd->name = name;
+    fd->ret = ret;
     fd->params = params;
     fd->nparams = nparams;
     fd->body = body;
     fd->nbody = nbody;
     return fd;
+}
+
+/* Toy form: `func name(params) { body }` (return type inferred). */
+ast::FuncDecl* parse_func(Parser* p) {
+    if (p->failed != 0) { return 0; }
+    lx::Token t = p_peek(p);
+    if (p_kw(p, "func") == 0) {
+        p_error(p, "expected 'func'", t);
+        return 0;
+    }
+    p_advance(p);
+    lx::Token name = p_expect(p, lx::TokenKind::IDENT, "expected function name");
+    return parse_func_tail(p, name.value, "");
+}
+
+/* C-style form: `RetType name(params) { body }` (explicit return type). The
+ * return type is IDENT with an optional '*' (pointer return). */
+ast::FuncDecl* parse_cfunc(Parser* p) {
+    if (p->failed != 0) { return 0; }
+    lx::Token ret = p_peek(p);
+    p_advance(p); /* return-type IDENT */
+    u8 ret_ptr = 0;
+    if (p_check(p, lx::TokenKind::STAR) != 0) { p_advance(p); ret_ptr = 1; }
+    lx::Token name = p_expect(p, lx::TokenKind::IDENT, "expected function name");
+    if (p->failed != 0) { return 0; }
+    byte* ret_ty = ast::make_type_name(p->a, ret.value, ret_ptr);
+    return parse_func_tail(p, name.value, ret_ty);
 }
 
 /* struct Name { type field; ... } -- field types are parsed and skipped; the
@@ -565,11 +624,30 @@ ast::Program* parse_program(Parser* p) {
                 continue;
             }
         } else {
-            ast::FuncDecl* fd = parse_func(p);
-            if (fd != 0) {
-                funcs[n] = fd;
-                n = n + 1;
-                continue;
+            if (p_kw(p, "func") != 0) {
+                ast::FuncDecl* fd = parse_func(p);
+                if (fd != 0) {
+                    funcs[n] = fd;
+                    n = n + 1;
+                    continue;
+                }
+            } else {
+                /* C-style function: `RetType name ( params ) { body }`
+                 * Recognized by IDENT IDENT '(' at the top level. */
+                lx::TokenKind k0 = p_peek(p).kind;
+                lx::TokenKind k1 = lx::TokenKind::EOF;
+                lx::TokenKind k2 = lx::TokenKind::EOF;
+                if (p->pos + 1 < p->toks->length) { k1 = p->toks->data[p->pos + 1].kind; }
+                if (p->pos + 2 < p->toks->length) { k2 = p->toks->data[p->pos + 2].kind; }
+                if (k0 == lx::TokenKind::IDENT && k1 == lx::TokenKind::IDENT &&
+                    k2 == lx::TokenKind::LPAREN) {
+                    ast::FuncDecl* fd = parse_cfunc(p);
+                    if (fd != 0) {
+                        funcs[n] = fd;
+                        n = n + 1;
+                        continue;
+                    }
+                }
             }
         }
         /* Recover from a declaration we could not parse. If recovery made no
