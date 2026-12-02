@@ -68,7 +68,9 @@ u8 op_ige()      { return 0x16; }
 u8 op_jmp()      { return 0x23; }
 u8 op_jz()       { return 0x24; }
 u8 op_jnz()      { return 0x25; }
+u8 op_call()     { return 0x26; }
 u8 op_ret()      { return 0x27; }
+u8 op_retv()     { return 0x28; }
 
 u8 bc_type_i64() { return 1; }   /* VBC_T_I64 */
 u8 bc_type_void() { return 0; }  /* VBC_T_VOID */
@@ -147,16 +149,60 @@ void patch_le32(VecU8* code, u64 patch_pos, u64 target) {
 
 /* ---- local variable slots ---- */
 struct Ctx {
-    byte** names;   /* variable name per slot */
+    byte** names;   /* variable name per slot (per function) */
     u64 nlocals;    /* number of allocated slots */
     u64 cap;
+    /* function table -- shared across the whole program; compile_program sets
+     * these once (the pointer is copied into every function's Ctx). */
+    byte** fnames;
+    u64 nfuncs;
+    u64 fn_cap;
+    /* loop stack for break/continue (per function). Fixed depth/width; the
+     * arrays are malloc'd once in ctx_init (Vatric structs have no array
+     * fields, so these are pointers to flat buffers). */
+    u64* loop_top;     /* [LOOP_MAX] */
+    u64* brk_sites;    /* [LOOP_MAX * BRK_MAX] */
+    u64* brk_n;        /* [LOOP_MAX] */
+    u64* cont_sites;   /* [LOOP_MAX * BRK_MAX] */
+    u64* cont_n;       /* [LOOP_MAX] */
+    u64 loop_depth;
 }
+
+u64 loop_max() { return 8; }
+u64 brk_max() { return 32; }
+
 
 void ctx_init(Ctx* ctx) {
     u64 cap = 64;
     ctx->names = malloc(cap * 8);
     ctx->nlocals = 0;
     ctx->cap = cap;
+    ctx->loop_depth = 0;
+    ctx->fnames = 0;
+    ctx->nfuncs = 0;
+    ctx->fn_cap = 0;
+    ctx->loop_top = malloc(loop_max() * 8);
+    ctx->brk_sites = malloc(loop_max() * brk_max() * 8);
+    ctx->brk_n = malloc(loop_max() * 8);
+    ctx->cont_sites = malloc(loop_max() * brk_max() * 8);
+    ctx->cont_n = malloc(loop_max() * 8);
+}
+
+/* Install the (shared) function table into a per-function Ctx. */
+void ctx_set_ftable(Ctx* ctx, byte** fnames, u64 nfuncs, u64 fn_cap) {
+    ctx->fnames = fnames;
+    ctx->nfuncs = nfuncs;
+    ctx->fn_cap = fn_cap;
+}
+
+/* Look up a function's index by name; -1 (as u64 0xFFFF...) if not found. */
+u64 func_lookup(Ctx* ctx, byte* name) {
+    u64 i = 0;
+    while (i < ctx->nfuncs) {
+        if (lx::streq(ctx->fnames[i], name) != 0) { return i; }
+        i = i + 1;
+    }
+    return 0xFFFFFFFFFFFFFFFF;
 }
 
 /* Declare a new local; returns its slot index. */
@@ -188,6 +234,38 @@ u64 ctx_lookup(Ctx* ctx, byte* name) {
 
 /* Emit a local slot index (u64 counter) as a single byte via low8. */
 void emit_slot(VecU8* c, u64 slot) { pushb(c, low8(slot)); }
+
+/* ---- function table (name -> index) for CALL resolution ---- */
+/* Per-function metadata produced by compile_program, consumed by the driver
+ * when assembling the .vatbc function records. */
+struct FuncRec {
+    byte* name;
+    u64 n_params;
+    u8 ret_type;
+    u64 n_locals;
+    u64 code_offset;
+    u64 code_len;
+}
+struct VecFunc {
+    FuncRec* data;
+    u64 len;
+    u64 cap;
+}
+void vf_push(VecFunc* v, FuncRec r) {
+    if (v->len == v->cap) {
+        u64 nc = v->cap;
+        if (nc == 0) { nc = 8; }
+        while (nc < v->len + 1) { nc = nc * 2; }
+        FuncRec* nd = malloc(nc * 48); /* FuncRec = 6 words = 48 bytes */
+        u64 i = 0;
+        while (i < v->len) { nd[i] = v->data[i]; i = i + 1; }
+        free(v->data);
+        v->data = nd;
+        v->cap = nc;
+    }
+    v->data[v->len] = r;
+    v->len = v->len + 1;
+}
 
 /* ---- expression emission (post-order: lhs, rhs, operator) ---- */
 /* Map an AST binary operator to its VBC opcode. Comparisons produce a 0/1
@@ -222,13 +300,25 @@ void emit_expr(VecU8* c, Ctx* ctx, ast::Expr* e) {
             emit_expr(c, ctx, rhs);
             emit_u8(c, binop_opcode(op));
         }
+        ast::Expr::Call(name, args, nargs) => {
+            /* Push args LEFT-TO-RIGHT so the VM's base = sp - n_params points
+             * at the first argument (which becomes local slot 0). */
+            u64 i = 0;
+            while (i < nargs) {
+                emit_expr(c, ctx, args[i]);
+                i = i + 1;
+            }
+            u64 idx = func_lookup(ctx, name);
+            emit_u8(c, op_call());
+            emit_u32(c, idx);
+        }
         _ => { }
     }
 }
 
 /* Emit a block body (an array of Stmt*). */
-void emit_block(VecU8* c, Ctx* ctx, ast::Stmt** body, i64 n) {
-    i64 i = 0;
+void emit_block(VecU8* c, Ctx* ctx, ast::Stmt** body, u64 n) {
+    u64 i = 0;
     while (i < n) {
         emit_stmt(c, ctx, body[i]);
         i = i + 1;
@@ -281,8 +371,15 @@ void emit_stmt(VecU8* c, Ctx* ctx, ast::Stmt* s) {
             }
         }
         ast::Stmt::WhileStmt(cond, body, nbody) => {
-            /* top: cond; JZ end; body...; JMP top; end: */
-            u64 top = c->len;
+            /* top: cond; JZ end; body...; JMP top; end:
+             * A loop frame is pushed so break/continue inside the body know
+             * where to jump (break -> end, continue -> cond/top). */
+             u64 top = c->len;
+             u64 d = ctx->loop_depth;
+             ctx->loop_top[d] = top;
+             ctx->brk_n[d] = 0;
+             ctx->cont_n[d] = 0;
+             ctx->loop_depth = d + 1;
             emit_expr(c, ctx, cond);
             emit_u8(c, op_jz());
             u64 jz_pos = c->len;
@@ -294,6 +391,40 @@ void emit_stmt(VecU8* c, Ctx* ctx, ast::Stmt* s) {
             u64 end = c->len;
             patch_le32(c, jz_pos, end);          /* cond false -> end */
             patch_le32(c, jmp_pos, top);         /* loop back -> cond */
+            /* Patch break sites -> end, continue sites -> top (cond). */
+            u64 bi = 0;
+            while (bi < ctx->brk_n[d]) {
+                patch_le32(c, ctx->brk_sites[d * brk_max() + bi], end);
+                bi = bi + 1;
+            }
+            u64 ci = 0;
+            while (ci < ctx->cont_n[d]) {
+                patch_le32(c, ctx->cont_sites[d * brk_max() + ci], top);
+                ci = ci + 1;
+            }
+            ctx->loop_depth = d;
+        }
+        ast::Stmt::BreakStmt => {
+            /* JMP end-of-loop (patched when the enclosing while finishes). */
+            if (ctx->loop_depth > 0) {
+                u64 d = ctx->loop_depth - 1;
+                emit_u8(c, op_jmp());
+                u64 pos = c->len;   /* operand position (after the opcode) */
+                emit_u32(c, 0);
+                ctx->brk_sites[d * brk_max() + ctx->brk_n[d]] = pos;
+                ctx->brk_n[d] = ctx->brk_n[d] + 1;
+            }
+        }
+        ast::Stmt::ContinueStmt => {
+            /* JMP loop condition (top); patched when the while finishes. */
+            if (ctx->loop_depth > 0) {
+                u64 d = ctx->loop_depth - 1;
+                emit_u8(c, op_jmp());
+                u64 pos = c->len;   /* operand position (after the opcode) */
+                emit_u32(c, 0);
+                ctx->cont_sites[d * brk_max() + ctx->cont_n[d]] = pos;
+                ctx->cont_n[d] = ctx->cont_n[d] + 1;
+            }
         }
         _ => { }
     }
@@ -817,4 +948,63 @@ u8 low8_i(i64 v) {
     if (m == 254) { return 254; }
     if (m == 255) { return 255; }
     return 0;
+}
+
+/* ---- whole-program compilation (multi-function) ---- */
+/* Two passes over the program's function declarations:
+ *   Pass 1 registers every function name -> index (so calls to functions
+ *   defined later in the file -- forward references -- resolve).
+ *   Pass 2 emits each body into the SHARED code blob, recording its
+ *   code_offset (the blob length before the body) and code_len.
+ * All functions live in one blob, so the relative jump offsets computed by
+ * patch_le32 (target - (patch_pos + 3)) stay correct regardless of how many
+ * functions precede a given one. */
+void compile_program(ast::Program* prog, VecU8* code, VecFunc* funcs) {
+    u64 nf = prog->nfuncs;
+
+    /* shared function-name table (byte**) used for CALL index resolution */
+    u64 nfalloc = 1;
+    if (nf > 0) { nfalloc = nf; }
+    byte** fnames = malloc(nfalloc * 8);
+
+    /* pass 1: register names + signatures */
+    u64 i = 0;
+    while (i < nf) {
+        ast::FuncDecl* fd = prog->funcs[i];
+        fnames[i] = fd->name;
+        FuncRec r;
+        r.name = fd->name;
+        r.n_params = fd->nparams;
+        r.ret_type = bc_type_i64();
+        r.n_locals = fd->nparams;
+        r.code_offset = 0;
+        r.code_len = 0;
+        vf_push(funcs, r);
+        i = i + 1;
+    }
+
+    /* pass 2: emit bodies into the shared blob */
+    i = 0;
+    while (i < nf) {
+        ast::FuncDecl* fd = prog->funcs[i];
+        Ctx ctx;
+        ctx_init(&ctx);
+        ctx_set_ftable(&ctx, fnames, nf, nf);
+        /* params occupy local slots 0 .. nparams-1 (VM: base = sp - n_params) */
+        u64 pi = 0;
+        while (pi < fd->nparams) {
+            ctx_declare(&ctx, fd->params[pi].name);
+            pi = pi + 1;
+        }
+        u64 off = code->len;
+        emit_block(code, &ctx, fd->body, fd->nbody);
+        /* fallback return so the body never runs off its end */
+        emit_u8(code, op_push_i64());
+        emit_i64(code, 0);
+        emit_u8(code, op_ret());
+        funcs->data[i].n_locals = ctx.nlocals;
+        funcs->data[i].code_offset = off;
+        funcs->data[i].code_len = code->len - off;
+        i = i + 1;
+    }
 }

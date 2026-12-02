@@ -25,7 +25,8 @@ enum BinOp {
 enum Expr {
     IntLit(i64),
     Var(byte*),
-    Binary(Expr*, BinOp, Expr*)
+    Binary(Expr*, BinOp, Expr*),
+    Call(byte*, Expr**, u64)
 }
 
 /* Statements. */
@@ -34,8 +35,10 @@ enum Stmt {
     AssignStmt(byte*, Expr*),
     ReturnStmt(Expr*),
     ExprStmt(Expr*),
-    IfStmt(Expr*, Stmt**, i64, Stmt**, i64),
-    WhileStmt(Expr*, Stmt**, i64)
+    IfStmt(Expr*, Stmt**, u64, Stmt**, u64),
+    WhileStmt(Expr*, Stmt**, u64),
+    BreakStmt,
+    ContinueStmt
 }
 
 /* A function parameter: `type name`. */
@@ -51,15 +54,15 @@ struct FuncDecl {
     byte* name;
     byte* ret;
     Param* params;
-    i64 nparams;
+    u64 nparams;
     Stmt** body;
-    i64 nbody;
+    u64 nbody;
 }
 
 /* A parsed compilation unit: a list of function declarations. */
 struct Program {
     FuncDecl** funcs;
-    i64 nfuncs;
+    u64 nfuncs;
 }
 
 /* Fixed arena stride for one AST node (Expr / Stmt). The largest variant
@@ -85,6 +88,17 @@ Expr* new_var(mem::Arena* a, byte* name) {
 Expr* new_binary(mem::Arena* a, Expr* lhs, BinOp op, Expr* rhs) {
     Expr* e = mem::arena_alloc(a, node_sz());
     *e = Expr::Binary(lhs, op, rhs);
+    return e;
+}
+
+/* Allocate an Expr* array from the arena (for call argument lists). */
+Expr** new_expr_array(mem::Arena* a, u64 cap) {
+    return mem::arena_alloc(a, cap * 8); /* one Expr* slot = 8 bytes */
+}
+
+Expr* new_call(mem::Arena* a, byte* name, Expr** args, u64 nargs) {
+    Expr* e = mem::arena_alloc(a, node_sz());
+    *e = Expr::Call(name, args, nargs);
     return e;
 }
 
@@ -117,15 +131,27 @@ Stmt** new_stmt_array(mem::Arena* a, u64 cap) {
     return mem::arena_alloc(a, cap * 8); /* one Stmt* slot = 8 bytes */
 }
 
-Stmt* new_if(mem::Arena* a, Expr* cond, Stmt** then_body, i64 nthen,
-             Stmt** else_body, i64 nelse) {
+Stmt* new_if(mem::Arena* a, Expr* cond, Stmt** then_body, u64 nthen,
+             Stmt** else_body, u64 nelse) {
     Stmt* s = mem::arena_alloc(a, node_sz());
     *s = Stmt::IfStmt(cond, then_body, nthen, else_body, nelse);
     return s;
 }
 
-Stmt* new_while(mem::Arena* a, Expr* cond, Stmt** body, i64 nbody) {
+Stmt* new_while(mem::Arena* a, Expr* cond, Stmt** body, u64 nbody) {
     Stmt* s = mem::arena_alloc(a, node_sz());
     *s = Stmt::WhileStmt(cond, body, nbody);
+    return s;
+}
+
+Stmt* new_break(mem::Arena* a) {
+    Stmt* s = mem::arena_alloc(a, node_sz());
+    *s = Stmt::BreakStmt;
+    return s;
+}
+
+Stmt* new_continue(mem::Arena* a) {
+    Stmt* s = mem::arena_alloc(a, node_sz());
+    *s = Stmt::ContinueStmt;
     return s;
 }

@@ -22,12 +22,38 @@ extern public byte* getenv(byte* name);
 extern public void* fopen(byte* filename, byte* mode);
 extern public u64 fwrite(byte* ptr, u64 size, u64 nmemb, void* stream);
 extern public int fclose(void* stream);
+extern public int chdir(byte* path);
 
-/* Assemble the .vatbc module image around an already-emitted `code` buffer.
- * Layout mirrors the C serializer (vatr_bc_write): magic + version + endian +
- * reserved, then the const table (empty), string blob (empty), code blob, one
- * function record, and the entry index. */
-void assemble(cg::VecU8* file, cg::VecU8* code, u64 nlocals) {
+/* The standard-library modules are imported by relative path, which the
+ * compiler resolves against the process CWD. When run from a different
+ * directory (e.g. the test harness runs the binary from the build dir), chdir
+ * to the source root first so the module imports resolve. */
+void chdir_to_srcroot() {
+    byte* root = getenv("VATR_SRC_ROOT");
+    if (root != 0) { chdir(root); }
+}
+
+/* NUL-terminated string equality (for locating the "main" entry function). */
+u8 streq_lit(byte* a, byte* b) {
+    u64 i = 0;
+    u8 ca = a[0];
+    while (ca != 0) {
+        u8 cb = b[i];
+        if (ca != cb) { return 0; }
+        i = i + 1;
+        ca = a[i];
+    }
+    u8 cb = b[i];
+    if (cb != 0) { return 0; }
+    return 1;
+}
+
+/* Assemble the .vatbc module image around an already-emitted `code` blob and
+ * the per-function metadata in `funcs`. Layout mirrors the C serializer
+ * (vatr_bc_write): magic + version + endian + reserved, then the const table
+ * (empty), string blob (empty), code blob, one record per function, and the
+ * entry index (the function named "main"). */
+void assemble(cg::VecU8* file, cg::VecU8* code, cg::VecFunc* funcs) {
     /* magic "VBC\x01" */
     cg::pushb(file, 'V');
     cg::pushb(file, 'B');
@@ -44,15 +70,31 @@ void assemble(cg::VecU8* file, cg::VecU8* code, u64 nlocals) {
         cg::pushb(file, code->data[i]);
         i = i + 1;
     }
-    cg::emit_u32(file, 1);       /* n_funcs */
-    /* function record for the entry (index 0) */
-    cg::emit_u32(file, 0);       /* code_offset */
-    cg::pushb(file, 0);          /* n_params */
-    cg::pushb(file, cg::bc_type_i64());  /* ret_type: i64 */
-    cg::emit_u32(file, nlocals); /* n_locals */
-    /* no param_types (n_params == 0) */
-    cg::emit_u32(file, code->len);   /* code_len */
-    cg::emit_u32(file, 0);       /* entry index */
+    cg::emit_u32(file, funcs->len);   /* n_funcs */
+    i = 0;
+    while (i < funcs->len) {
+        cg::FuncRec r = funcs->data[i];
+        cg::emit_u32(file, r.code_offset);
+        cg::pushb(file, cg::low8(r.n_params));   /* n_params (u8) */
+        cg::pushb(file, r.ret_type);             /* ret_type (u8) */
+        cg::emit_u32(file, r.n_locals);          /* n_locals */
+        /* param_types: all i64 (bc_type_i64) for the current subset */
+        u64 p = 0;
+        while (p < r.n_params) {
+            cg::pushb(file, cg::bc_type_i64());
+            p = p + 1;
+        }
+        cg::emit_u32(file, r.code_len);
+        i = i + 1;
+    }
+    /* entry = index of "main" (0 if absent; the VM requires n_funcs >= 1) */
+    u64 entry = 0;
+    i = 0;
+    while (i < funcs->len) {
+        if (streq_lit(funcs->data[i].name, "main") != 0) { entry = i; }
+        i = i + 1;
+    }
+    cg::emit_u32(file, entry);
 }
 
 i32 main() {
@@ -61,7 +103,9 @@ i32 main() {
 
     /* The program to compile: VATR_SRC if set, else the task's test program. */
     byte* src = getenv("VATR_SRC");
-    if (src == 0) { src = "var a = 1 + 2 * 3; return a;"; }
+    if (src == 0) {
+        src = "func add(i64 a, i64 b) { return a + b; } func main() { return add(1, 2 * 3); }";
+    }
     u64 srclen = 0;
     while (src[srclen] != 0) { srclen = srclen + 1; }
 
@@ -74,35 +118,30 @@ i32 main() {
     toks.capacity = tcap;
     lx::lex(src, srclen, &a, &toks);
 
-    /* 2) parse + 3) emit (post-order, with backpatching inside emit_stmt) */
+    /* 2) parse the whole program (all function declarations) */
     ps::Parser* parser = ps::parser_new(&a, &toks);
+    ast::Program* prog = ps::parse_program(parser);
+
+    /* 3) compile: emit every function body into one shared code blob */
     cg::VecU8 code;
-    code.data = malloc(256);
+    code.data = malloc(512);
     code.len = 0;
-    code.cap = 256;
-    cg::Ctx ctx;
-    cg::ctx_init(&ctx);
+    code.cap = 512;
+    cg::VecFunc funcs;
+    u64 fcap = 8;
+    funcs.data = malloc(fcap * 48);
+    funcs.len = 0;
+    funcs.cap = fcap;
+    cg::compile_program(prog, &code, &funcs);
 
-    while (parser->failed == 0) {
-        ast::Stmt* s = ps::parse_stmt(parser);
-        if (parser->failed != 0) { break; }
-        if (s == 0) { break; }
-        cg::emit_stmt(&code, &ctx, s);
-    }
-
-    /* fallback return so execution never runs off the end */
-    cg::emit_u8(&code, cg::op_push_i64());
-    cg::emit_i64(&code, 0);
-    cg::emit_u8(&code, cg::op_ret());
-
-    /* 4) assemble the module image */
+    /* 4) assemble the module image (one record per function) */
     cg::VecU8 file;
-    file.data = malloc(1024);
+    file.data = malloc(2048);
     file.len = 0;
-    file.cap = 1024;
-    assemble(&file, &code, ctx.nlocals);
+    file.cap = 2048;
+    assemble(&file, &code, &funcs);
 
-    /* 5) write test.vatbc, verifying fwrite wrote every byte */
+    /* 5) write the .vatbc, verifying fwrite wrote every byte */
     void* f = fopen(out_path, "w");
     if (f == 0) {
         __vatr_print("codegen: cannot open output file");
@@ -119,5 +158,6 @@ i32 main() {
     free(toks.data);
     free(code.data);
     free(file.data);
+    free(funcs.data);
     return 0;
 }

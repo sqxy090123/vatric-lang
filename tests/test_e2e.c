@@ -752,7 +752,10 @@ static void codegen_check(const char *vatricc, const char *vatrvm,
     const char *co[] = {vatricc, src, "-o", compiler, NULL};
     CHECK_EQ(run_cmd(co, 1), 0);
 
-    /* run it to emit bytecode (VATR_OUT supplies the filename without argv) */
+    /* run it to emit bytecode (VATR_OUT supplies the filename without argv;
+     * VATR_SRC_ROOT lets the driver chdir so its relative module imports
+     * resolve regardless of the harness CWD) */
+    setenv("VATR_SRC_ROOT", src_root, 1);
     setenv("VATR_OUT", vatbc, 1);
     const char *gen[] = {compiler, NULL};
     CHECK_EQ(run_cmd(gen, 1), 0);
@@ -770,8 +773,8 @@ static void codegen_check(const char *vatricc, const char *vatrvm,
     /* backpatching: a while loop summing 0+1+2+3+4 must exit 10. This proves
      * the JZ (exit) and JMP (loop-back) operands are patched correctly. */
     setenv("VATR_SRC",
-           "var s = 0; var i = 0; while (i < 5) { s = s + i; i = i + 1; } "
-           "return s;", 1);
+           "func main() { var s = 0; var i = 0; "
+           "while (i < 5) { s = s + i; i = i + 1; } return s; }", 1);
     snprintf(vatbc, sizeof(vatbc), "%s/while.vatbc", tmp_dir);
     setenv("VATR_OUT", vatbc, 1);
     CHECK_EQ(run_cmd(gen, 1), 0);
@@ -780,13 +783,29 @@ static void codegen_check(const char *vatricc, const char *vatrvm,
 
     /* backpatching: if/else selecting the max of 3 and 7 must exit 7. */
     setenv("VATR_SRC",
-           "var a = 3; var b = 7; var m = 0; "
-           "if (a < b) { m = b; } else { m = a; } return m;", 1);
+           "func main() { var a = 3; var b = 7; var m = 0; "
+           "if (a < b) { m = b; } else { m = a; } return m; }", 1);
     snprintf(vatbc, sizeof(vatbc), "%s/ifelse.vatbc", tmp_dir);
     setenv("VATR_OUT", vatbc, 1);
     CHECK_EQ(run_cmd(gen, 1), 0);
     const char *rune[] = {vatrvm, vatbc, NULL};
     CHECK_EQ(run_cmd(rune, 1), 7);
+
+    /* multi-function + break: add/mul/main call each other; a while loop with
+     * an early `break` sums mul(i,2) for i=0..4 -> 0+2+4+6+8 = 20. Exercises
+     * CALL func_idx resolution, cross-function calls, and break backpatching
+     * all at once. */
+    setenv("VATR_SRC",
+           "func add(i64 a, i64 b) { return a + b; } "
+           "func mul(i64 a, i64 b) { return a * b; } "
+           "func main() { var sum = 0; var i = 0; "
+           "while (i < 10) { if (i == 5) { break; } "
+           "sum = add(sum, mul(i, 2)); i = i + 1; } return sum; }", 1);
+    snprintf(vatbc, sizeof(vatbc), "%s/three.vatbc", tmp_dir);
+    setenv("VATR_OUT", vatbc, 1);
+    CHECK_EQ(run_cmd(gen, 1), 0);
+    const char *run3[] = {vatrvm, vatbc, NULL};
+    CHECK_EQ(run_cmd(run3, 1), 20);
     unsetenv("VATR_SRC");
     unsetenv("VATR_OUT");
 }

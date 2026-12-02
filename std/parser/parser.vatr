@@ -165,7 +165,26 @@ ast::Expr* parse_primary(Parser* p) {
     }
     if (t.kind == lx::TokenKind::IDENT) {
         p_advance(p);
-        return ast::new_var(p->a, t.value);
+        /* `name` is a bare variable; `name(args)` is a function call. */
+        if (p_check(p, lx::TokenKind::LPAREN) == 0) {
+            return ast::new_var(p->a, t.value);
+        }
+        p_advance(p); /* '(' */
+        ast::Expr** args = ast::new_expr_array(p->a, call_arg_cap());
+        u64 nargs = 0;
+        if (p_check(p, lx::TokenKind::RPAREN) == 0) {
+            while (true) {
+                ast::Expr* a = parse_expr(p);
+                if (p->failed != 0) { return 0; }
+                args[nargs] = a;
+                nargs = nargs + 1;
+                if (p_match(p, lx::TokenKind::COMMA) != 0) { continue; }
+                break;
+            }
+        }
+        p_expect(p, lx::TokenKind::RPAREN, "expected ')' after call arguments");
+        if (p->failed != 0) { return 0; }
+        return ast::new_call(p->a, t.value, args, nargs);
     }
     if (t.kind == lx::TokenKind::LPAREN) {
         p_advance(p);
@@ -234,11 +253,11 @@ ast::Expr* parse_expr(Parser* p) {
 /* Parse `{ stmt* }` into an arena-allocated array of Stmt*. Returns the array
  * and writes the count to *n_out. Uses a fixed body capacity (Vatric has no
  * vectors here). */
-ast::Stmt** parse_block(Parser* p, i64* n_out) {
+ast::Stmt** parse_block(Parser* p, u64* n_out) {
     *n_out = 0;
     p_expect(p, lx::TokenKind::LBRACE, "expected '{' to open a block");
     ast::Stmt** body = ast::new_stmt_array(p->a, body_cap());
-    i64 n = 0;
+    u64 n = 0;
     while (p_check(p, lx::TokenKind::RBRACE) == 0 &&
            p_check(p, lx::TokenKind::EOF) == 0 && p->failed == 0) {
         ast::Stmt* s = parse_stmt(p);
@@ -256,9 +275,9 @@ ast::Stmt* parse_if(Parser* p) {
     p_expect(p, lx::TokenKind::LPAREN, "expected '(' after 'if'");
     ast::Expr* cond = parse_expr(p);
     p_expect(p, lx::TokenKind::RPAREN, "expected ')' after if condition");
-    i64 nthen = 0;
+    u64 nthen = 0;
     ast::Stmt** then_body = parse_block(p, &nthen);
-    i64 nelse = 0;
+    u64 nelse = 0;
     ast::Stmt** else_body = 0;
     if (p_kw(p, "else") != 0) {
         p_advance(p); /* 'else' */
@@ -273,7 +292,7 @@ ast::Stmt* parse_while(Parser* p) {
     p_expect(p, lx::TokenKind::LPAREN, "expected '(' after 'while'");
     ast::Expr* cond = parse_expr(p);
     p_expect(p, lx::TokenKind::RPAREN, "expected ')' after while condition");
-    i64 nbody = 0;
+    u64 nbody = 0;
     ast::Stmt** body = parse_block(p, &nbody);
     if (p->failed != 0) { return 0; }
     return ast::new_while(p->a, cond, body, nbody);
@@ -303,6 +322,16 @@ ast::Stmt* parse_stmt(Parser* p) {
 
     if (p_kw(p, "if") != 0) { return parse_if(p); }
     if (p_kw(p, "while") != 0) { return parse_while(p); }
+    if (p_kw(p, "break") != 0) {
+        p_advance(p);
+        p_expect(p, lx::TokenKind::SEMI, "expected ';' after 'break'");
+        return ast::new_break(p->a);
+    }
+    if (p_kw(p, "continue") != 0) {
+        p_advance(p);
+        p_expect(p, lx::TokenKind::SEMI, "expected ';' after 'continue'");
+        return ast::new_continue(p->a);
+    }
 
     /* assignment: IDENT '=' expr ';'  (the '=' here is ASSIGN, not EQEQ) */
     if (t.kind == lx::TokenKind::IDENT) {
@@ -329,6 +358,7 @@ ast::Stmt* parse_stmt(Parser* p) {
 
 /* Fixed capacities for arena-allocated arrays (Vatric has no vectors here). */
 u64 param_cap() { return 16; }
+u64 call_arg_cap() { return 16; }
 u64 param_sz() { return 16; }   /* ast::Param = byte* + byte* */
 u64 body_cap() { return 64; }
 u64 ptr_sz() { return 8; }      /* one ast::Stmt* slot */
@@ -348,7 +378,7 @@ ast::FuncDecl* parse_func(Parser* p) {
     p_expect(p, lx::TokenKind::LPAREN, "expected '(' after function name");
 
     ast::Param* params = mem::arena_alloc(p->a, param_cap() * param_sz());
-    i64 nparams = 0;
+    u64 nparams = 0;
     if (p_check(p, lx::TokenKind::RPAREN) == 0) {
         while (true) {
             lx::Token ty = p_expect(p, lx::TokenKind::IDENT, "expected parameter type");
@@ -365,7 +395,7 @@ ast::FuncDecl* parse_func(Parser* p) {
     p_expect(p, lx::TokenKind::LBRACE, "expected '{' to open function body");
 
     ast::Stmt** body = mem::arena_alloc(p->a, body_cap() * ptr_sz());
-    i64 nbody = 0;
+    u64 nbody = 0;
     while (p_check(p, lx::TokenKind::RBRACE) == 0 &&
            p_check(p, lx::TokenKind::EOF) == 0) {
         ast::Stmt* s = parse_stmt(p);
@@ -393,7 +423,7 @@ ast::FuncDecl* parse_func(Parser* p) {
 /* program: a sequence of function declarations. */
 ast::Program* parse_program(Parser* p) {
     ast::FuncDecl** funcs = mem::arena_alloc(p->a, body_cap() * ptr_sz());
-    i64 n = 0;
+    u64 n = 0;
     while (p_check(p, lx::TokenKind::EOF) == 0) {
         ast::FuncDecl* fd = parse_func(p);
         if (p->failed != 0) {

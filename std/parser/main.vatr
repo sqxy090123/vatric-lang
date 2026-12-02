@@ -166,7 +166,7 @@ u64 print_func(byte* buf, u64 p, ast::FuncDecl* fd) {
     p = append_str(buf, p, "FuncDecl(");
     p = append_str(buf, p, fd->name);
     p = append_str(buf, p, " params[");
-    i64 i = 0;
+    u64 i = 0;
     while (i < fd->nparams) {
         if (i > 0) { p = append_str(buf, p, ", "); }
         p = append_str(buf, p, fd->params[i].ty);
