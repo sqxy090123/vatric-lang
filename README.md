@@ -400,11 +400,21 @@ vatrvm    -> demo.vatbc -> exit 202   (count_primes(50)+collatz_len(27)+fib(10)+
 - 代码生成：struct 尺寸表 + `size_of_type`/`elem_stride`/`stride_of_expr`；`base[idx]` = `base + idx*步长` 再 `DEREF`；`&base[idx]` 只算地址不 DEREF；`base[idx]=v` = 地址 + `STOREF`。步长按基类型推导——`byte*` 步长 1，`struct*` 步长为 struct 尺寸。
 - 验证：`i64*` 数组 `p[i]` 读写求和（exit 90）；类型化 `struct*` 数组 `&arr[i]` + `q->x`（步长 16，exit 13）。
 
-### 关键发现：memory.vatr 的真正门槛
+### 关键发现：memory.vatr 的真正门槛（已突破）
 
-诚实评估后：**memory.vatr 不用 enum/match**（0 次），所以原定的「子任务 C（VM enum/match）」对编译它并非必需。它真正的门槛是——**memory.vatr 用 C 式类型化 Vatric 写成**（`byte* arena_alloc(Arena* a, u64 n)`、`BlockMeta* cur = ...`、`u64 needed = ...`），而当前 Vatric 解析器只认 `func`/`var` 玩具子集，不接受这些。因此 `vatc_vatr` 现在编译 memory.vatr 会把所有函数静默丢弃。
+诚实评估后：**memory.vatr 不用 enum/match**（0 次），所以原定的「子任务 C（VM enum/match）」对编译它并非必需。它真正的门槛是——**memory.vatr 用 C 式类型化 Vatric 写成**（`byte* arena_alloc(Arena* a, u64 n)`、`BlockMeta* cur = ...`、`u64 needed = ...`），而 Vatric 解析器原先只认 `func`/`var` 玩具子集。
 
-**通往 memory.vatr 的关键路径**（重排后）：先让解析器接受 **C 式类型化声明**（带返回类型的函数 + 类型化局部变量）。一旦解析器能读 memory.vatr 语法，子任务 B 的步长机制（已就绪）可直接用上。enum/match（子任务 C）和 VM 文件 IO 原生（子任务 D）推后——前者 memory.vatr 用不到，后者走 C-Target 路径（子任务 E，借 gcc libc）可绕开。
+**这个门槛已突破**——解析器现在接受：
+- **C 式函数定义**：`RetType name(params) { body }`（显式返回类型，无 `func` 关键字）。`parse_func` 重构出共享的 `parse_func_tail`（参数+函数体），玩具形式 `parse_func` 和新 `parse_cfunc` 复用；`parse_program` 用 `IDENT IDENT '('` 识别 C 式形式。
+- **类型化局部声明**：`Type name = expr;` / `Type* name = expr;` / `Type name;`（无初始化），用 `IDENT [STAR] IDENT ('='|';')` 前瞻识别。
+- **点成员访问**：`.`（DOT）与 `->`（ARROW）并列，支持 `base.field` 和 `base.field = value`（值 struct 如 `Arena a; a.count = 0`）。
+
+**结果**：memory.vatr 现在编译到 **133 字节** `.vatbc`（从 30 字节/0 函数大幅提升）——它的函数首次在解析后存活。
+
+**通往 memory.vatr 在 VM 上全跑通的剩余项**：
+- **struct 按值返回**：`Arena arena_new()` 返回 24 字节 struct，而 VM 的 `RET` 只返回一个 8 字节槽。这在 **C-Target 路径（子任务 E，gcc 原生按值返回 struct）** 下自然解决——进一步印证 C-Target 是 Stage 1/2 自举接力的路线。
+- **整 struct 拷贝**：`nb[i] = a->blocks[i]`（24 字节结构体赋值，VM 单次 `STOREF` 只写 8 字节）。
+- **子任务 E（C-Target 生成器）**：让 codegen 支持 `--target=c` 输出 .c 并经 gcc 编译成原生可执行文件，是双后端自举接力的关键。
 
 ## 测试
 
