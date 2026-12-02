@@ -1,0 +1,75 @@
+/* selfhost_demo.vatr -- a non-trivial program written strictly inside the
+ * subset that the pure-Vatric compiler (std/lexer + std/parser + std/codegen)
+ * supports: functions, local vars, while, if/else, early return, recursion,
+ * and arithmetic including division-based modulo (there is no `%` operator
+ * yet, so `a mod b` is written `a - (a / b) * b`). No pointers, structs,
+ * enums or externs. Identifiers use underscores.
+ *
+ * The self-hosting compiler `vatc_vatr` (the Vatric lexer/parser/codegen
+ * compiled by the C vatricc) compiles THIS file to a .vatbc, and vatrvm runs
+ * it -- proving the Vatric-written compiler compiles a real program.
+ *
+ * main returns count_primes(50) + collatz_len(27) + fib(10) + gcd(1071,462)
+ *           = 15 + 111 + 55 + 21 = 202 (fits the VM's 8-bit exit code).
+ */
+
+func is_prime(i64 n) {
+    if (n < 2) { return 0; }
+    if (n < 4) { return 1; }
+    if (n - (n / 2) * 2 == 0) { return 0; }
+    var i = 3;
+    while (i * i <= n) {
+        if (n - (n / i) * i == 0) { return 0; }
+        i = i + 2;
+    }
+    return 1;
+}
+
+func count_primes(i64 limit) {
+    var count = 0;
+    var n = 2;
+    while (n <= limit) {
+        if (is_prime(n) == 1) { count = count + 1; }
+        n = n + 1;
+    }
+    return count;
+}
+
+func collatz_len(i64 n) {
+    var steps = 0;
+    while (n != 1) {
+        if (n - (n / 2) * 2 == 0) {
+            n = n / 2;
+        } else {
+            n = 3 * n + 1;
+        }
+        steps = steps + 1;
+    }
+    return steps;
+}
+
+func fib(i64 n) {
+    var a = 0;
+    var b = 1;
+    var i = 0;
+    while (i < n) {
+        var t = a + b;
+        a = b;
+        b = t;
+        i = i + 1;
+    }
+    return a;
+}
+
+func gcd(i64 a, i64 b) {
+    if (b == 0) { return a; }
+    return gcd(b, a - (a / b) * b);
+}
+
+func main() {
+    var p = count_primes(50);
+    var c = collatz_len(27);
+    var f = fib(10);
+    var g = gcd(1071, 462);
+    return p + c + f + g;
+}

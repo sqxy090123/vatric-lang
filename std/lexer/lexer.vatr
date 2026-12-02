@@ -176,7 +176,12 @@ u64 scan_alnum(byte* src, u64 len, u64 pos) {
             if (is_digit(c) != 0) {
                 pos = pos + 1;
             } else {
-                break;
+                /* underscore continues an identifier (e.g. `is_prime`) */
+                if (c == '_') {
+                    pos = pos + 1;
+                } else {
+                    break;
+                }
             }
         }
     }
@@ -201,11 +206,38 @@ void lex(byte* src, u64 len, mem::Arena* a, VecToken* toks) {
     u64 line = 1;
     while (pos < len) {
         u8 c = src[pos];
+        // Comments: nested block comment, or line comment.
+        if (c == '/' && pos + 1 < len) {
+            u8 n = src[pos + 1];
+            if (n == '*') {
+                i64 depth = 1;
+                pos = pos + 2;
+                while (pos < len && depth > 0) {
+                    if (src[pos] == '*' && pos + 1 < len && src[pos + 1] == '/') {
+                        depth = depth - 1;
+                        pos = pos + 2;
+                    } else {
+                        if (src[pos] == '/' && pos + 1 < len && src[pos + 1] == '*') {
+                            depth = depth + 1;
+                            pos = pos + 2;
+                        } else {
+                            if (src[pos] == '\n') { line = line + 1; }
+                            pos = pos + 1;
+                        }
+                    }
+                }
+                continue;
+            }
+            if (n == '/') {
+                while (pos < len && src[pos] != '\n') { pos = pos + 1; }
+                continue;
+            }
+        }
         if (c == '\n') { line = line + 1; }
         if (is_space(c) != 0) {
             pos = pos + 1;
         } else {
-            if (is_alpha(c) != 0) {
+            if (is_alpha(c) != 0 || c == '_') {
                 u64 start = pos;
                 u64 end = scan_alnum(src, len, pos);
                 byte* w = copy_range(a, src, start, end);

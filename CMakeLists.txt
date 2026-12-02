@@ -72,3 +72,9 @@ add_test(NAME test_e2e COMMAND test_e2e
     $<TARGET_FILE:vatricc> $<TARGET_FILE:vatrvm>
     ${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures
     ${CMAKE_CURRENT_SOURCE_DIR})
+
+# Self-hosting subset demo (task 16 step 1): the Vatric-written compiler
+# (vatc_vatr) compiles a real program and the result runs on the VM.
+add_test(NAME selfhost_demo
+    COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/selfhost_demo.sh
+    $<TARGET_FILE:vatricc> $<TARGET_FILE:vatrvm>)

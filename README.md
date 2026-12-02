@@ -349,6 +349,22 @@ Vatric 源码 -> Lexer -> Parser (AST) -> Codegen (VBC) -> test.vatbc -> vatrvm
 - **固定容量函数数组溢出**：`parse_program` 用固定 `body_cap()`（64）槽位的 `funcs` 数组，超过即写越界。修复：按 token 数（函数数的上界）分配。
 - **恢复死循环 → SIGSEGV**：解析到 `struct`/`enum`/`match`/`extern` 等不支持构造时，panic 恢复 `p_synchronize` 遇 `}` 不前进，`parse_program` 循环卡死并越界写 → 段错误。修复：恢复后若位置未前进则强制 `p_advance`，并以 `fd != 0` 判定成功（原先用粘滞的 `p->failed` 标志，会误丢弃后续成功解析的函数）。现在编译器遇到不支持的构造能优雅跳过而非崩溃。
 
+### 自举子集 Demo（任务 16 步骤 1：已跑通）
+
+在通往完全自举的路上，先证明了**纯 Vatric 编译器确实能编译非平凡程序**。`tests/fixtures/selfhost_demo.vatr` 是一个完全不用指针/struct/enum 的程序：多函数（`is_prime`/`count_primes`/`collatz_len`/`fib`/`gcd`/`main`）、`while`、`if`/`else`、递归（`gcd`）、减法模拟取模（`a - (a/b)*b`）、下划线标识符。完整管线：
+
+```
+C vatricc -> vatc_vatr (Vatric 编译器)
+vatc_vatr -> selfhost_demo.vatr -> demo.vatbc
+vatrvm    -> demo.vatbc -> exit 202   (count_primes(50)+collatz_len(27)+fib(10)+gcd(1071,462) = 15+111+55+21)
+```
+
+`ctest -R selfhost_demo` 把这条管线做成回归测试。为了让 demo 跑通，**又发现并修复了两个纯 Vatric 词法分析器的真实 bug**（两者都是自举的硬阻塞，因为编译器自身源码大量使用）：
+- **标识符不支持下划线**：`is_alpha` 只认 `a-z`/`A-Z`，`scan_alnum` 只认字母+数字，导致 `is_prime` 被切成 `is`+`_`+`prime`，解析直接崩。修复：`scan_alnum` 与词首判断都接受 `_`（标识符 = 字母/下划线开头，后接字母/数字/下划线）。
+- **不支持注释**：`lex` 完全没有注释跳过逻辑，源文件里的 `/* ... */` 和 `//` 会被当成 token，带注释头的文件解析成 0 个函数。修复：在 `lex` 主循环加入注释跳过——支持**嵌套块注释**（与 C 版一致，`/* /* */ */`）和行注释 `//`，并正确累计行号。
+
+这两处 + 前面的解析器健壮性修复，都是自举路上「用 Vatric 编译器处理真实 Vatric 源码」时暴露的真实缺陷。
+
 ## 测试
 
 - `tests/test_lexer.c`、`tests/test_parser.c`、`tests/test_typecheck.c`：单元测试
