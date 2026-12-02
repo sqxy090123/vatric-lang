@@ -158,8 +158,17 @@ void patch_le32(VecU8* code, u64 patch_pos, u64 target) {
 /* ---- local variable slots ---- */
 struct Ctx {
     byte** names;   /* variable name per slot (per function) */
-    u64 nlocals;    /* number of allocated slots */
+    byte** types;   /* declared type name per slot ("" = inferred/unknown) */
+    u64 nlocals;    /* number of ACTIVE slots (scope-adjusted; truncated on pop) */
     u64 cap;
+    u64 max_locals; /* high-water mark of nlocals (the function's n_locals) */
+    /* Scope stack for proper shadowing: scope_starts[d] is the value nlocals
+     * had when scope d was pushed. Popping a scope truncates nlocals back to
+     * that marker, removing the scope's bindings so an outer name shadowed by
+     * an inner one becomes visible again. Lookup walks high->low (innermost
+     * first). */
+    u64* scope_starts; /* [SCOPE_MAX] */
+    u64 scope_depth;
     /* function table -- shared across the whole program; compile_program sets
      * these once (the pointer is copied into every function's Ctx). */
     byte** fnames;
@@ -185,14 +194,18 @@ struct Ctx {
 
 u64 loop_max() { return 8; }
 u64 brk_max() { return 32; }
+u64 scope_max() { return 64; }   /* max nesting depth of scopes */
 u64 field_off_cap0() { return 64; }   /* initial struct field-offset table size */
-
 
 void ctx_init(Ctx* ctx) {
     u64 cap = 64;
     ctx->names = malloc(cap * 8);
+    ctx->types = malloc(cap * 8);
     ctx->nlocals = 0;
     ctx->cap = cap;
+    ctx->max_locals = 0;
+    ctx->scope_starts = malloc(scope_max() * 8);
+    ctx->scope_depth = 0;
     ctx->loop_depth = 0;
     ctx->fnames = 0;
     ctx->nfuncs = 0;
@@ -206,6 +219,21 @@ void ctx_init(Ctx* ctx) {
     ctx->field_offsets = malloc(field_off_cap0() * 8);
     ctx->nfield_offsets = 0;
     ctx->field_off_cap = field_off_cap0();
+}
+
+/* Scope stack: push the current nlocals as a marker; pop truncates back. */
+void ctx_scope_push(Ctx* ctx) {
+    if (ctx->scope_depth < scope_max()) {
+        ctx->scope_starts[ctx->scope_depth] = ctx->nlocals;
+        ctx->scope_depth = ctx->scope_depth + 1;
+    }
+}
+
+void ctx_scope_pop(Ctx* ctx) {
+    if (ctx->scope_depth > 0) {
+        ctx->scope_depth = ctx->scope_depth - 1;
+        ctx->nlocals = ctx->scope_starts[ctx->scope_depth];
+    }
 }
 
 /* Install the (shared) function table into a per-function Ctx. */
@@ -277,31 +305,50 @@ u64 native_lookup(byte* name) {
     return 0xFFFF;
 }
 
-/* Declare a new local; returns its slot index. */
-u64 ctx_declare(Ctx* ctx, byte* name) {
+/* Declare a new local in the current scope; returns its slot index. `ty` is
+ * the declared type name ("" for inferred/unknown). Tracks max_locals so the
+ * function's n_locals reflects the high-water mark across all scopes. */
+u64 ctx_declare(Ctx* ctx, byte* name, byte* ty) {
     if (ctx->nlocals == ctx->cap) {
         u64 nc = ctx->cap * 2;
         byte** nn = malloc(nc * 8);
+        byte** nt = malloc(nc * 8);
         u64 i = 0;
-        while (i < ctx->nlocals) { nn[i] = ctx->names[i]; i = i + 1; }
+        while (i < ctx->nlocals) {
+            nn[i] = ctx->names[i];
+            nt[i] = ctx->types[i];
+            i = i + 1;
+        }
         free(ctx->names);
+        free(ctx->types);
         ctx->names = nn;
+        ctx->types = nt;
         ctx->cap = nc;
     }
     ctx->names[ctx->nlocals] = name;
+    ctx->types[ctx->nlocals] = ty;
     u64 slot = ctx->nlocals;
     ctx->nlocals = ctx->nlocals + 1;
+    if (ctx->nlocals > ctx->max_locals) { ctx->max_locals = ctx->nlocals; }
     return slot;
 }
 
-/* Look up a variable's slot by name; 255 if not found (treated as an error). */
+/* Look up a variable's slot by name, innermost scope first. Because inner
+ * scopes occupy higher slot indices, walking high->low returns the shadowing
+ * (innermost) binding. Returns 255 if not found (treated as an error). */
 u64 ctx_lookup(Ctx* ctx, byte* name) {
-    u64 i = 0;
-    while (i < ctx->nlocals) {
+    u64 i = ctx->nlocals;
+    while (i > 0) {
+        i = i - 1;
         if (lx::streq(ctx->names[i], name) != 0) { return i; }
-        i = i + 1;
     }
     return 255;
+}
+
+/* Declared type name of slot `slot` ("" if none recorded). */
+byte* ctx_type_of(Ctx* ctx, u64 slot) {
+    if (slot < ctx->nlocals) { return ctx->types[slot]; }
+    return "";
 }
 
 /* Emit a local slot index (u64 counter) as a single byte via low8. */
@@ -432,11 +479,15 @@ void emit_expr(VecU8* c, Ctx* ctx, ast::Expr* e) {
 
 /* Emit a block body (an array of Stmt*). */
 void emit_block(VecU8* c, Ctx* ctx, ast::Stmt** body, u64 n) {
+    /* A block is a scope: declarations inside it are removed on exit, so a
+     * name it shadows becomes visible again to the enclosing scope. */
+    ctx_scope_push(ctx);
     u64 i = 0;
     while (i < n) {
         emit_stmt(c, ctx, body[i]);
         i = i + 1;
     }
+    ctx_scope_pop(ctx);
 }
 
 /* ---- statement emission (with if/while backpatching) ---- */
@@ -444,7 +495,9 @@ void emit_stmt(VecU8* c, Ctx* ctx, ast::Stmt* s) {
     if (s == 0) { return; }
     match (*s) {
         ast::Stmt::VarDecl(name, init) => {
-            u64 slot = ctx_declare(ctx, name);
+            /* `var` is untyped in the current parser; the type is recorded as
+             * "" (inferred) until type inference (subtask B) fills it in. */
+            u64 slot = ctx_declare(ctx, name, "");
             emit_expr(c, ctx, init);
             emit_u8(c, op_store());
             emit_slot(c, slot);
@@ -1143,10 +1196,13 @@ void compile_program(ast::Program* prog, VecU8* code, VecFunc* funcs) {
         ctx.field_offsets = sctx.field_offsets;
         ctx.nfield_offsets = sctx.nfield_offsets;
         ctx.field_off_cap = sctx.field_off_cap;
-        /* params occupy local slots 0 .. nparams-1 (VM: base = sp - n_params) */
+        /* params occupy local slots 0 .. nparams-1 (VM: base = sp - n_params).
+         * They live in the function's outermost scope, pushed here so the body
+         * block (a nested scope) can shadow them correctly. */
+        ctx_scope_push(&ctx);
         u64 pi = 0;
         while (pi < fd->nparams) {
-            ctx_declare(&ctx, fd->params[pi].name);
+            ctx_declare(&ctx, fd->params[pi].name, fd->params[pi].ty);
             pi = pi + 1;
         }
         u64 off = code->len;
@@ -1155,7 +1211,10 @@ void compile_program(ast::Program* prog, VecU8* code, VecFunc* funcs) {
         emit_u8(code, op_push_i64());
         emit_i64(code, 0);
         emit_u8(code, op_ret());
-        funcs->data[i].n_locals = ctx.nlocals;
+        ctx_scope_pop(&ctx);
+        /* n_locals is the high-water mark across all scopes, not the (now
+         * truncated) post-pop nlocals. */
+        funcs->data[i].n_locals = ctx.max_locals;
         funcs->data[i].code_offset = off;
         funcs->data[i].code_len = code->len - off;
         i = i + 1;
