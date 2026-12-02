@@ -333,6 +333,22 @@ Vatric 源码 -> Lexer -> Parser (AST) -> Codegen (VBC) -> test.vatbc -> vatrvm
 - **类型表增长丢失已注册类型**：`get_struct_entry`/`get_enum_entry` 用 `vatr_arena_calloc`（bump 分配，增长不拷贝旧内容），一旦超过初始容量，之前注册的 struct/enum 及其缓存 LLVM 命名类型全部丢失，后续查找重复 `LLVMStructCreateNamed` 产生编号重复类型，LLVM 校验失败。修复：增长时把旧条目拷贝到新块。
 - **跳转回填基址 off-by-one（C VM 后端 + Vatric codegen 都有）**：VM 计算 `t = pc + 4 + off`（`pc` 指向 opcode），回填基址应为 `操作数位置 + 3`。C 版 `vatr_bc.c` 的 break/continue 与 Vatric codegen 最初都用 `+ 4`，导致所有 if/while/break 跳转提前一字节（`illegal opcode 0xFF`、结果错误）。随机多特性探针程序暴露了 C VM 后端的这处；两处均已修复。
 
+## 自举尝试（任务 16：让 Vatric 编译器编译自己）
+
+搭建了真正的自举闭环骨架，并诚实地记录了当前的能力边界。
+
+**已打通的部分**：
+- `std/compiler/main.vatr`：**母体编译器驱动**——`use` 进 Lexer/AST/Parser/Codegen，读 `VATR_IN` 文件、经纯 Vatric 管线编译、写 `VATR_OUT`。用 C 版 `vatricc` 编译它得到 `vatc_vatr`（一个能读 .vatr 输出 .vatbc 的本地编译器）。验证：`return 42` → exit 42，`add(1, 2*3)` → exit 7。
+- `std/compiler/selfhost_merge.py`：**物理合并脚本**——把 memory+lexer+ast+parser+codegen+driver 按依赖序展平成单文件 `std/compiler/selfhost.vatr`（剥离 `use`、去掉 `mem::`/`lx::`/`ast::`/`ps::`/`cg::` 前缀）。跨模块符号普查显示六个模块函数/struct/enum 命名全不冲突，无需重命名。C 版 `vatricc` 能干净编译展平后的 `selfhost.vatr`。
+- **惊险一跃**：`vatc_vatr` 编译 `selfhost.vatr`（它自己的展平源码）——已能运行不崩溃。
+
+**发现的能力边界（诚实记录）**：
+纯 Vatric 编译器（lexer+parser+codegen）目前只支持**子集**——普通函数 + `var`/`return`/`if`/`else`/`while`/`break`/`continue` + 赋值 + 函数调用 + 算术/比较。而编译器**自身的源码**恰恰是用 struct、enum（带载荷）、`match`、`extern`、指针与成员访问（`a->field`）写的。因此当它解析自己的源码时，这些结构会被解析器**静默丢弃**，`selfhost.vatr`（56KB、130+ 函数）编译后只剩 30 字节的空 `.vatbc`（0 个函数存活）。**真正的自举**需要纯 Vatric 编译器支持 struct/enum/match/extern/指针/成员访问——相当于把 C 版 `vatricc` 的整个前端 + 类型检查 + struct/enum 代码生成用 Vatric 重写，规模是任务 11–15 的数倍。
+
+**顺带修复的真实健壮性 bug**（解析器在遇到不支持的构造时崩溃而非优雅报错）：
+- **固定容量函数数组溢出**：`parse_program` 用固定 `body_cap()`（64）槽位的 `funcs` 数组，超过即写越界。修复：按 token 数（函数数的上界）分配。
+- **恢复死循环 → SIGSEGV**：解析到 `struct`/`enum`/`match`/`extern` 等不支持构造时，panic 恢复 `p_synchronize` 遇 `}` 不前进，`parse_program` 循环卡死并越界写 → 段错误。修复：恢复后若位置未前进则强制 `p_advance`，并以 `fd != 0` 判定成功（原先用粘滞的 `p->failed` 标志，会误丢弃后续成功解析的函数）。现在编译器遇到不支持的构造能优雅跳过而非崩溃。
+
 ## 测试
 
 - `tests/test_lexer.c`、`tests/test_parser.c`、`tests/test_typecheck.c`：单元测试

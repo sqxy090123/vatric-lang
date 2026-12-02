@@ -1,0 +1,163 @@
+/* std/compiler/main.vatr -- the mother Vatric compiler driver (task 16).
+ *
+ * This is the unified self-hosting compiler front end: it `use`s the pure-Vatric
+ * Lexer, AST, Parser and Codegen modules and wires them into a single
+ * file-to-file compiler.
+ *
+ *   .vatr source FILE -> Lexer -> Parser (AST) -> Codegen (VBC) -> .vatbc FILE
+ *
+ * The input path comes from the VATR_IN env var and the output path from
+ * VATR_OUT (Vatric's main has no argv), so both paths are supplied through the
+ * environment. Compiling this file with the C `vatricc` produces the mother
+ * compiler `vatc_vatr`; feeding it its own flattened source (`selfhost.vatr`)
+ * is the self-hosting jump.
+ */
+
+use "../../stdlib/memory.vatr" as mem;
+use "../lexer/lexer.vatr" as lx;
+use "../parser/ast.vatr" as ast;
+use "../parser/parser.vatr" as ps;
+use "../codegen/codegen.vatr" as cg;
+
+extern public byte* getenv(byte* name);
+extern public void* fopen(byte* filename, byte* mode);
+extern public u64 fread(byte* ptr, u64 size, u64 nmemb, void* stream);
+extern public u64 fwrite(byte* ptr, u64 size, u64 nmemb, void* stream);
+extern public int fclose(void* stream);
+
+/* NUL-terminated string equality (for locating the "main" entry function). */
+u8 streq_lit(byte* a, byte* b) {
+    u64 i = 0;
+    u8 ca = a[0];
+    while (ca != 0) {
+        u8 cb = b[i];
+        if (ca != cb) { return 0; }
+        i = i + 1;
+        ca = a[i];
+    }
+    u8 cb = b[i];
+    if (cb != 0) { return 0; }
+    return 1;
+}
+
+/* Assemble the .vatbc module image around an already-emitted `code` blob and
+ * the per-function metadata in `funcs`. Layout mirrors the C serializer
+ * (vatr_bc_write): magic + version + endian + reserved, then the const table
+ * (empty), string blob (empty), code blob, one record per function, and the
+ * entry index (the function named "main"). */
+void assemble(cg::VecU8* file, cg::VecU8* code, cg::VecFunc* funcs) {
+    /* magic "VBC\x01" */
+    cg::pushb(file, 'V');
+    cg::pushb(file, 'B');
+    cg::pushb(file, 'C');
+    cg::pushb(file, 0x01);
+    cg::pushb(file, 1);          /* version */
+    cg::pushb(file, 0);          /* endian: little */
+    cg::emit_u32(file, 0);       /* reserved */
+    cg::emit_u32(file, 0);       /* n_consts */
+    cg::emit_u32(file, 0);       /* str_len (no string blob) */
+    cg::emit_u32(file, code->len);
+    u64 i = 0;
+    while (i < code->len) {
+        cg::pushb(file, code->data[i]);
+        i = i + 1;
+    }
+    cg::emit_u32(file, funcs->len);   /* n_funcs */
+    i = 0;
+    while (i < funcs->len) {
+        cg::FuncRec r = funcs->data[i];
+        cg::emit_u32(file, r.code_offset);
+        cg::pushb(file, cg::low8(r.n_params));   /* n_params (u8) */
+        cg::pushb(file, r.ret_type);             /* ret_type (u8) */
+        cg::emit_u32(file, r.n_locals);          /* n_locals */
+        /* param_types: all i64 (bc_type_i64) for the current subset */
+        u64 p = 0;
+        while (p < r.n_params) {
+            cg::pushb(file, cg::bc_type_i64());
+            p = p + 1;
+        }
+        cg::emit_u32(file, r.code_len);
+        i = i + 1;
+    }
+    /* entry = index of "main" (the VM requires n_funcs >= 1) */
+    u64 entry = 0;
+    i = 0;
+    while (i < funcs->len) {
+        if (streq_lit(funcs->data[i].name, "main") != 0) { entry = i; }
+        i = i + 1;
+    }
+    cg::emit_u32(file, entry);
+}
+
+i32 main() {
+    byte* in_path = getenv("VATR_IN");
+    byte* out_path = getenv("VATR_OUT");
+    if (in_path == 0 || out_path == 0) {
+        __vatr_print("vatc: VATR_IN and VATR_OUT must both be set");
+        return 1;
+    }
+
+    /* 0) read the whole source file into a buffer */
+    void* fi = fopen(in_path, "rb");
+    if (fi == 0) {
+        __vatr_print("vatc: cannot open input file");
+        return 2;
+    }
+    u64 src_cap = 1048576;
+    byte* src = malloc(src_cap);
+    u64 srclen = fread(src, 1, src_cap, fi);
+    fclose(fi);
+
+    /* 1) lex */
+    mem::Arena a = mem::arena_new();
+    lx::VecToken toks;
+    u64 tcap = 64;
+    toks.data = malloc(tcap * 24);
+    toks.length = 0;
+    toks.capacity = tcap;
+    lx::lex(src, srclen, &a, &toks);
+
+    /* 2) parse the whole program (all function declarations) */
+    ps::Parser* parser = ps::parser_new(&a, &toks);
+    ast::Program* prog = ps::parse_program(parser);
+
+    /* 3) compile: emit every function body into one shared code blob */
+    cg::VecU8 code;
+    code.data = malloc(4096);
+    code.len = 0;
+    code.cap = 4096;
+    cg::VecFunc funcs;
+    u64 fcap = 8;
+    funcs.data = malloc(fcap * 48);
+    funcs.len = 0;
+    funcs.cap = fcap;
+    cg::compile_program(prog, &code, &funcs);
+
+    /* 4) assemble the module image (one record per function) */
+    cg::VecU8 file;
+    file.data = malloc(8192);
+    file.len = 0;
+    file.cap = 8192;
+    assemble(&file, &code, &funcs);
+
+    /* 5) write the .vatbc, verifying fwrite wrote every byte */
+    void* fo = fopen(out_path, "wb");
+    if (fo == 0) {
+        __vatr_print("vatc: cannot open output file");
+        return 3;
+    }
+    u64 written = fwrite(file.data, 1, file.len, fo);
+    int closed = fclose(fo);
+    if (written != file.len || closed != 0) {
+        __vatr_print("vatc: short write");
+        return 4;
+    }
+
+    mem::arena_free(&a);
+    free(src);
+    free(toks.data);
+    free(code.data);
+    free(file.data);
+    free(funcs.data);
+    return 0;
+}

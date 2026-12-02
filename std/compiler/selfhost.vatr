@@ -1,0 +1,2151 @@
+/* std/compiler/selfhost.vatr -- AUTO-GENERATED, do not edit.
+ *
+ * Flattened single-file image of the pure-Vatric compiler pipeline
+ * (memory + lexer + ast + parser + codegen + driver), produced by
+ * std/compiler/selfhost_merge.py. This is the source that the Vatric
+ * compiler compiles when it compiles itself (the self-hosting jump).
+ */
+
+/* ==== begin memory (stdlib/memory.vatr) ==== */
+
+
+
+
+
+
+
+
+
+
+
+
+struct BlockMeta {
+    byte* data;
+    u64 length;
+    u64 capacity;
+}
+
+struct Arena {
+    BlockMeta* blocks;
+    u64 count;
+    u64 cap;
+}
+
+
+Arena arena_new() {
+    Arena a;
+    a.blocks = malloc(0);
+    a.count = 0;
+    a.cap = 0;
+    return a;
+}
+
+
+
+
+
+byte* arena_alloc(Arena* a, u64 n) {
+    if (a->count > 0) {
+        BlockMeta* cur = &a->blocks[a->count - 1];
+        u64 needed = cur->length + n;
+        if (needed <= cur->capacity) {
+            byte* p = &cur->data[cur->length];
+            cur->length = needed;
+            return p;
+        }
+    }
+    
+    u64 bcap = 64;
+    if (a->count > 0) {
+        BlockMeta* last = &a->blocks[a->count - 1];
+        bcap = last->capacity * 2;
+    }
+    while (bcap < n) {
+        bcap = bcap * 2;
+    }
+    byte* bdata = malloc(bcap);
+    
+    if (a->count == a->cap) {
+        u64 nc = 4;
+        if (a->cap != 0) { nc = a->cap * 2; }
+        u64 sz = nc * 24;
+        BlockMeta* nb = malloc(sz);
+        u64 i = 0;
+        while (i < a->count) {
+            nb[i] = a->blocks[i];
+            i = i + 1;
+        }
+        free(a->blocks);
+        a->blocks = nb;
+        a->cap = nc;
+    }
+    BlockMeta* cur = &a->blocks[a->count];
+    cur->data = bdata;
+    cur->length = n;
+    cur->capacity = bcap;
+    a->count = a->count + 1;
+    return &cur->data[0];
+}
+
+
+void arena_free(Arena* a) {
+    u64 i = 0;
+    while (i < a->count) {
+        free(a->blocks[i].data);
+        i = i + 1;
+    }
+    free(a->blocks);
+    a->blocks = malloc(0);
+    a->count = 0;
+    a->cap = 0;
+}
+
+/* ==== end memory ==== */
+
+/* ==== begin lexer (std/lexer/lexer.vatr) ==== */
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+enum TokenKind {
+    IDENT, NUMBER, KEYWORD,
+    LPAREN, RPAREN, LBRACE, RBRACE,
+    PLUS, MINUS, STAR, SLASH, SEMI, EQUAL,
+    EQEQ, NEQ, LT, LE, GT, GE,
+    COMMA, EOF
+}
+
+
+struct Token {
+    TokenKind kind;
+    byte* value;
+    u64 line;
+}
+
+
+struct VecToken {
+    Token* data;
+    u64 length;
+    u64 capacity;
+}
+
+
+i64 is_alpha(u8 c) {
+    if (c >= 'a') { if (c <= 'z') { return 1; } }
+    if (c >= 'A') { if (c <= 'Z') { return 1; } }
+    return 0;
+}
+
+i64 is_digit(u8 c) {
+    if (c >= '0') { if (c <= '9') { return 1; } }
+    return 0;
+}
+
+i64 is_space(u8 c) {
+    if (c == ' ') { return 1; }
+    if (c == '\n') { return 1; }
+    if (c == '\t') { return 1; }
+    if (c == '\r') { return 1; }
+    return 0;
+}
+
+
+
+TokenKind punct_kind(u8 c) {
+    if (c == '(') { return TokenKind::LPAREN; }
+    if (c == ')') { return TokenKind::RPAREN; }
+    if (c == '{') { return TokenKind::LBRACE; }
+    if (c == '}') { return TokenKind::RBRACE; }
+    if (c == '+') { return TokenKind::PLUS; }
+    if (c == '-') { return TokenKind::MINUS; }
+    if (c == '*') { return TokenKind::STAR; }
+    if (c == '/') { return TokenKind::SLASH; }
+    if (c == ';') { return TokenKind::SEMI; }
+    if (c == '=') { return TokenKind::EQUAL; }
+    if (c == ',') { return TokenKind::COMMA; }
+    return TokenKind::EOF;
+}
+
+byte* punct_text(u8 c) {
+    if (c == '(') { return "("; }
+    if (c == ')') { return ")"; }
+    if (c == '{') { return "{"; }
+    if (c == '}') { return "}"; }
+    if (c == '+') { return "+"; }
+    if (c == '-') { return "-"; }
+    if (c == '*') { return "*"; }
+    if (c == '/') { return "/"; }
+    if (c == ';') { return ";"; }
+    if (c == '=') { return "="; }
+    if (c == ',') { return ","; }
+    return "";
+}
+
+
+i64 streq(byte* a, byte* b) {
+    u64 i = 0;
+    u8 ca = a[0];
+    while (ca != 0) {
+        u8 cb = b[i];
+        if (ca != cb) { return 0; }
+        i = i + 1;
+        ca = a[i];
+    }
+    u8 cb = b[i];
+    if (cb != 0) { return 0; }
+    return 1;
+}
+
+
+i64 is_keyword(byte* w) {
+    if (streq(w, "public") != 0) { return 1; }
+    if (streq(w, "private") != 0) { return 1; }
+    if (streq(w, "var") != 0) { return 1; }
+    if (streq(w, "const") != 0) { return 1; }
+    if (streq(w, "func") != 0) { return 1; }
+    if (streq(w, "return") != 0) { return 1; }
+    if (streq(w, "if") != 0) { return 1; }
+    if (streq(w, "else") != 0) { return 1; }
+    if (streq(w, "while") != 0) { return 1; }
+    if (streq(w, "for") != 0) { return 1; }
+    if (streq(w, "use") != 0) { return 1; }
+    if (streq(w, "struct") != 0) { return 1; }
+    if (streq(w, "enum") != 0) { return 1; }
+    if (streq(w, "match") != 0) { return 1; }
+    if (streq(w, "break") != 0) { return 1; }
+    if (streq(w, "continue") != 0) { return 1; }
+    return 0;
+}
+
+
+void vt_push(VecToken* v, Token t) {
+    u64 needed = v->length + 1;
+    if (needed > v->capacity) {
+        u64 nc = v->capacity;
+        if (nc == 0) { nc = 8; }
+        while (nc < needed) { nc = nc * 2; }
+        u64 sz = nc * 24;   
+        Token* nd = malloc(sz);
+        u64 i = 0;
+        while (i < v->length) {
+            nd[i] = v->data[i];
+            i = i + 1;
+        }
+        free(v->data);
+        v->data = nd;
+        v->capacity = nc;
+    }
+    v->data[v->length] = t;
+    v->length = needed;
+}
+
+Token make_token(TokenKind kind, byte* value, u64 line) {
+    Token t;
+    t.kind = kind;
+    t.value = value;
+    t.line = line;
+    return t;
+}
+
+
+byte* copy_range(Arena* a, byte* src, u64 start, u64 end) {
+    u64 n = end - start;
+    byte* out = arena_alloc(a, n + 1);
+    u64 i = 0;
+    while (i < n) {
+        out[i] = src[start + i];
+        i = i + 1;
+    }
+    out[n] = 0;
+    return out;
+}
+
+
+u64 scan_alnum(byte* src, u64 len, u64 pos) {
+    while (pos < len) {
+        u8 c = src[pos];
+        if (is_alpha(c) != 0) {
+            pos = pos + 1;
+        } else {
+            if (is_digit(c) != 0) {
+                pos = pos + 1;
+            } else {
+                break;
+            }
+        }
+    }
+    return pos;
+}
+
+u64 scan_digit(byte* src, u64 len, u64 pos) {
+    while (pos < len) {
+        u8 c = src[pos];
+        if (is_digit(c) != 0) {
+            pos = pos + 1;
+        } else {
+            break;
+        }
+    }
+    return pos;
+}
+
+
+void lex(byte* src, u64 len, Arena* a, VecToken* toks) {
+    u64 pos = 0;
+    u64 line = 1;
+    while (pos < len) {
+        u8 c = src[pos];
+        if (c == '\n') { line = line + 1; }
+        if (is_space(c) != 0) {
+            pos = pos + 1;
+        } else {
+            if (is_alpha(c) != 0) {
+                u64 start = pos;
+                u64 end = scan_alnum(src, len, pos);
+                byte* w = copy_range(a, src, start, end);
+                TokenKind kind = TokenKind::IDENT;
+                if (is_keyword(w) != 0) { kind = TokenKind::KEYWORD; }
+                vt_push(toks, make_token(kind, w, line));
+                pos = end;
+            } else {
+                if (is_digit(c) != 0) {
+                    u64 start = pos;
+                    u64 end = scan_digit(src, len, pos);
+                    byte* w = copy_range(a, src, start, end);
+                    vt_push(toks, make_token(TokenKind::NUMBER, w, line));
+                    pos = end;
+                } else {
+                    
+                    u8 n = 0;
+                    if (pos + 1 < len) { n = src[pos + 1]; }
+                    if (c == '=' && n == '=') {
+                        vt_push(toks, make_token(TokenKind::EQEQ, "==", line));
+                        pos = pos + 2;
+                    } else {
+                        if (c == '!' && n == '=') {
+                            vt_push(toks, make_token(TokenKind::NEQ, "!=", line));
+                            pos = pos + 2;
+                        } else {
+                            if (c == '<' && n == '=') {
+                                vt_push(toks, make_token(TokenKind::LE, "<=", line));
+                                pos = pos + 2;
+                            } else {
+                                if (c == '>' && n == '=') {
+                                    vt_push(toks, make_token(TokenKind::GE, ">=", line));
+                                    pos = pos + 2;
+                                } else {
+                                    if (c == '<') {
+                                        vt_push(toks, make_token(TokenKind::LT, "<", line));
+                                        pos = pos + 1;
+                                    } else {
+                                        if (c == '>') {
+                                            vt_push(toks, make_token(TokenKind::GT, ">", line));
+                                            pos = pos + 1;
+                                        } else {
+                                            if (c == '!') {
+                                                
+                                                pos = pos + 1;
+                                            } else {
+                                                TokenKind pk = punct_kind(c);
+                                                if (pk != TokenKind::EOF) {
+                                                    vt_push(toks, make_token(pk, punct_text(c), line));
+                                                }
+                                                pos = pos + 1;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    vt_push(toks, make_token(TokenKind::EOF, "", line));
+}
+
+/* ==== end lexer ==== */
+
+/* ==== begin ast (std/parser/ast.vatr) ==== */
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+enum BinOp {
+    OP_ADD, OP_SUB, OP_MUL, OP_DIV,
+    OP_EQ, OP_NE, OP_LT, OP_LE, OP_GT, OP_GE
+}
+
+
+
+
+enum Expr {
+    IntLit(i64),
+    Var(byte*),
+    Binary(Expr*, BinOp, Expr*),
+    Call(byte*, Expr**, u64)
+}
+
+
+enum Stmt {
+    VarDecl(byte*, Expr*),
+    AssignStmt(byte*, Expr*),
+    ReturnStmt(Expr*),
+    ExprStmt(Expr*),
+    IfStmt(Expr*, Stmt**, u64, Stmt**, u64),
+    WhileStmt(Expr*, Stmt**, u64),
+    BreakStmt,
+    ContinueStmt
+}
+
+
+struct Param {
+    byte* name;
+    byte* ty;
+}
+
+
+
+
+struct FuncDecl {
+    byte* name;
+    byte* ret;
+    Param* params;
+    u64 nparams;
+    Stmt** body;
+    u64 nbody;
+}
+
+
+struct Program {
+    FuncDecl** funcs;
+    u64 nfuncs;
+}
+
+
+
+
+
+u64 node_sz() { return 64; }
+
+
+
+Expr* new_int_lit(Arena* a, i64 value) {
+    Expr* e = arena_alloc(a, node_sz());
+    *e = Expr::IntLit(value);
+    return e;
+}
+
+Expr* new_var(Arena* a, byte* name) {
+    Expr* e = arena_alloc(a, node_sz());
+    *e = Expr::Var(name);
+    return e;
+}
+
+Expr* new_binary(Arena* a, Expr* lhs, BinOp op, Expr* rhs) {
+    Expr* e = arena_alloc(a, node_sz());
+    *e = Expr::Binary(lhs, op, rhs);
+    return e;
+}
+
+
+Expr** new_expr_array(Arena* a, u64 cap) {
+    return arena_alloc(a, cap * 8); 
+}
+
+Expr* new_call(Arena* a, byte* name, Expr** args, u64 nargs) {
+    Expr* e = arena_alloc(a, node_sz());
+    *e = Expr::Call(name, args, nargs);
+    return e;
+}
+
+Stmt* new_var_decl(Arena* a, byte* name, Expr* init) {
+    Stmt* s = arena_alloc(a, node_sz());
+    *s = Stmt::VarDecl(name, init);
+    return s;
+}
+
+Stmt* new_return(Arena* a, Expr* value) {
+    Stmt* s = arena_alloc(a, node_sz());
+    *s = Stmt::ReturnStmt(value);
+    return s;
+}
+
+Stmt* new_expr_stmt(Arena* a, Expr* expr) {
+    Stmt* s = arena_alloc(a, node_sz());
+    *s = Stmt::ExprStmt(expr);
+    return s;
+}
+
+Stmt* new_assign(Arena* a, byte* name, Expr* value) {
+    Stmt* s = arena_alloc(a, node_sz());
+    *s = Stmt::AssignStmt(name, value);
+    return s;
+}
+
+
+Stmt** new_stmt_array(Arena* a, u64 cap) {
+    return arena_alloc(a, cap * 8); 
+}
+
+Stmt* new_if(Arena* a, Expr* cond, Stmt** then_body, u64 nthen,
+             Stmt** else_body, u64 nelse) {
+    Stmt* s = arena_alloc(a, node_sz());
+    *s = Stmt::IfStmt(cond, then_body, nthen, else_body, nelse);
+    return s;
+}
+
+Stmt* new_while(Arena* a, Expr* cond, Stmt** body, u64 nbody) {
+    Stmt* s = arena_alloc(a, node_sz());
+    *s = Stmt::WhileStmt(cond, body, nbody);
+    return s;
+}
+
+Stmt* new_break(Arena* a) {
+    Stmt* s = arena_alloc(a, node_sz());
+    *s = Stmt::BreakStmt;
+    return s;
+}
+
+Stmt* new_continue(Arena* a) {
+    Stmt* s = arena_alloc(a, node_sz());
+    *s = Stmt::ContinueStmt;
+    return s;
+}
+
+/* ==== end ast ==== */
+
+/* ==== begin parser (std/parser/parser.vatr) ==== */
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+struct Parser {
+    VecToken* toks;
+    u64 pos;
+    Arena* a;
+    i64 failed;      
+    byte* err;       
+    u64 err_line;    
+    byte* err_found; 
+}
+
+Parser* parser_new(Arena* a, VecToken* toks) {
+    Parser* p = arena_alloc(a, 64); 
+    p->toks = toks;
+    p->pos = 0;
+    p->a = a;
+    p->failed = 0;
+    p->err = "";
+    p->err_line = 0;
+    p->err_found = "";
+    return p;
+}
+
+
+
+Token p_peek(Parser* p) {
+    if (p->pos >= p->toks->length) {
+        Token eof;
+        eof.kind = TokenKind::EOF;
+        eof.value = "";
+        eof.line = p->err_line;
+        return eof;
+    }
+    return p->toks->data[p->pos];
+}
+
+Token p_advance(Parser* p) {
+    Token t = p_peek(p);
+    if (p->pos < p->toks->length) { p->pos = p->pos + 1; }
+    return t;
+}
+
+i64 p_check(Parser* p, TokenKind kind) {
+    if (p_peek(p).kind == kind) { return 1; }
+    return 0;
+}
+
+i64 p_match(Parser* p, TokenKind kind) {
+    if (p_check(p, kind) != 0) { p_advance(p); return 1; }
+    return 0;
+}
+
+
+
+void p_error(Parser* p, byte* msg, Token t) {
+    if (p->failed != 0) { return; }
+    p->failed = 1;
+    p->err = msg;
+    p->err_line = t.line;
+    p->err_found = t.value;
+}
+
+
+Token p_expect(Parser* p, TokenKind kind, byte* what) {
+    Token t = p_peek(p);
+    if (t.kind == kind) { p_advance(p); return t; }
+    p_error(p, what, t);
+    return t;
+}
+
+
+
+void p_synchronize(Parser* p) {
+    while (true) {
+        Token t = p_peek(p);
+        if (t.kind == TokenKind::EOF) { return; }
+        if (t.kind == TokenKind::SEMI) { p_advance(p); return; }
+        if (t.kind == TokenKind::RBRACE) { return; }
+        p_advance(p);
+    }
+}
+
+
+
+
+i64 digit_val(u8 c) {
+    if (c == '0') { return 0; }
+    if (c == '1') { return 1; }
+    if (c == '2') { return 2; }
+    if (c == '3') { return 3; }
+    if (c == '4') { return 4; }
+    if (c == '5') { return 5; }
+    if (c == '6') { return 6; }
+    if (c == '7') { return 7; }
+    if (c == '8') { return 8; }
+    if (c == '9') { return 9; }
+    return 0;
+}
+
+
+i64 parse_int(byte* s) {
+    i64 result = 0;
+    u64 i = 0;
+    while (s[i] != 0) {
+        result = result * 10 + digit_val(s[i]);
+        i = i + 1;
+    }
+    return result;
+}
+
+
+i64 prec_of(BinOp op) {
+    if (op == BinOp::OP_MUL) { return 4; }
+    if (op == BinOp::OP_DIV) { return 4; }
+    if (op == BinOp::OP_ADD) { return 3; }
+    if (op == BinOp::OP_SUB) { return 3; }
+    if (op == BinOp::OP_LT) { return 2; }
+    if (op == BinOp::OP_LE) { return 2; }
+    if (op == BinOp::OP_GT) { return 2; }
+    if (op == BinOp::OP_GE) { return 2; }
+    if (op == BinOp::OP_EQ) { return 1; }
+    if (op == BinOp::OP_NE) { return 1; }
+    return 0;
+}
+
+
+i64 p_kw(Parser* p, byte* word) {
+    Token t = p_peek(p);
+    if (t.kind != TokenKind::KEYWORD) { return 0; }
+    return streq(t.value, word);
+}
+
+
+
+
+Expr* parse_primary(Parser* p) {
+    if (p->failed != 0) { return 0; }
+    Token t = p_peek(p);
+    if (t.kind == TokenKind::NUMBER) {
+        p_advance(p);
+        return new_int_lit(p->a, parse_int(t.value));
+    }
+    if (t.kind == TokenKind::IDENT) {
+        p_advance(p);
+        
+        if (p_check(p, TokenKind::LPAREN) == 0) {
+            return new_var(p->a, t.value);
+        }
+        p_advance(p); 
+        Expr** args = new_expr_array(p->a, call_arg_cap());
+        u64 nargs = 0;
+        if (p_check(p, TokenKind::RPAREN) == 0) {
+            while (true) {
+                Expr* a = parse_expr(p);
+                if (p->failed != 0) { return 0; }
+                args[nargs] = a;
+                nargs = nargs + 1;
+                if (p_match(p, TokenKind::COMMA) != 0) { continue; }
+                break;
+            }
+        }
+        p_expect(p, TokenKind::RPAREN, "expected ')' after call arguments");
+        if (p->failed != 0) { return 0; }
+        return new_call(p->a, t.value, args, nargs);
+    }
+    if (t.kind == TokenKind::LPAREN) {
+        p_advance(p);
+        Expr* inner = parse_expr(p);
+        p_expect(p, TokenKind::RPAREN, "expected ')'");
+        return inner;
+    }
+    p_error(p, "expected expression", t);
+    return 0;
+}
+
+
+
+
+i64 tok_prec(TokenKind k) {
+    if (k == TokenKind::STAR) { return 4; }
+    if (k == TokenKind::SLASH) { return 4; }
+    if (k == TokenKind::PLUS) { return 3; }
+    if (k == TokenKind::MINUS) { return 3; }
+    if (k == TokenKind::LT) { return 2; }
+    if (k == TokenKind::LE) { return 2; }
+    if (k == TokenKind::GT) { return 2; }
+    if (k == TokenKind::GE) { return 2; }
+    if (k == TokenKind::EQEQ) { return 1; }
+    if (k == TokenKind::NEQ) { return 1; }
+    return 0;
+}
+
+
+BinOp tok_binop(TokenKind k) {
+    if (k == TokenKind::STAR) { return BinOp::OP_MUL; }
+    if (k == TokenKind::SLASH) { return BinOp::OP_DIV; }
+    if (k == TokenKind::PLUS) { return BinOp::OP_ADD; }
+    if (k == TokenKind::MINUS) { return BinOp::OP_SUB; }
+    if (k == TokenKind::LT) { return BinOp::OP_LT; }
+    if (k == TokenKind::LE) { return BinOp::OP_LE; }
+    if (k == TokenKind::GT) { return BinOp::OP_GT; }
+    if (k == TokenKind::GE) { return BinOp::OP_GE; }
+    if (k == TokenKind::EQEQ) { return BinOp::OP_EQ; }
+    return BinOp::OP_NE;
+}
+
+Expr* parse_binary(Parser* p, i64 min_prec) {
+    if (p->failed != 0) { return 0; }
+    Expr* lhs = parse_primary(p);
+    if (p->failed != 0) { return lhs; }
+    while (true) {
+        Token t = p_peek(p);
+        i64 prec = tok_prec(t.kind);
+        if (prec == 0) { break; }
+        if (prec < min_prec) { break; }
+        p_advance(p);
+        BinOp op = tok_binop(t.kind);
+        Expr* rhs = parse_binary(p, prec + 1);
+        lhs = new_binary(p->a, lhs, op, rhs);
+    }
+    return lhs;
+}
+
+Expr* parse_expr(Parser* p) {
+    return parse_binary(p, 0);
+}
+
+
+
+
+
+
+Stmt** parse_block(Parser* p, u64* n_out) {
+    *n_out = 0;
+    p_expect(p, TokenKind::LBRACE, "expected '{' to open a block");
+    Stmt** body = new_stmt_array(p->a, body_cap());
+    u64 n = 0;
+    while (p_check(p, TokenKind::RBRACE) == 0 &&
+           p_check(p, TokenKind::EOF) == 0 && p->failed == 0) {
+        Stmt* s = parse_stmt(p);
+        if (p->failed != 0 || s == 0) { break; }
+        body[n] = s;
+        n = n + 1;
+    }
+    p_expect(p, TokenKind::RBRACE, "expected '}' to close a block");
+    *n_out = n;
+    return body;
+}
+
+Stmt* parse_if(Parser* p) {
+    p_advance(p); 
+    p_expect(p, TokenKind::LPAREN, "expected '(' after 'if'");
+    Expr* cond = parse_expr(p);
+    p_expect(p, TokenKind::RPAREN, "expected ')' after if condition");
+    u64 nthen = 0;
+    Stmt** then_body = parse_block(p, &nthen);
+    u64 nelse = 0;
+    Stmt** else_body = 0;
+    if (p_kw(p, "else") != 0) {
+        p_advance(p); 
+        else_body = parse_block(p, &nelse);
+    }
+    if (p->failed != 0) { return 0; }
+    return new_if(p->a, cond, then_body, nthen, else_body, nelse);
+}
+
+Stmt* parse_while(Parser* p) {
+    p_advance(p); 
+    p_expect(p, TokenKind::LPAREN, "expected '(' after 'while'");
+    Expr* cond = parse_expr(p);
+    p_expect(p, TokenKind::RPAREN, "expected ')' after while condition");
+    u64 nbody = 0;
+    Stmt** body = parse_block(p, &nbody);
+    if (p->failed != 0) { return 0; }
+    return new_while(p->a, cond, body, nbody);
+}
+
+Stmt* parse_stmt(Parser* p) {
+    if (p->failed != 0) { return 0; }
+    Token t = p_peek(p);
+
+    if (p_kw(p, "var") != 0) {
+        p_advance(p);
+        Token name = p_expect(p, TokenKind::IDENT, "expected variable name");
+        p_expect(p, TokenKind::EQUAL, "expected '=' in var declaration");
+        Expr* init = parse_expr(p);
+        p_expect(p, TokenKind::SEMI, "expected ';' after var declaration");
+        if (p->failed != 0) { return 0; }
+        return new_var_decl(p->a, name.value, init);
+    }
+
+    if (p_kw(p, "return") != 0) {
+        p_advance(p);
+        Expr* value = parse_expr(p);
+        p_expect(p, TokenKind::SEMI, "expected ';' after return value");
+        if (p->failed != 0) { return 0; }
+        return new_return(p->a, value);
+    }
+
+    if (p_kw(p, "if") != 0) { return parse_if(p); }
+    if (p_kw(p, "while") != 0) { return parse_while(p); }
+    if (p_kw(p, "break") != 0) {
+        p_advance(p);
+        p_expect(p, TokenKind::SEMI, "expected ';' after 'break'");
+        return new_break(p->a);
+    }
+    if (p_kw(p, "continue") != 0) {
+        p_advance(p);
+        p_expect(p, TokenKind::SEMI, "expected ';' after 'continue'");
+        return new_continue(p->a);
+    }
+
+    
+    if (t.kind == TokenKind::IDENT) {
+        TokenKind n = TokenKind::EOF;
+        if (p->pos + 1 < p->toks->length) { n = p->toks->data[p->pos + 1].kind; }
+        if (n == TokenKind::EQUAL) {
+            Token name = p_advance(p);
+            p_advance(p); 
+            Expr* value = parse_expr(p);
+            p_expect(p, TokenKind::SEMI, "expected ';' after assignment");
+            if (p->failed != 0) { return 0; }
+            return new_assign(p->a, name.value, value);
+        }
+    }
+
+    
+    Expr* e = parse_expr(p);
+    p_expect(p, TokenKind::SEMI, "expected ';' after expression");
+    if (p->failed != 0) { return 0; }
+    return new_expr_stmt(p->a, e);
+}
+
+
+
+
+u64 param_cap() { return 16; }
+u64 call_arg_cap() { return 16; }
+u64 param_sz() { return 16; }   
+u64 body_cap() { return 64; }
+u64 ptr_sz() { return 8; }      
+u64 funcdecl_sz() { return 48; }
+u64 program_sz() { return 16; } 
+
+
+FuncDecl* parse_func(Parser* p) {
+    if (p->failed != 0) { return 0; }
+    Token t = p_peek(p);
+    if (p_kw(p, "func") == 0) {
+        p_error(p, "expected 'func'", t);
+        return 0;
+    }
+    p_advance(p);
+    Token name = p_expect(p, TokenKind::IDENT, "expected function name");
+    p_expect(p, TokenKind::LPAREN, "expected '(' after function name");
+
+    Param* params = arena_alloc(p->a, param_cap() * param_sz());
+    u64 nparams = 0;
+    if (p_check(p, TokenKind::RPAREN) == 0) {
+        while (true) {
+            Token ty = p_expect(p, TokenKind::IDENT, "expected parameter type");
+            Token pn = p_expect(p, TokenKind::IDENT, "expected parameter name");
+            if (p->failed != 0) { return 0; }
+            params[nparams].name = pn.value;
+            params[nparams].ty = ty.value;
+            nparams = nparams + 1;
+            if (p_match(p, TokenKind::COMMA) != 0) { continue; }
+            break;
+        }
+    }
+    p_expect(p, TokenKind::RPAREN, "expected ')' after parameters");
+    p_expect(p, TokenKind::LBRACE, "expected '{' to open function body");
+
+    Stmt** body = arena_alloc(p->a, body_cap() * ptr_sz());
+    u64 nbody = 0;
+    while (p_check(p, TokenKind::RBRACE) == 0 &&
+           p_check(p, TokenKind::EOF) == 0) {
+        Stmt* s = parse_stmt(p);
+        if (p->failed != 0) {
+            p_synchronize(p);
+            if (p_check(p, TokenKind::RBRACE) != 0) { break; }
+            continue;
+        }
+        body[nbody] = s;
+        nbody = nbody + 1;
+    }
+    p_expect(p, TokenKind::RBRACE, "expected '}' to close function body");
+    if (p->failed != 0) { return 0; }
+
+    FuncDecl* fd = arena_alloc(p->a, funcdecl_sz());
+    fd->name = name.value;
+    fd->ret = "";
+    fd->params = params;
+    fd->nparams = nparams;
+    fd->body = body;
+    fd->nbody = nbody;
+    return fd;
+}
+
+
+Program* parse_program(Parser* p) {
+    FuncDecl** funcs = arena_alloc(p->a, body_cap() * ptr_sz());
+    u64 n = 0;
+    while (p_check(p, TokenKind::EOF) == 0) {
+        FuncDecl* fd = parse_func(p);
+        if (p->failed != 0) {
+            p_synchronize(p);
+            if (p_check(p, TokenKind::EOF) != 0) { break; }
+            continue;
+        }
+        funcs[n] = fd;
+        n = n + 1;
+    }
+    Program* prog = arena_alloc(p->a, program_sz());
+    prog->funcs = funcs;
+    prog->nfuncs = n;
+    return prog;
+}
+
+/* ==== end parser ==== */
+
+/* ==== begin codegen (std/codegen/codegen.vatr) ==== */
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+struct VecU8 {
+    u8* data;
+    u64 len;
+    u64 cap;
+}
+
+void v8_reserve(VecU8* v, u64 extra) {
+    u64 needed = v->len + extra;
+    if (needed <= v->cap) { return; }
+    u64 nc = v->cap;
+    if (nc == 0) { nc = 256; }
+    while (nc < needed) { nc = nc * 2; }
+    u8* nd = malloc(nc);
+    u64 i = 0;
+    while (i < v->len) { nd[i] = v->data[i]; i = i + 1; }
+    free(v->data);
+    v->data = nd;
+    v->cap = nc;
+}
+
+void pushb(VecU8* v, u8 b) {
+    v8_reserve(v, 1);
+    v->data[v->len] = b;
+    v->len = v->len + 1;
+}
+
+
+u8 op_halt()     { return 0x00; }
+u8 op_push_i64() { return 0x02; }
+u8 op_load()     { return 0x06; }
+u8 op_store()    { return 0x07; }
+u8 op_pop()      { return 0x09; }
+u8 op_add()      { return 0x0A; }
+u8 op_sub()      { return 0x0B; }
+u8 op_mul()      { return 0x0C; }
+u8 op_idiv()     { return 0x0D; }
+u8 op_eq()       { return 0x11; }
+u8 op_ne()       { return 0x12; }
+u8 op_ilt()      { return 0x13; }
+u8 op_ile()      { return 0x14; }
+u8 op_igt()      { return 0x15; }
+u8 op_ige()      { return 0x16; }
+u8 op_jmp()      { return 0x23; }
+u8 op_jz()       { return 0x24; }
+u8 op_jnz()      { return 0x25; }
+u8 op_call()     { return 0x26; }
+u8 op_ret()      { return 0x27; }
+u8 op_retv()     { return 0x28; }
+
+u8 bc_type_i64() { return 1; }   
+u8 bc_type_void() { return 0; }  
+
+
+void emit_u8(VecU8* c, u8 b) { pushb(c, b); }
+
+
+
+void emit_u32(VecU8* c, u64 val) {
+    pushb(c, low8(val));
+    pushb(c, low8(val >> 8));
+    pushb(c, low8(val >> 16));
+    pushb(c, low8(val >> 24));
+}
+
+
+void emit_u64(VecU8* c, u64 val) {
+    pushb(c, low8(val));
+    pushb(c, low8(val >> 8));
+    pushb(c, low8(val >> 16));
+    pushb(c, low8(val >> 24));
+    pushb(c, low8(val >> 32));
+    pushb(c, low8(val >> 40));
+    pushb(c, low8(val >> 48));
+    pushb(c, low8(val >> 56));
+}
+
+
+void emit_i64(VecU8* c, i64 val) {
+    pushb(c, low8_i(val));
+    pushb(c, low8_i(val >> 8));
+    pushb(c, low8_i(val >> 16));
+    pushb(c, low8_i(val >> 24));
+    pushb(c, low8_i(val >> 32));
+    pushb(c, low8_i(val >> 40));
+    pushb(c, low8_i(val >> 48));
+    pushb(c, low8_i(val >> 56));
+}
+
+
+struct VecPatch {
+    u64* data;   
+    u64 len;
+    u64 cap;
+}
+
+void ppatch(VecPatch* p, u64 pos) {
+    if (p->len == p->cap) {
+        u64 nc = p->cap;
+        if (nc == 0) { nc = 16; }
+        while (nc < p->len + 1) { nc = nc * 2; }
+        u64* nd = malloc(nc * 8);
+        u64 i = 0;
+        while (i < p->len) { nd[i] = p->data[i]; i = i + 1; }
+        free(p->data);
+        p->data = nd;
+        p->cap = nc;
+    }
+    p->data[p->len] = pos;
+    p->len = p->len + 1;
+}
+
+
+
+
+
+
+void patch_le32(VecU8* code, u64 patch_pos, u64 target) {
+    u64 off = target - (patch_pos + 3);
+    code->data[patch_pos + 0] = low8(off);
+    code->data[patch_pos + 1] = low8(off >> 8);
+    code->data[patch_pos + 2] = low8(off >> 16);
+    code->data[patch_pos + 3] = low8(off >> 24);
+}
+
+
+struct Ctx {
+    byte** names;   
+    u64 nlocals;    
+    u64 cap;
+    
+
+    byte** fnames;
+    u64 nfuncs;
+    u64 fn_cap;
+    
+
+
+    u64* loop_top;     
+    u64* brk_sites;    
+    u64* brk_n;        
+    u64* cont_sites;   
+    u64* cont_n;       
+    u64 loop_depth;
+}
+
+u64 loop_max() { return 8; }
+u64 brk_max() { return 32; }
+
+
+void ctx_init(Ctx* ctx) {
+    u64 cap = 64;
+    ctx->names = malloc(cap * 8);
+    ctx->nlocals = 0;
+    ctx->cap = cap;
+    ctx->loop_depth = 0;
+    ctx->fnames = 0;
+    ctx->nfuncs = 0;
+    ctx->fn_cap = 0;
+    ctx->loop_top = malloc(loop_max() * 8);
+    ctx->brk_sites = malloc(loop_max() * brk_max() * 8);
+    ctx->brk_n = malloc(loop_max() * 8);
+    ctx->cont_sites = malloc(loop_max() * brk_max() * 8);
+    ctx->cont_n = malloc(loop_max() * 8);
+}
+
+
+void ctx_set_ftable(Ctx* ctx, byte** fnames, u64 nfuncs, u64 fn_cap) {
+    ctx->fnames = fnames;
+    ctx->nfuncs = nfuncs;
+    ctx->fn_cap = fn_cap;
+}
+
+
+u64 func_lookup(Ctx* ctx, byte* name) {
+    u64 i = 0;
+    while (i < ctx->nfuncs) {
+        if (streq(ctx->fnames[i], name) != 0) { return i; }
+        i = i + 1;
+    }
+    return 0xFFFFFFFFFFFFFFFF;
+}
+
+
+u64 ctx_declare(Ctx* ctx, byte* name) {
+    if (ctx->nlocals == ctx->cap) {
+        u64 nc = ctx->cap * 2;
+        byte** nn = malloc(nc * 8);
+        u64 i = 0;
+        while (i < ctx->nlocals) { nn[i] = ctx->names[i]; i = i + 1; }
+        free(ctx->names);
+        ctx->names = nn;
+        ctx->cap = nc;
+    }
+    ctx->names[ctx->nlocals] = name;
+    u64 slot = ctx->nlocals;
+    ctx->nlocals = ctx->nlocals + 1;
+    return slot;
+}
+
+
+u64 ctx_lookup(Ctx* ctx, byte* name) {
+    u64 i = 0;
+    while (i < ctx->nlocals) {
+        if (streq(ctx->names[i], name) != 0) { return i; }
+        i = i + 1;
+    }
+    return 255;
+}
+
+
+void emit_slot(VecU8* c, u64 slot) { pushb(c, low8(slot)); }
+
+
+
+
+struct FuncRec {
+    byte* name;
+    u64 n_params;
+    u8 ret_type;
+    u64 n_locals;
+    u64 code_offset;
+    u64 code_len;
+}
+struct VecFunc {
+    FuncRec* data;
+    u64 len;
+    u64 cap;
+}
+void vf_push(VecFunc* v, FuncRec r) {
+    if (v->len == v->cap) {
+        u64 nc = v->cap;
+        if (nc == 0) { nc = 8; }
+        while (nc < v->len + 1) { nc = nc * 2; }
+        FuncRec* nd = malloc(nc * 48); 
+        u64 i = 0;
+        while (i < v->len) { nd[i] = v->data[i]; i = i + 1; }
+        free(v->data);
+        v->data = nd;
+        v->cap = nc;
+    }
+    v->data[v->len] = r;
+    v->len = v->len + 1;
+}
+
+
+
+
+u8 binop_opcode(BinOp op) {
+    if (op == BinOp::OP_ADD) { return op_add(); }
+    if (op == BinOp::OP_SUB) { return op_sub(); }
+    if (op == BinOp::OP_MUL) { return op_mul(); }
+    if (op == BinOp::OP_DIV) { return op_idiv(); }
+    if (op == BinOp::OP_EQ) { return op_eq(); }
+    if (op == BinOp::OP_NE) { return op_ne(); }
+    if (op == BinOp::OP_LT) { return op_ilt(); }
+    if (op == BinOp::OP_LE) { return op_ile(); }
+    if (op == BinOp::OP_GT) { return op_igt(); }
+    return op_ige();
+}
+
+void emit_expr(VecU8* c, Ctx* ctx, Expr* e) {
+    if (e == 0) { return; }
+    match (*e) {
+        Expr::IntLit(v) => {
+            emit_u8(c, op_push_i64());
+            emit_i64(c, v);
+        }
+        Expr::Var(name) => {
+            u64 slot = ctx_lookup(ctx, name);
+            emit_u8(c, op_load());
+            emit_slot(c, slot);
+        }
+        Expr::Binary(lhs, op, rhs) => {
+            emit_expr(c, ctx, lhs);
+            emit_expr(c, ctx, rhs);
+            emit_u8(c, binop_opcode(op));
+        }
+        Expr::Call(name, args, nargs) => {
+            
+
+            u64 i = 0;
+            while (i < nargs) {
+                emit_expr(c, ctx, args[i]);
+                i = i + 1;
+            }
+            u64 idx = func_lookup(ctx, name);
+            emit_u8(c, op_call());
+            emit_u32(c, idx);
+        }
+        _ => { }
+    }
+}
+
+
+void emit_block(VecU8* c, Ctx* ctx, Stmt** body, u64 n) {
+    u64 i = 0;
+    while (i < n) {
+        emit_stmt(c, ctx, body[i]);
+        i = i + 1;
+    }
+}
+
+
+void emit_stmt(VecU8* c, Ctx* ctx, Stmt* s) {
+    if (s == 0) { return; }
+    match (*s) {
+        Stmt::VarDecl(name, init) => {
+            u64 slot = ctx_declare(ctx, name);
+            emit_expr(c, ctx, init);
+            emit_u8(c, op_store());
+            emit_slot(c, slot);
+        }
+        Stmt::AssignStmt(name, value) => {
+            u64 slot = ctx_lookup(ctx, name);
+            emit_expr(c, ctx, value);
+            emit_u8(c, op_store());
+            emit_slot(c, slot);
+        }
+        Stmt::ReturnStmt(value) => {
+            emit_expr(c, ctx, value);
+            emit_u8(c, op_ret());
+        }
+        Stmt::ExprStmt(expr) => {
+            emit_expr(c, ctx, expr);
+            emit_u8(c, op_pop());
+        }
+        Stmt::IfStmt(cond, then_body, nthen, else_body, nelse) => {
+            
+            emit_expr(c, ctx, cond);
+            emit_u8(c, op_jz());
+            u64 jz_pos = c->len;
+            emit_u32(c, 0);              
+            emit_block(c, ctx, then_body, nthen);
+            if (nelse > 0) {
+                emit_u8(c, op_jmp());
+                u64 jmp_pos = c->len;
+                emit_u32(c, 0);          
+                u64 else_start = c->len;
+                patch_le32(c, jz_pos, else_start);   
+                emit_block(c, ctx, else_body, nelse);
+                u64 end = c->len;
+                patch_le32(c, jmp_pos, end);         
+            } else {
+                u64 end = c->len;
+                patch_le32(c, jz_pos, end);          
+            }
+        }
+        Stmt::WhileStmt(cond, body, nbody) => {
+            
+
+
+             u64 top = c->len;
+             u64 d = ctx->loop_depth;
+             ctx->loop_top[d] = top;
+             ctx->brk_n[d] = 0;
+             ctx->cont_n[d] = 0;
+             ctx->loop_depth = d + 1;
+            emit_expr(c, ctx, cond);
+            emit_u8(c, op_jz());
+            u64 jz_pos = c->len;
+            emit_u32(c, 0);              
+            emit_block(c, ctx, body, nbody);
+            emit_u8(c, op_jmp());
+            u64 jmp_pos = c->len;
+            emit_u32(c, 0);              
+            u64 end = c->len;
+            patch_le32(c, jz_pos, end);          
+            patch_le32(c, jmp_pos, top);         
+            
+            u64 bi = 0;
+            while (bi < ctx->brk_n[d]) {
+                patch_le32(c, ctx->brk_sites[d * brk_max() + bi], end);
+                bi = bi + 1;
+            }
+            u64 ci = 0;
+            while (ci < ctx->cont_n[d]) {
+                patch_le32(c, ctx->cont_sites[d * brk_max() + ci], top);
+                ci = ci + 1;
+            }
+            ctx->loop_depth = d;
+        }
+        Stmt::BreakStmt => {
+            
+            if (ctx->loop_depth > 0) {
+                u64 d = ctx->loop_depth - 1;
+                emit_u8(c, op_jmp());
+                u64 pos = c->len;   
+                emit_u32(c, 0);
+                ctx->brk_sites[d * brk_max() + ctx->brk_n[d]] = pos;
+                ctx->brk_n[d] = ctx->brk_n[d] + 1;
+            }
+        }
+        Stmt::ContinueStmt => {
+            
+            if (ctx->loop_depth > 0) {
+                u64 d = ctx->loop_depth - 1;
+                emit_u8(c, op_jmp());
+                u64 pos = c->len;   
+                emit_u32(c, 0);
+                ctx->cont_sites[d * brk_max() + ctx->cont_n[d]] = pos;
+                ctx->cont_n[d] = ctx->cont_n[d] + 1;
+            }
+        }
+        _ => { }
+    }
+}
+u8 low8(u64 v) {
+    u64 m = v & 255;
+    if (m == 0) { return 0; }
+    if (m == 1) { return 1; }
+    if (m == 2) { return 2; }
+    if (m == 3) { return 3; }
+    if (m == 4) { return 4; }
+    if (m == 5) { return 5; }
+    if (m == 6) { return 6; }
+    if (m == 7) { return 7; }
+    if (m == 8) { return 8; }
+    if (m == 9) { return 9; }
+    if (m == 10) { return 10; }
+    if (m == 11) { return 11; }
+    if (m == 12) { return 12; }
+    if (m == 13) { return 13; }
+    if (m == 14) { return 14; }
+    if (m == 15) { return 15; }
+    if (m == 16) { return 16; }
+    if (m == 17) { return 17; }
+    if (m == 18) { return 18; }
+    if (m == 19) { return 19; }
+    if (m == 20) { return 20; }
+    if (m == 21) { return 21; }
+    if (m == 22) { return 22; }
+    if (m == 23) { return 23; }
+    if (m == 24) { return 24; }
+    if (m == 25) { return 25; }
+    if (m == 26) { return 26; }
+    if (m == 27) { return 27; }
+    if (m == 28) { return 28; }
+    if (m == 29) { return 29; }
+    if (m == 30) { return 30; }
+    if (m == 31) { return 31; }
+    if (m == 32) { return 32; }
+    if (m == 33) { return 33; }
+    if (m == 34) { return 34; }
+    if (m == 35) { return 35; }
+    if (m == 36) { return 36; }
+    if (m == 37) { return 37; }
+    if (m == 38) { return 38; }
+    if (m == 39) { return 39; }
+    if (m == 40) { return 40; }
+    if (m == 41) { return 41; }
+    if (m == 42) { return 42; }
+    if (m == 43) { return 43; }
+    if (m == 44) { return 44; }
+    if (m == 45) { return 45; }
+    if (m == 46) { return 46; }
+    if (m == 47) { return 47; }
+    if (m == 48) { return 48; }
+    if (m == 49) { return 49; }
+    if (m == 50) { return 50; }
+    if (m == 51) { return 51; }
+    if (m == 52) { return 52; }
+    if (m == 53) { return 53; }
+    if (m == 54) { return 54; }
+    if (m == 55) { return 55; }
+    if (m == 56) { return 56; }
+    if (m == 57) { return 57; }
+    if (m == 58) { return 58; }
+    if (m == 59) { return 59; }
+    if (m == 60) { return 60; }
+    if (m == 61) { return 61; }
+    if (m == 62) { return 62; }
+    if (m == 63) { return 63; }
+    if (m == 64) { return 64; }
+    if (m == 65) { return 65; }
+    if (m == 66) { return 66; }
+    if (m == 67) { return 67; }
+    if (m == 68) { return 68; }
+    if (m == 69) { return 69; }
+    if (m == 70) { return 70; }
+    if (m == 71) { return 71; }
+    if (m == 72) { return 72; }
+    if (m == 73) { return 73; }
+    if (m == 74) { return 74; }
+    if (m == 75) { return 75; }
+    if (m == 76) { return 76; }
+    if (m == 77) { return 77; }
+    if (m == 78) { return 78; }
+    if (m == 79) { return 79; }
+    if (m == 80) { return 80; }
+    if (m == 81) { return 81; }
+    if (m == 82) { return 82; }
+    if (m == 83) { return 83; }
+    if (m == 84) { return 84; }
+    if (m == 85) { return 85; }
+    if (m == 86) { return 86; }
+    if (m == 87) { return 87; }
+    if (m == 88) { return 88; }
+    if (m == 89) { return 89; }
+    if (m == 90) { return 90; }
+    if (m == 91) { return 91; }
+    if (m == 92) { return 92; }
+    if (m == 93) { return 93; }
+    if (m == 94) { return 94; }
+    if (m == 95) { return 95; }
+    if (m == 96) { return 96; }
+    if (m == 97) { return 97; }
+    if (m == 98) { return 98; }
+    if (m == 99) { return 99; }
+    if (m == 100) { return 100; }
+    if (m == 101) { return 101; }
+    if (m == 102) { return 102; }
+    if (m == 103) { return 103; }
+    if (m == 104) { return 104; }
+    if (m == 105) { return 105; }
+    if (m == 106) { return 106; }
+    if (m == 107) { return 107; }
+    if (m == 108) { return 108; }
+    if (m == 109) { return 109; }
+    if (m == 110) { return 110; }
+    if (m == 111) { return 111; }
+    if (m == 112) { return 112; }
+    if (m == 113) { return 113; }
+    if (m == 114) { return 114; }
+    if (m == 115) { return 115; }
+    if (m == 116) { return 116; }
+    if (m == 117) { return 117; }
+    if (m == 118) { return 118; }
+    if (m == 119) { return 119; }
+    if (m == 120) { return 120; }
+    if (m == 121) { return 121; }
+    if (m == 122) { return 122; }
+    if (m == 123) { return 123; }
+    if (m == 124) { return 124; }
+    if (m == 125) { return 125; }
+    if (m == 126) { return 126; }
+    if (m == 127) { return 127; }
+    if (m == 128) { return 128; }
+    if (m == 129) { return 129; }
+    if (m == 130) { return 130; }
+    if (m == 131) { return 131; }
+    if (m == 132) { return 132; }
+    if (m == 133) { return 133; }
+    if (m == 134) { return 134; }
+    if (m == 135) { return 135; }
+    if (m == 136) { return 136; }
+    if (m == 137) { return 137; }
+    if (m == 138) { return 138; }
+    if (m == 139) { return 139; }
+    if (m == 140) { return 140; }
+    if (m == 141) { return 141; }
+    if (m == 142) { return 142; }
+    if (m == 143) { return 143; }
+    if (m == 144) { return 144; }
+    if (m == 145) { return 145; }
+    if (m == 146) { return 146; }
+    if (m == 147) { return 147; }
+    if (m == 148) { return 148; }
+    if (m == 149) { return 149; }
+    if (m == 150) { return 150; }
+    if (m == 151) { return 151; }
+    if (m == 152) { return 152; }
+    if (m == 153) { return 153; }
+    if (m == 154) { return 154; }
+    if (m == 155) { return 155; }
+    if (m == 156) { return 156; }
+    if (m == 157) { return 157; }
+    if (m == 158) { return 158; }
+    if (m == 159) { return 159; }
+    if (m == 160) { return 160; }
+    if (m == 161) { return 161; }
+    if (m == 162) { return 162; }
+    if (m == 163) { return 163; }
+    if (m == 164) { return 164; }
+    if (m == 165) { return 165; }
+    if (m == 166) { return 166; }
+    if (m == 167) { return 167; }
+    if (m == 168) { return 168; }
+    if (m == 169) { return 169; }
+    if (m == 170) { return 170; }
+    if (m == 171) { return 171; }
+    if (m == 172) { return 172; }
+    if (m == 173) { return 173; }
+    if (m == 174) { return 174; }
+    if (m == 175) { return 175; }
+    if (m == 176) { return 176; }
+    if (m == 177) { return 177; }
+    if (m == 178) { return 178; }
+    if (m == 179) { return 179; }
+    if (m == 180) { return 180; }
+    if (m == 181) { return 181; }
+    if (m == 182) { return 182; }
+    if (m == 183) { return 183; }
+    if (m == 184) { return 184; }
+    if (m == 185) { return 185; }
+    if (m == 186) { return 186; }
+    if (m == 187) { return 187; }
+    if (m == 188) { return 188; }
+    if (m == 189) { return 189; }
+    if (m == 190) { return 190; }
+    if (m == 191) { return 191; }
+    if (m == 192) { return 192; }
+    if (m == 193) { return 193; }
+    if (m == 194) { return 194; }
+    if (m == 195) { return 195; }
+    if (m == 196) { return 196; }
+    if (m == 197) { return 197; }
+    if (m == 198) { return 198; }
+    if (m == 199) { return 199; }
+    if (m == 200) { return 200; }
+    if (m == 201) { return 201; }
+    if (m == 202) { return 202; }
+    if (m == 203) { return 203; }
+    if (m == 204) { return 204; }
+    if (m == 205) { return 205; }
+    if (m == 206) { return 206; }
+    if (m == 207) { return 207; }
+    if (m == 208) { return 208; }
+    if (m == 209) { return 209; }
+    if (m == 210) { return 210; }
+    if (m == 211) { return 211; }
+    if (m == 212) { return 212; }
+    if (m == 213) { return 213; }
+    if (m == 214) { return 214; }
+    if (m == 215) { return 215; }
+    if (m == 216) { return 216; }
+    if (m == 217) { return 217; }
+    if (m == 218) { return 218; }
+    if (m == 219) { return 219; }
+    if (m == 220) { return 220; }
+    if (m == 221) { return 221; }
+    if (m == 222) { return 222; }
+    if (m == 223) { return 223; }
+    if (m == 224) { return 224; }
+    if (m == 225) { return 225; }
+    if (m == 226) { return 226; }
+    if (m == 227) { return 227; }
+    if (m == 228) { return 228; }
+    if (m == 229) { return 229; }
+    if (m == 230) { return 230; }
+    if (m == 231) { return 231; }
+    if (m == 232) { return 232; }
+    if (m == 233) { return 233; }
+    if (m == 234) { return 234; }
+    if (m == 235) { return 235; }
+    if (m == 236) { return 236; }
+    if (m == 237) { return 237; }
+    if (m == 238) { return 238; }
+    if (m == 239) { return 239; }
+    if (m == 240) { return 240; }
+    if (m == 241) { return 241; }
+    if (m == 242) { return 242; }
+    if (m == 243) { return 243; }
+    if (m == 244) { return 244; }
+    if (m == 245) { return 245; }
+    if (m == 246) { return 246; }
+    if (m == 247) { return 247; }
+    if (m == 248) { return 248; }
+    if (m == 249) { return 249; }
+    if (m == 250) { return 250; }
+    if (m == 251) { return 251; }
+    if (m == 252) { return 252; }
+    if (m == 253) { return 253; }
+    if (m == 254) { return 254; }
+    if (m == 255) { return 255; }
+    return 0;
+}
+u8 low8_i(i64 v) {
+    i64 m = v & 255;
+    if (m == 0) { return 0; }
+    if (m == 1) { return 1; }
+    if (m == 2) { return 2; }
+    if (m == 3) { return 3; }
+    if (m == 4) { return 4; }
+    if (m == 5) { return 5; }
+    if (m == 6) { return 6; }
+    if (m == 7) { return 7; }
+    if (m == 8) { return 8; }
+    if (m == 9) { return 9; }
+    if (m == 10) { return 10; }
+    if (m == 11) { return 11; }
+    if (m == 12) { return 12; }
+    if (m == 13) { return 13; }
+    if (m == 14) { return 14; }
+    if (m == 15) { return 15; }
+    if (m == 16) { return 16; }
+    if (m == 17) { return 17; }
+    if (m == 18) { return 18; }
+    if (m == 19) { return 19; }
+    if (m == 20) { return 20; }
+    if (m == 21) { return 21; }
+    if (m == 22) { return 22; }
+    if (m == 23) { return 23; }
+    if (m == 24) { return 24; }
+    if (m == 25) { return 25; }
+    if (m == 26) { return 26; }
+    if (m == 27) { return 27; }
+    if (m == 28) { return 28; }
+    if (m == 29) { return 29; }
+    if (m == 30) { return 30; }
+    if (m == 31) { return 31; }
+    if (m == 32) { return 32; }
+    if (m == 33) { return 33; }
+    if (m == 34) { return 34; }
+    if (m == 35) { return 35; }
+    if (m == 36) { return 36; }
+    if (m == 37) { return 37; }
+    if (m == 38) { return 38; }
+    if (m == 39) { return 39; }
+    if (m == 40) { return 40; }
+    if (m == 41) { return 41; }
+    if (m == 42) { return 42; }
+    if (m == 43) { return 43; }
+    if (m == 44) { return 44; }
+    if (m == 45) { return 45; }
+    if (m == 46) { return 46; }
+    if (m == 47) { return 47; }
+    if (m == 48) { return 48; }
+    if (m == 49) { return 49; }
+    if (m == 50) { return 50; }
+    if (m == 51) { return 51; }
+    if (m == 52) { return 52; }
+    if (m == 53) { return 53; }
+    if (m == 54) { return 54; }
+    if (m == 55) { return 55; }
+    if (m == 56) { return 56; }
+    if (m == 57) { return 57; }
+    if (m == 58) { return 58; }
+    if (m == 59) { return 59; }
+    if (m == 60) { return 60; }
+    if (m == 61) { return 61; }
+    if (m == 62) { return 62; }
+    if (m == 63) { return 63; }
+    if (m == 64) { return 64; }
+    if (m == 65) { return 65; }
+    if (m == 66) { return 66; }
+    if (m == 67) { return 67; }
+    if (m == 68) { return 68; }
+    if (m == 69) { return 69; }
+    if (m == 70) { return 70; }
+    if (m == 71) { return 71; }
+    if (m == 72) { return 72; }
+    if (m == 73) { return 73; }
+    if (m == 74) { return 74; }
+    if (m == 75) { return 75; }
+    if (m == 76) { return 76; }
+    if (m == 77) { return 77; }
+    if (m == 78) { return 78; }
+    if (m == 79) { return 79; }
+    if (m == 80) { return 80; }
+    if (m == 81) { return 81; }
+    if (m == 82) { return 82; }
+    if (m == 83) { return 83; }
+    if (m == 84) { return 84; }
+    if (m == 85) { return 85; }
+    if (m == 86) { return 86; }
+    if (m == 87) { return 87; }
+    if (m == 88) { return 88; }
+    if (m == 89) { return 89; }
+    if (m == 90) { return 90; }
+    if (m == 91) { return 91; }
+    if (m == 92) { return 92; }
+    if (m == 93) { return 93; }
+    if (m == 94) { return 94; }
+    if (m == 95) { return 95; }
+    if (m == 96) { return 96; }
+    if (m == 97) { return 97; }
+    if (m == 98) { return 98; }
+    if (m == 99) { return 99; }
+    if (m == 100) { return 100; }
+    if (m == 101) { return 101; }
+    if (m == 102) { return 102; }
+    if (m == 103) { return 103; }
+    if (m == 104) { return 104; }
+    if (m == 105) { return 105; }
+    if (m == 106) { return 106; }
+    if (m == 107) { return 107; }
+    if (m == 108) { return 108; }
+    if (m == 109) { return 109; }
+    if (m == 110) { return 110; }
+    if (m == 111) { return 111; }
+    if (m == 112) { return 112; }
+    if (m == 113) { return 113; }
+    if (m == 114) { return 114; }
+    if (m == 115) { return 115; }
+    if (m == 116) { return 116; }
+    if (m == 117) { return 117; }
+    if (m == 118) { return 118; }
+    if (m == 119) { return 119; }
+    if (m == 120) { return 120; }
+    if (m == 121) { return 121; }
+    if (m == 122) { return 122; }
+    if (m == 123) { return 123; }
+    if (m == 124) { return 124; }
+    if (m == 125) { return 125; }
+    if (m == 126) { return 126; }
+    if (m == 127) { return 127; }
+    if (m == 128) { return 128; }
+    if (m == 129) { return 129; }
+    if (m == 130) { return 130; }
+    if (m == 131) { return 131; }
+    if (m == 132) { return 132; }
+    if (m == 133) { return 133; }
+    if (m == 134) { return 134; }
+    if (m == 135) { return 135; }
+    if (m == 136) { return 136; }
+    if (m == 137) { return 137; }
+    if (m == 138) { return 138; }
+    if (m == 139) { return 139; }
+    if (m == 140) { return 140; }
+    if (m == 141) { return 141; }
+    if (m == 142) { return 142; }
+    if (m == 143) { return 143; }
+    if (m == 144) { return 144; }
+    if (m == 145) { return 145; }
+    if (m == 146) { return 146; }
+    if (m == 147) { return 147; }
+    if (m == 148) { return 148; }
+    if (m == 149) { return 149; }
+    if (m == 150) { return 150; }
+    if (m == 151) { return 151; }
+    if (m == 152) { return 152; }
+    if (m == 153) { return 153; }
+    if (m == 154) { return 154; }
+    if (m == 155) { return 155; }
+    if (m == 156) { return 156; }
+    if (m == 157) { return 157; }
+    if (m == 158) { return 158; }
+    if (m == 159) { return 159; }
+    if (m == 160) { return 160; }
+    if (m == 161) { return 161; }
+    if (m == 162) { return 162; }
+    if (m == 163) { return 163; }
+    if (m == 164) { return 164; }
+    if (m == 165) { return 165; }
+    if (m == 166) { return 166; }
+    if (m == 167) { return 167; }
+    if (m == 168) { return 168; }
+    if (m == 169) { return 169; }
+    if (m == 170) { return 170; }
+    if (m == 171) { return 171; }
+    if (m == 172) { return 172; }
+    if (m == 173) { return 173; }
+    if (m == 174) { return 174; }
+    if (m == 175) { return 175; }
+    if (m == 176) { return 176; }
+    if (m == 177) { return 177; }
+    if (m == 178) { return 178; }
+    if (m == 179) { return 179; }
+    if (m == 180) { return 180; }
+    if (m == 181) { return 181; }
+    if (m == 182) { return 182; }
+    if (m == 183) { return 183; }
+    if (m == 184) { return 184; }
+    if (m == 185) { return 185; }
+    if (m == 186) { return 186; }
+    if (m == 187) { return 187; }
+    if (m == 188) { return 188; }
+    if (m == 189) { return 189; }
+    if (m == 190) { return 190; }
+    if (m == 191) { return 191; }
+    if (m == 192) { return 192; }
+    if (m == 193) { return 193; }
+    if (m == 194) { return 194; }
+    if (m == 195) { return 195; }
+    if (m == 196) { return 196; }
+    if (m == 197) { return 197; }
+    if (m == 198) { return 198; }
+    if (m == 199) { return 199; }
+    if (m == 200) { return 200; }
+    if (m == 201) { return 201; }
+    if (m == 202) { return 202; }
+    if (m == 203) { return 203; }
+    if (m == 204) { return 204; }
+    if (m == 205) { return 205; }
+    if (m == 206) { return 206; }
+    if (m == 207) { return 207; }
+    if (m == 208) { return 208; }
+    if (m == 209) { return 209; }
+    if (m == 210) { return 210; }
+    if (m == 211) { return 211; }
+    if (m == 212) { return 212; }
+    if (m == 213) { return 213; }
+    if (m == 214) { return 214; }
+    if (m == 215) { return 215; }
+    if (m == 216) { return 216; }
+    if (m == 217) { return 217; }
+    if (m == 218) { return 218; }
+    if (m == 219) { return 219; }
+    if (m == 220) { return 220; }
+    if (m == 221) { return 221; }
+    if (m == 222) { return 222; }
+    if (m == 223) { return 223; }
+    if (m == 224) { return 224; }
+    if (m == 225) { return 225; }
+    if (m == 226) { return 226; }
+    if (m == 227) { return 227; }
+    if (m == 228) { return 228; }
+    if (m == 229) { return 229; }
+    if (m == 230) { return 230; }
+    if (m == 231) { return 231; }
+    if (m == 232) { return 232; }
+    if (m == 233) { return 233; }
+    if (m == 234) { return 234; }
+    if (m == 235) { return 235; }
+    if (m == 236) { return 236; }
+    if (m == 237) { return 237; }
+    if (m == 238) { return 238; }
+    if (m == 239) { return 239; }
+    if (m == 240) { return 240; }
+    if (m == 241) { return 241; }
+    if (m == 242) { return 242; }
+    if (m == 243) { return 243; }
+    if (m == 244) { return 244; }
+    if (m == 245) { return 245; }
+    if (m == 246) { return 246; }
+    if (m == 247) { return 247; }
+    if (m == 248) { return 248; }
+    if (m == 249) { return 249; }
+    if (m == 250) { return 250; }
+    if (m == 251) { return 251; }
+    if (m == 252) { return 252; }
+    if (m == 253) { return 253; }
+    if (m == 254) { return 254; }
+    if (m == 255) { return 255; }
+    return 0;
+}
+
+
+
+
+
+
+
+
+
+
+void compile_program(Program* prog, VecU8* code, VecFunc* funcs) {
+    u64 nf = prog->nfuncs;
+
+    
+    u64 nfalloc = 1;
+    if (nf > 0) { nfalloc = nf; }
+    byte** fnames = malloc(nfalloc * 8);
+
+    
+    u64 i = 0;
+    while (i < nf) {
+        FuncDecl* fd = prog->funcs[i];
+        fnames[i] = fd->name;
+        FuncRec r;
+        r.name = fd->name;
+        r.n_params = fd->nparams;
+        r.ret_type = bc_type_i64();
+        r.n_locals = fd->nparams;
+        r.code_offset = 0;
+        r.code_len = 0;
+        vf_push(funcs, r);
+        i = i + 1;
+    }
+
+    
+    i = 0;
+    while (i < nf) {
+        FuncDecl* fd = prog->funcs[i];
+        Ctx ctx;
+        ctx_init(&ctx);
+        ctx_set_ftable(&ctx, fnames, nf, nf);
+        
+        u64 pi = 0;
+        while (pi < fd->nparams) {
+            ctx_declare(&ctx, fd->params[pi].name);
+            pi = pi + 1;
+        }
+        u64 off = code->len;
+        emit_block(code, &ctx, fd->body, fd->nbody);
+        
+        emit_u8(code, op_push_i64());
+        emit_i64(code, 0);
+        emit_u8(code, op_ret());
+        funcs->data[i].n_locals = ctx.nlocals;
+        funcs->data[i].code_offset = off;
+        funcs->data[i].code_len = code->len - off;
+        i = i + 1;
+    }
+}
+
+/* ==== end codegen ==== */
+
+/* ==== begin driver (std/compiler/main.vatr) ==== */
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+extern public byte* getenv(byte* name);
+extern public void* fopen(byte* filename, byte* mode);
+extern public u64 fread(byte* ptr, u64 size, u64 nmemb, void* stream);
+extern public u64 fwrite(byte* ptr, u64 size, u64 nmemb, void* stream);
+extern public int fclose(void* stream);
+
+
+u8 streq_lit(byte* a, byte* b) {
+    u64 i = 0;
+    u8 ca = a[0];
+    while (ca != 0) {
+        u8 cb = b[i];
+        if (ca != cb) { return 0; }
+        i = i + 1;
+        ca = a[i];
+    }
+    u8 cb = b[i];
+    if (cb != 0) { return 0; }
+    return 1;
+}
+
+
+
+
+
+
+void assemble(VecU8* file, VecU8* code, VecFunc* funcs) {
+    
+    pushb(file, 'V');
+    pushb(file, 'B');
+    pushb(file, 'C');
+    pushb(file, 0x01);
+    pushb(file, 1);          
+    pushb(file, 0);          
+    emit_u32(file, 0);       
+    emit_u32(file, 0);       
+    emit_u32(file, 0);       
+    emit_u32(file, code->len);
+    u64 i = 0;
+    while (i < code->len) {
+        pushb(file, code->data[i]);
+        i = i + 1;
+    }
+    emit_u32(file, funcs->len);   
+    i = 0;
+    while (i < funcs->len) {
+        FuncRec r = funcs->data[i];
+        emit_u32(file, r.code_offset);
+        pushb(file, low8(r.n_params));   
+        pushb(file, r.ret_type);             
+        emit_u32(file, r.n_locals);          
+        
+        u64 p = 0;
+        while (p < r.n_params) {
+            pushb(file, bc_type_i64());
+            p = p + 1;
+        }
+        emit_u32(file, r.code_len);
+        i = i + 1;
+    }
+    
+    u64 entry = 0;
+    i = 0;
+    while (i < funcs->len) {
+        if (streq_lit(funcs->data[i].name, "main") != 0) { entry = i; }
+        i = i + 1;
+    }
+    emit_u32(file, entry);
+}
+
+i32 main() {
+    byte* in_path = getenv("VATR_IN");
+    byte* out_path = getenv("VATR_OUT");
+    if (in_path == 0 || out_path == 0) {
+        __vatr_print("vatc: VATR_IN and VATR_OUT must both be set");
+        return 1;
+    }
+
+    
+    void* fi = fopen(in_path, "rb");
+    if (fi == 0) {
+        __vatr_print("vatc: cannot open input file");
+        return 2;
+    }
+    u64 src_cap = 1048576;
+    byte* src = malloc(src_cap);
+    u64 srclen = fread(src, 1, src_cap, fi);
+    fclose(fi);
+
+    
+    Arena a = arena_new();
+    VecToken toks;
+    u64 tcap = 64;
+    toks.data = malloc(tcap * 24);
+    toks.length = 0;
+    toks.capacity = tcap;
+    lex(src, srclen, &a, &toks);
+
+    
+    Parser* parser = parser_new(&a, &toks);
+    Program* prog = parse_program(parser);
+
+    
+    VecU8 code;
+    code.data = malloc(4096);
+    code.len = 0;
+    code.cap = 4096;
+    VecFunc funcs;
+    u64 fcap = 8;
+    funcs.data = malloc(fcap * 48);
+    funcs.len = 0;
+    funcs.cap = fcap;
+    compile_program(prog, &code, &funcs);
+
+    
+    VecU8 file;
+    file.data = malloc(8192);
+    file.len = 0;
+    file.cap = 8192;
+    assemble(&file, &code, &funcs);
+
+    
+    void* fo = fopen(out_path, "wb");
+    if (fo == 0) {
+        __vatr_print("vatc: cannot open output file");
+        return 3;
+    }
+    u64 written = fwrite(file.data, 1, file.len, fo);
+    int closed = fclose(fo);
+    if (written != file.len || closed != 0) {
+        __vatr_print("vatc: short write");
+        return 4;
+    }
+
+    arena_free(&a);
+    free(src);
+    free(toks.data);
+    free(code.data);
+    free(file.data);
+    free(funcs.data);
+    return 0;
+}
+/* ==== end driver ==== */

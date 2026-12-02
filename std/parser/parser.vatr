@@ -422,17 +422,25 @@ ast::FuncDecl* parse_func(Parser* p) {
 
 /* program: a sequence of function declarations. */
 ast::Program* parse_program(Parser* p) {
-    ast::FuncDecl** funcs = mem::arena_alloc(p->a, body_cap() * ptr_sz());
+    /* A function needs at least 3 tokens ("func name"), so the token count is
+     * a safe upper bound on the number of functions; size the array from it
+     * rather than a fixed capacity so large inputs cannot overflow. */
+    ast::FuncDecl** funcs = mem::arena_alloc(p->a, p->toks->length * ptr_sz());
     u64 n = 0;
     while (p_check(p, lx::TokenKind::EOF) == 0) {
+        u64 pos_before = p->pos;
         ast::FuncDecl* fd = parse_func(p);
-        if (p->failed != 0) {
-            p_synchronize(p);
-            if (p_check(p, lx::TokenKind::EOF) != 0) { break; }
+        if (fd != 0) {
+            funcs[n] = fd;
+            n = n + 1;
             continue;
         }
-        funcs[n] = fd;
-        n = n + 1;
+        /* Recover from a declaration we could not parse. If recovery made no
+         * progress (e.g. an unsupported top-level construct such as `struct`,
+         * `enum` or `extern`), force-advance so the loop cannot spin. */
+        p_synchronize(p);
+        if (p->pos == pos_before) { p_advance(p); }
+        if (p_check(p, lx::TokenKind::EOF) != 0) { break; }
     }
     ast::Program* prog = mem::arena_alloc(p->a, program_sz());
     prog->funcs = funcs;
