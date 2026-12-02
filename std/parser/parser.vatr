@@ -216,24 +216,29 @@ ast::Expr* parse_primary(Parser* p) {
         }
     }
     if (p->failed != 0) { return 0; }
-    /* Postfix member access: `base->field` (is_dot=0) or `base.field` (is_dot=1). */
-    while (p_check(p, lx::TokenKind::ARROW) != 0 ||
-           p_check(p, lx::TokenKind::DOT) != 0) {
-        u8 is_dot = 0;
-        if (p_check(p, lx::TokenKind::DOT) != 0) { is_dot = 1; }
-        p_advance(p); /* '->' or '.' */
-        lx::Token field = p_expect(p, lx::TokenKind::IDENT, "expected field name after member access");
-        if (p->failed != 0) { return 0; }
-        e = ast::new_member(p->a, e, field.value, is_dot);
-    }
-    /* Postfix indexing: `base[index]` (chains, e.g. `a->blocks[i]`). */
-    while (p_check(p, lx::TokenKind::LBRACKET) != 0) {
-        p_advance(p); /* '[' */
-        ast::Expr* idx = parse_expr(p);
-        if (p->failed != 0) { return 0; }
-        p_expect(p, lx::TokenKind::RBRACKET, "expected ']' after index");
-        if (p->failed != 0) { return 0; }
-        e = ast::new_index(p->a, e, idx);
+    /* Postfix: member access (`->field` / `.field`) and indexing (`[idx]`) in
+     * any order, e.g. `a->blocks[i].data`. */
+    while (true) {
+        if (p_check(p, lx::TokenKind::ARROW) != 0 ||
+            p_check(p, lx::TokenKind::DOT) != 0) {
+            u8 is_dot = 0;
+            if (p_check(p, lx::TokenKind::DOT) != 0) { is_dot = 1; }
+            p_advance(p); /* '->' or '.' */
+            lx::Token field = p_expect(p, lx::TokenKind::IDENT, "expected field name after member access");
+            if (p->failed != 0) { return 0; }
+            e = ast::new_member(p->a, e, field.value, is_dot);
+        } else {
+            if (p_check(p, lx::TokenKind::LBRACKET) != 0) {
+                p_advance(p); /* '[' */
+                ast::Expr* idx = parse_expr(p);
+                if (p->failed != 0) { return 0; }
+                p_expect(p, lx::TokenKind::RBRACKET, "expected ']' after index");
+                if (p->failed != 0) { return 0; }
+                e = ast::new_index(p->a, e, idx);
+            } else {
+                break;
+            }
+        }
     }
     return e;
 }
@@ -638,14 +643,23 @@ ast::Program* parse_program(Parser* p) {
                 }
             } else {
                 /* C-style function: `RetType name ( params ) { body }`
-                 * Recognized by IDENT IDENT '(' at the top level. */
+                 * RetType may be a pointer (`BlockMeta*`), so recognize
+                 * IDENT IDENT '(' and IDENT '*' IDENT '('. */
                 lx::TokenKind k0 = p_peek(p).kind;
                 lx::TokenKind k1 = lx::TokenKind::EOF;
                 lx::TokenKind k2 = lx::TokenKind::EOF;
+                lx::TokenKind k3 = lx::TokenKind::EOF;
                 if (p->pos + 1 < p->toks->length) { k1 = p->toks->data[p->pos + 1].kind; }
                 if (p->pos + 2 < p->toks->length) { k2 = p->toks->data[p->pos + 2].kind; }
+                if (p->pos + 3 < p->toks->length) { k3 = p->toks->data[p->pos + 3].kind; }
+                u8 is_cfunc = 0;
                 if (k0 == lx::TokenKind::IDENT && k1 == lx::TokenKind::IDENT &&
-                    k2 == lx::TokenKind::LPAREN) {
+                    k2 == lx::TokenKind::LPAREN) { is_cfunc = 1; }
+                if (k0 == lx::TokenKind::IDENT && k1 == lx::TokenKind::STAR &&
+                    k2 == lx::TokenKind::IDENT && k3 == lx::TokenKind::LPAREN) {
+                    is_cfunc = 1;
+                }
+                if (is_cfunc != 0) {
                     ast::FuncDecl* fd = parse_cfunc(p);
                     if (fd != 0) {
                         funcs[n] = fd;
