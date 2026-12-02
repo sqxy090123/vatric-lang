@@ -188,8 +188,14 @@ struct Ctx {
      * defs). Field names are assumed unique across structs in this subset. */
     byte** field_names;
     u64* field_offsets;
+    byte** field_types;   /* declared type string per field (for strides) */
     u64 nfield_offsets;
     u64 field_off_cap;
+    /* struct-size table -- struct name -> size in bytes (nfields * 8). */
+    byte** snames;
+    u64* ssizes;
+    u64 nsizes;
+    u64 s_cap;
 }
 
 u64 loop_max() { return 8; }
@@ -217,8 +223,79 @@ void ctx_init(Ctx* ctx) {
     ctx->cont_n = malloc(loop_max() * 8);
     ctx->field_names = malloc(field_off_cap0() * 8);
     ctx->field_offsets = malloc(field_off_cap0() * 8);
+    ctx->field_types = malloc(field_off_cap0() * 8);
     ctx->nfield_offsets = 0;
     ctx->field_off_cap = field_off_cap0();
+    ctx->snames = malloc(field_off_cap0() * 8);
+    ctx->ssizes = malloc(field_off_cap0() * 8);
+    ctx->nsizes = 0;
+    ctx->s_cap = field_off_cap0();
+}
+
+/* Register a struct's total size (nfields * 8; every field is ptr_size()=8). */
+void register_struct_size(Ctx* ctx, byte* name, u64 nfields) {
+    if (ctx->nsizes == ctx->s_cap) {
+        u64 nc = ctx->s_cap * 2;
+        byte** nn = malloc(nc * 8);
+        u64* ns = malloc(nc * 8);
+        u64 j = 0;
+        while (j < ctx->nsizes) { nn[j] = ctx->snames[j]; ns[j] = ctx->ssizes[j]; j = j + 1; }
+        free(ctx->snames);
+        free(ctx->ssizes);
+        ctx->snames = nn;
+        ctx->ssizes = ns;
+        ctx->s_cap = nc;
+    }
+    ctx->snames[ctx->nsizes] = name;
+    ctx->ssizes[ctx->nsizes] = nfields * 8;
+    ctx->nsizes = ctx->nsizes + 1;
+}
+
+/* Size in bytes of a value of the given type string. Pointers are 8; byte/u8
+ * are 1; i64/u64 are 8; a struct name is its registered size; unknown -> 8. */
+u64 size_of_type(Ctx* ctx, byte* ty) {
+    u64 n = 0;
+    while (ty[n] != 0) { n = n + 1; }
+    /* pointer type: "T*" -> 8 bytes */
+    if (n > 0 && ty[n - 1] == '*') { return 8; }
+    if (lx::streq(ty, "byte") != 0 || lx::streq(ty, "u8") != 0) { return 1; }
+    if (lx::streq(ty, "i64") != 0 || lx::streq(ty, "u64") != 0) { return 8; }
+    /* struct name? */
+    u64 i = 0;
+    while (i < ctx->nsizes) {
+        if (lx::streq(ctx->snames[i], ty) != 0) { return ctx->ssizes[i]; }
+        i = i + 1;
+    }
+    return 8;
+}
+
+/* Element stride for indexing a pointer of type `ty` (i.e. sizeof(*ty)).
+ * "byte*" -> 1, "BlockMeta*" -> struct size, "i64*" -> 8, unknown -> 8. */
+u64 elem_stride(Ctx* ctx, byte* ty) {
+    u64 n = 0;
+    while (ty[n] != 0) { n = n + 1; }
+    if (n > 0 && ty[n - 1] == '*') {
+        /* strip the trailing '*' to get the pointee type name */
+        u64 pn = n - 1;
+        /* compare pointee against known type names */
+        if (pn == 4 && ty[0] == 'b' && ty[1] == 'y' && ty[2] == 't' && ty[3] == 'e') { return 1; }
+        if (pn == 2 && ty[0] == 'u' && ty[1] == '8') { return 1; }
+        u64 i = 0;
+        while (i < ctx->nsizes) {
+            byte* sn = ctx->snames[i];
+            u64 snl = 0;
+            while (sn[snl] != 0) { snl = snl + 1; }
+            if (snl == pn) {
+                u64 k = 0;
+                u8 same = 1;
+                while (k < pn) { if (ty[k] != sn[k]) { same = 0; } k = k + 1; }
+                if (same != 0) { return ctx->ssizes[i]; }
+            }
+            i = i + 1;
+        }
+        return 8;
+    }
+    return size_of_type(ctx, ty);
 }
 
 /* Scope stack: push the current nlocals as a marker; pop truncates back. */
@@ -277,9 +354,22 @@ void register_struct(Ctx* ctx, byte* sname, ast::FieldDef* fields, u64 nfields) 
         }
         ctx->field_names[ctx->nfield_offsets] = fields[i].name;
         ctx->field_offsets[ctx->nfield_offsets] = i * 8;
+        ctx->field_types[ctx->nfield_offsets] = fields[i].ty;
         ctx->nfield_offsets = ctx->nfield_offsets + 1;
         i = i + 1;
     }
+}
+
+/* Declared type string of a field (unique field names across structs). */
+byte* field_type(Ctx* ctx, byte* name) {
+    u64 i = 0;
+    while (i < ctx->nfield_offsets) {
+        if (lx::streq(ctx->field_names[i], name) != 0) {
+            return ctx->field_types[i];
+        }
+        i = i + 1;
+    }
+    return "";
 }
 
 /* Byte offset of a field, or 0 if unknown (0 is a valid offset; unknown field
@@ -402,6 +492,24 @@ u8 binop_opcode(ast::BinOp op) {
     return op_ige();
 }
 
+/* Element stride (bytes) for indexing into expression `base`: sizeof(*base).
+ * Handles the two base forms memory.vatr uses -- a bare pointer Var and a
+ * member access (a->blocks / cur->data) -- by resolving the base's declared
+ * type and taking its pointee size. Unknown bases default to 8. */
+u64 stride_of_expr(Ctx* ctx, ast::Expr* base) {
+    if (base == 0) { return 8; }
+    match (*base) {
+        ast::Expr::Var(name) => {
+            u64 slot = ctx_lookup(ctx, name);
+            return elem_stride(ctx, ctx_type_of(ctx, slot));
+        }
+        ast::Expr::Member(b, field) => {
+            return elem_stride(ctx, field_type(ctx, field));
+        }
+        _ => { return 8; }
+    }
+}
+
 void emit_expr(VecU8* c, Ctx* ctx, ast::Expr* e) {
     if (e == 0) { return; }
     match (*e) {
@@ -456,13 +564,36 @@ void emit_expr(VecU8* c, Ctx* ctx, ast::Expr* e) {
             emit_u8(c, op_deref());
             emit_u8(c, ptr_size());
         }
+        ast::Expr::Index(base, idx) => {
+            /* `base[idx]`: address = base + idx*stride, then DEREF. The stride
+             * is the base's element size (type-based). */
+            u64 stride = stride_of_expr(ctx, base);
+            emit_expr(c, ctx, base);
+            emit_expr(c, ctx, idx);
+            emit_u8(c, op_push_u64());
+            emit_u64(c, stride);
+            emit_u8(c, op_mul());
+            emit_u8(c, op_add());
+            emit_u8(c, op_deref());
+            emit_u8(c, ptr_size());
+        }
         ast::Expr::AddrOf(inner) => {
-            /* Only `&var` (address of a local slot) is supported for now. */
+            /* `&var` (address of a local slot) and `&base[idx]` (address of an
+             * element) are supported. */
             match (*inner) {
                 ast::Expr::Var(name) => {
                     u64 slot = ctx_lookup(ctx, name);
                     emit_u8(c, op_addr());
                     emit_slot(c, slot);
+                }
+                ast::Expr::Index(base, idx) => {
+                    u64 stride = stride_of_expr(ctx, base);
+                    emit_expr(c, ctx, base);
+                    emit_expr(c, ctx, idx);
+                    emit_u8(c, op_push_u64());
+                    emit_u64(c, stride);
+                    emit_u8(c, op_mul());
+                    emit_u8(c, op_add());
                 }
                 _ => { }
             }
@@ -526,6 +657,19 @@ void emit_stmt(VecU8* c, Ctx* ctx, ast::Stmt* s) {
             emit_expr(c, ctx, base);
             emit_u8(c, op_push_u64());
             emit_u64(c, field_offset(ctx, field));
+            emit_u8(c, op_add());
+            emit_expr(c, ctx, value);
+            emit_u8(c, op_storef());
+            emit_u8(c, ptr_size());
+        }
+        ast::Stmt::IndexStore(base, idx, value) => {
+            /* `base[idx] = value`: address = base + idx*stride; STOREF. */
+            u64 stride = stride_of_expr(ctx, base);
+            emit_expr(c, ctx, base);
+            emit_expr(c, ctx, idx);
+            emit_u8(c, op_push_u64());
+            emit_u64(c, stride);
+            emit_u8(c, op_mul());
             emit_u8(c, op_add());
             emit_expr(c, ctx, value);
             emit_u8(c, op_storef());
@@ -1158,13 +1302,15 @@ void compile_program(ast::Program* prog, VecU8* code, VecFunc* funcs) {
     byte** fnames = malloc(nfalloc * 8);
 
     /* shared struct field-offset table: register every struct's fields once so
-     * member access in any function can resolve its byte offset. */
+     * member access in any function can resolve its byte offset. Also record
+     * each struct's total size for pointer-indexing strides. */
     Ctx sctx;
     ctx_init(&sctx);
     u64 si = 0;
     while (si < prog->nstructs) {
         ast::StructDef* sd = prog->structs[si];
         register_struct(&sctx, sd->name, sd->fields, sd->nfields);
+        register_struct_size(&sctx, sd->name, sd->nfields);
         si = si + 1;
     }
 
@@ -1191,11 +1337,16 @@ void compile_program(ast::Program* prog, VecU8* code, VecFunc* funcs) {
         Ctx ctx;
         ctx_init(&ctx);
         ctx_set_ftable(&ctx, fnames, nf, nf);
-        /* share the struct field-offset table across all functions */
+        /* share the struct field-offset + size tables across all functions */
         ctx.field_names = sctx.field_names;
         ctx.field_offsets = sctx.field_offsets;
+        ctx.field_types = sctx.field_types;
         ctx.nfield_offsets = sctx.nfield_offsets;
         ctx.field_off_cap = sctx.field_off_cap;
+        ctx.snames = sctx.snames;
+        ctx.ssizes = sctx.ssizes;
+        ctx.nsizes = sctx.nsizes;
+        ctx.s_cap = sctx.s_cap;
         /* params occupy local slots 0 .. nparams-1 (VM: base = sp - n_params).
          * They live in the function's outermost scope, pushed here so the body
          * block (a nested scope) can shadow them correctly. */

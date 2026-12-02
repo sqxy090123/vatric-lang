@@ -223,6 +223,15 @@ ast::Expr* parse_primary(Parser* p) {
         if (p->failed != 0) { return 0; }
         e = ast::new_member(p->a, e, field.value);
     }
+    /* Postfix indexing: `base[index]` (chains, e.g. `a->blocks[i]`). */
+    while (p_check(p, lx::TokenKind::LBRACKET) != 0) {
+        p_advance(p); /* '[' */
+        ast::Expr* idx = parse_expr(p);
+        if (p->failed != 0) { return 0; }
+        p_expect(p, lx::TokenKind::RBRACKET, "expected ']' after index");
+        if (p->failed != 0) { return 0; }
+        e = ast::new_index(p->a, e, idx);
+    }
     return e;
 }
 
@@ -413,8 +422,25 @@ ast::Stmt* parse_stmt(Parser* p) {
         }
     }
 
-    /* expression statement */
+    /* expression statement, or an index store `expr[index] = value;` */
     ast::Expr* e = parse_expr(p);
+    if (p->failed != 0) { return 0; }
+    if (p_check(p, lx::TokenKind::EQUAL) != 0) {
+        /* only `base[index] = value` is supported as a general store here */
+        p_advance(p); /* '=' */
+        ast::Expr* value = parse_expr(p);
+        if (p->failed != 0) { return 0; }
+        p_expect(p, lx::TokenKind::SEMI, "expected ';' after index store");
+        if (p->failed != 0) { return 0; }
+        match (*e) {
+            ast::Expr::Index(base, idx) => {
+                return ast::new_index_store(p->a, base, idx, value);
+            }
+            _ => { }
+        }
+        p_error(p, "unsupported assignment target", t);
+        return 0;
+    }
     p_expect(p, lx::TokenKind::SEMI, "expected ';' after expression");
     if (p->failed != 0) { return 0; }
     return ast::new_expr_stmt(p->a, e);
@@ -449,10 +475,12 @@ ast::FuncDecl* parse_func(Parser* p) {
     if (p_check(p, lx::TokenKind::RPAREN) == 0) {
         while (true) {
             lx::Token ty = p_expect(p, lx::TokenKind::IDENT, "expected parameter type");
+            u8 ty_ptr = 0;
+            if (p_check(p, lx::TokenKind::STAR) != 0) { p_advance(p); ty_ptr = 1; }
             lx::Token pn = p_expect(p, lx::TokenKind::IDENT, "expected parameter name");
             if (p->failed != 0) { return 0; }
             params[nparams].name = pn.value;
-            params[nparams].ty = ty.value;
+            params[nparams].ty = ast::make_type_name(p->a, ty.value, ty_ptr);
             nparams = nparams + 1;
             if (p_match(p, lx::TokenKind::COMMA) != 0) { continue; }
             break;
@@ -501,14 +529,15 @@ ast::StructDef* parse_struct(Parser* p) {
     while (p_check(p, lx::TokenKind::RBRACE) == 0 &&
            p_check(p, lx::TokenKind::EOF) == 0) {
         /* type: IDENT optionally followed by '*' (pointer type) */
-        p_expect(p, lx::TokenKind::IDENT, "expected field type");
-        if (p_check(p, lx::TokenKind::STAR) != 0) { p_advance(p); }
+        lx::Token fty = p_expect(p, lx::TokenKind::IDENT, "expected field type");
+        u8 fty_ptr = 0;
+        if (p_check(p, lx::TokenKind::STAR) != 0) { p_advance(p); fty_ptr = 1; }
         lx::Token fname = p_expect(p, lx::TokenKind::IDENT, "expected field name");
         p_expect(p, lx::TokenKind::SEMI, "expected ';' after field");
         if (p->failed != 0) { return 0; }
         if (nfields < field_cap()) {
             fields[nfields].name = fname.value;
-            fields[nfields].ty = 0; /* type name unused for layout */
+            fields[nfields].ty = ast::make_type_name(p->a, fty.value, fty_ptr);
             nfields = nfields + 1;
         }
     }

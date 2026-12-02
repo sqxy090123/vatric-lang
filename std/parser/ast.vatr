@@ -29,7 +29,8 @@ enum Expr {
     Call(byte*, Expr**, u64),
     AddrOf(Expr*),
     Deref(Expr*),
-    Member(Expr*, byte*)
+    Member(Expr*, byte*),
+    Index(Expr*, Expr*)
 }
 
 /* Statements. */
@@ -43,7 +44,8 @@ enum Stmt {
     BreakStmt,
     ContinueStmt,
     DerefAssign(Expr*, Expr*),
-    MemberAssign(Expr*, byte*, Expr*)
+    MemberAssign(Expr*, byte*, Expr*),
+    IndexStore(Expr*, Expr*, Expr*)
 }
 
 /* A struct field: `type name`. */
@@ -144,10 +146,25 @@ Expr* new_member(mem::Arena* a, Expr* base, byte* field) {
     return e;
 }
 
+/* `base[index]` -- pointer indexing; the code generator scales `index` by the
+ * base's element size (type-based stride). */
+Expr* new_index(mem::Arena* a, Expr* base, Expr* index) {
+    Expr* e = mem::arena_alloc(a, node_sz());
+    *e = Expr::Index(base, index);
+    return e;
+}
+
 /* `base->field = value` -- store through a member pointer. */
 Stmt* new_member_assign(mem::Arena* a, Expr* base, byte* field, Expr* value) {
     Stmt* s = mem::arena_alloc(a, node_sz());
     *s = Stmt::MemberAssign(base, field, value);
+    return s;
+}
+
+/* `base[index] = value` -- store through a computed element address. */
+Stmt* new_index_store(mem::Arena* a, Expr* base, Expr* index, Expr* value) {
+    Stmt* s = mem::arena_alloc(a, node_sz());
+    *s = Stmt::IndexStore(base, index, value);
     return s;
 }
 
@@ -157,6 +174,21 @@ u64 structdef_sz() { return 32; }  /* StructDef = byte* + FieldDef* + u64 */
 
 FieldDef* new_field_array(mem::Arena* a, u64 cap) {
     return mem::arena_alloc(a, cap * fielddef_sz());
+}
+
+/* Build a type-name string "ident" or "ident*" (pointer) in the arena. The
+ * code generator parses these strings to compute element sizes / strides. */
+byte* make_type_name(mem::Arena* a, byte* ident, u8 is_ptr) {
+    u64 n = 0;
+    while (ident[n] != 0) { n = n + 1; }
+    u64 total = n + 1;
+    if (is_ptr != 0) { total = n + 2; }
+    byte* s = mem::arena_alloc(a, total);
+    u64 i = 0;
+    while (i < n) { s[i] = ident[i]; i = i + 1; }
+    if (is_ptr != 0) { s[i] = '*'; i = i + 1; }
+    s[i] = 0;
+    return s;
 }
 
 StructDef* new_struct_def(mem::Arena* a, byte* name, FieldDef* fields, u64 nfields) {

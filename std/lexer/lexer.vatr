@@ -18,7 +18,7 @@ enum TokenKind {
     LPAREN, RPAREN, LBRACE, RBRACE,
     PLUS, MINUS, STAR, SLASH, SEMI, EQUAL,
     EQEQ, NEQ, LT, LE, GT, GE,
-    COMMA, AMP, ARROW, EOF
+    COMMA, AMP, ARROW, LBRACKET, RBRACKET, EOF
 }
 
 /* A token: `kind` holds a TokenKind, `value` is the lexeme text. */
@@ -70,6 +70,8 @@ TokenKind punct_kind(u8 c) {
     if (c == '=') { return TokenKind::EQUAL; }
     if (c == ',') { return TokenKind::COMMA; }
     if (c == '&') { return TokenKind::AMP; }
+    if (c == '[') { return TokenKind::LBRACKET; }
+    if (c == ']') { return TokenKind::RBRACKET; }
     return TokenKind::EOF;
 }
 
