@@ -154,6 +154,7 @@ void out_ctype(Out* o, byte* ty) {
 
 /* Emit the C type for a non-pointer type name of length n. */
 void out_ctype_base(Out* o, byte* ty, u64 n) {
+    if (n == 0) { out_str(o, "int64_t"); return; }  /* inferred/empty -> int64_t */
     if (n == 3 && ty[0] == 'i' && ty[1] == '6' && ty[2] == '4') { out_str(o, "int64_t"); return; }
     if (n == 3 && ty[0] == 'u' && ty[1] == '6' && ty[2] == '4') { out_str(o, "uint64_t"); return; }
     if (n == 4 && ty[0] == 'b' && ty[1] == 'y' && ty[2] == 't' && ty[3] == 'e') { out_str(o, "uint8_t"); return; }
@@ -192,17 +193,82 @@ void out_binsym(Out* o, ast::BinOp op) {
     }
 }
 
+/* C-emitter context: the program's enum defs (for tag resolution in enum
+ * construction and match lowering). Shared across the emit walk. */
+struct CEmitCtx {
+    ast::EnumDef** enums;
+    u64 nenums;
+}
+
+/* Resolve the tag (declaration-order index) of a variant within an enum. */
+u64 cectx_tag(CEmitCtx* cx, byte* enum_name, byte* variant_name) {
+    u64 i = 0;
+    while (i < cx->nenums) {
+        ast::EnumDef* ed = cx->enums[i];
+        if (streq_eq(ed->name, enum_name) != 0) {
+            u64 v = 0;
+            while (v < ed->nvariants) {
+                if (streq_eq(ed->variants[v].name, variant_name) != 0) { return v; }
+                v = v + 1;
+            }
+            return 0;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+/* Find a variant by name (variant names unique across enums). Returns 0 if
+ * not found. */
+ast::Variant* cectx_find_variant(CEmitCtx* cx, byte* variant_name) {
+    u64 i = 0;
+    while (i < cx->nenums) {
+        ast::EnumDef* ed = cx->enums[i];
+        u64 v = 0;
+        while (v < ed->nvariants) {
+            if (streq_eq(ed->variants[v].name, variant_name) != 0) {
+                return &ed->variants[v];
+            }
+            v = v + 1;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+/* Tag of a variant found by name across all enums (0 if not found). */
+u64 cectx_variant_tag(CEmitCtx* cx, byte* variant_name) {
+    u64 i = 0;
+    while (i < cx->nenums) {
+        ast::EnumDef* ed = cx->enums[i];
+        u64 v = 0;
+        while (v < ed->nvariants) {
+            if (streq_eq(ed->variants[v].name, variant_name) != 0) { return v; }
+            v = v + 1;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
 /* Emit a C expression from an AST Expr node (subset: no structs/pointers yet). */
-void emit_c_expr(Out* o, ast::Expr* e) {
+void emit_c_expr(CEmitCtx* cx, Out* o, ast::Expr* e) {
     if (e == 0) { return; }
     match (*e) {
         ast::Expr::IntLit(v) => { out_i64(o, v); }
+        ast::Expr::StrLit(sv) => {
+            /* Emit the string with quotes; use ASCII 34 for the quote char so
+             * the bootstrap lexer does not see a bare double-quote literal. */
+            out_ch(o, 34);
+            out_str(o, sv);
+            out_ch(o, 34);
+        }
         ast::Expr::Var(name) => { out_str(o, name); }
         ast::Expr::Binary(lhs, op, rhs) => {
             out_str(o, "(");
-            emit_c_expr(o, lhs);
+            emit_c_expr(cx, o, lhs);
             out_binsym(o, op);
-            emit_c_expr(o, rhs);
+            emit_c_expr(cx, o, rhs);
             out_str(o, ")");
         }
         ast::Expr::Call(name, args, nargs) => {
@@ -211,81 +277,114 @@ void emit_c_expr(Out* o, ast::Expr* e) {
             u64 i = 0;
             while (i < nargs) {
                 if (i > 0) { out_str(o, ", "); }
-                emit_c_expr(o, args[i]);
+                emit_c_expr(cx, o, args[i]);
                 i = i + 1;
             }
             out_str(o, ")");
         }
         ast::Expr::AddrOf(inner) => {
             out_str(o, "&");
-            emit_c_expr(o, inner);
+            emit_c_expr(cx, o, inner);
         }
         ast::Expr::Deref(inner) => {
             out_str(o, "*");
-            emit_c_expr(o, inner);
+            emit_c_expr(cx, o, inner);
         }
         ast::Expr::Member(base, field, is_dot) => {
-            emit_c_expr(o, base);
+            emit_c_expr(cx, o, base);
             /* pointer base uses '->', value base uses '.' */
             if (is_dot != 0) { out_str(o, "."); } else { out_str(o, "->"); }
             out_str(o, field);
         }
         ast::Expr::Index(base, idx) => {
-            emit_c_expr(o, base);
+            emit_c_expr(cx, o, base);
             out_str(o, "[");
-            emit_c_expr(o, idx);
+            emit_c_expr(cx, o, idx);
             out_str(o, "]");
+        }
+        ast::Expr::EnumConstruct(ename, vname, args, nargs) => {
+            /* (struct EnumName){ .tag = TAG, .payload.Variant._0 = arg0, ... } */
+            u64 tag = cectx_tag(cx, ename, vname);
+            out_str(o, "(struct ");
+            out_str(o, ename);
+            out_str(o, "){ .tag = ");
+            out_u64(o, tag);
+            out_str(o, ", .payload.");
+            out_str(o, vname);
+            out_str(o, " = { ");
+            u64 i = 0;
+            while (i < nargs) {
+                if (i > 0) { out_str(o, ", "); }
+                out_str(o, "._");
+                out_u64(o, i);
+                out_str(o, " = ");
+                emit_c_expr(cx, o, args[i]);
+                i = i + 1;
+            }
+            out_str(o, " } }");
         }
         _ => { }
     }
 }
 
 /* Emit one statement (subset). `ind` is the indentation level. */
-void emit_c_stmt(Out* o, ast::Stmt* s, u64 ind) {
+void emit_c_stmt(CEmitCtx* cx, Out* o, ast::Stmt* s, u64 ind) {
     if (s == 0) { return; }
     u64 k = 0;
     while (k < ind) { out_str(o, "    "); k = k + 1; }
     match (*s) {
         ast::Stmt::VarDecl(name, ty, init) => {
-            /* Emit the declared type (var -> int64_t in the subset). For a
-             * no-initializer declaration, emit `Type name;` without '='. */
-            out_ctype(o, ty);
+            /* Emit the declared type. For `var` (empty type), infer from an
+             * enum-construction initializer, else default to int64_t. */
+            u64 tn = 0;
+            while (tn < 1 && ty[tn] != 0) { tn = tn + 1; }
+            if (tn == 0 && init != 0) {
+                match (*init) {
+                    ast::Expr::EnumConstruct(ename, vname, args, nargs) => {
+                        out_str(o, "struct ");
+                        out_str(o, ename);
+                    }
+                    _ => { out_str(o, "int64_t"); }
+                }
+            } else {
+                out_ctype(o, ty);
+            }
             out_str(o, " ");
             out_str(o, name);
             if (init != 0) {
                 out_str(o, " = ");
-                emit_c_expr(o, init);
+                emit_c_expr(cx, o, init);
             }
             out_str(o, ";\n");
         }
         ast::Stmt::AssignStmt(name, value) => {
             out_str(o, name);
             out_str(o, " = ");
-            emit_c_expr(o, value);
+            emit_c_expr(cx, o, value);
             out_str(o, ";\n");
         }
         ast::Stmt::ReturnStmt(value) => {
             out_str(o, "return ");
-            emit_c_expr(o, value);
+            emit_c_expr(cx, o, value);
             out_str(o, ";\n");
         }
         ast::Stmt::ExprStmt(expr) => {
-            emit_c_expr(o, expr);
+            emit_c_expr(cx, o, expr);
             out_str(o, ";\n");
         }
         ast::Stmt::IfStmt(cond, then_body, nthen, else_body, nelse) => {
             out_str(o, "if (");
-            emit_c_expr(o, cond);
+            emit_c_expr(cx, o, cond);
             out_str(o, ") {\n");
             u64 i = 0;
-            while (i < nthen) { emit_c_stmt(o, then_body[i], ind + 1); i = i + 1; }
+            while (i < nthen) { emit_c_stmt(cx, o, then_body[i], ind + 1); i = i + 1; }
             k = 0;
             while (k < ind) { out_str(o, "    "); k = k + 1; }
             out_str(o, "}");
             if (else_body != 0) {
                 out_str(o, " else {\n");
                 i = 0;
-                while (i < nelse) { emit_c_stmt(o, else_body[i], ind + 1); i = i + 1; }
+                while (i < nelse) { emit_c_stmt(cx, o, else_body[i], ind + 1); i = i + 1; }
                 k = 0;
                 while (k < ind) { out_str(o, "    "); k = k + 1; }
                 out_str(o, "}");
@@ -294,10 +393,10 @@ void emit_c_stmt(Out* o, ast::Stmt* s, u64 ind) {
         }
         ast::Stmt::WhileStmt(cond, body, nbody) => {
             out_str(o, "while (");
-            emit_c_expr(o, cond);
+            emit_c_expr(cx, o, cond);
             out_str(o, ") {\n");
             u64 i = 0;
-            while (i < nbody) { emit_c_stmt(o, body[i], ind + 1); i = i + 1; }
+            while (i < nbody) { emit_c_stmt(cx, o, body[i], ind + 1); i = i + 1; }
             k = 0;
             while (k < ind) { out_str(o, "    "); k = k + 1; }
             out_str(o, "}\n");
@@ -306,33 +405,73 @@ void emit_c_stmt(Out* o, ast::Stmt* s, u64 ind) {
         ast::Stmt::ContinueStmt => { out_str(o, "continue;\n"); }
         ast::Stmt::DerefAssign(target, value) => {
             out_str(o, "*");
-            emit_c_expr(o, target);
+            emit_c_expr(cx, o, target);
             out_str(o, " = ");
-            emit_c_expr(o, value);
+            emit_c_expr(cx, o, value);
             out_str(o, ";\n");
         }
         ast::Stmt::MemberAssign(base, field, is_dot, value) => {
-            emit_c_expr(o, base);
+            emit_c_expr(cx, o, base);
             if (is_dot != 0) { out_str(o, "."); } else { out_str(o, "->"); }
             out_str(o, field);
             out_str(o, " = ");
-            emit_c_expr(o, value);
+            emit_c_expr(cx, o, value);
             out_str(o, ";\n");
         }
         ast::Stmt::IndexStore(base, idx, value) => {
-            emit_c_expr(o, base);
+            emit_c_expr(cx, o, base);
             out_str(o, "[");
-            emit_c_expr(o, idx);
+            emit_c_expr(cx, o, idx);
             out_str(o, "] = ");
-            emit_c_expr(o, value);
+            emit_c_expr(cx, o, value);
             out_str(o, ";\n");
+        }
+        ast::Stmt::MatchStmt(expr, arms, nargs) => {
+            /* Lower to a switch on the matched expression's tag. Each arm's
+             * payloads are extracted from the union into its bindings. */
+            out_str(o, "switch ((");
+            emit_c_expr(cx, o, expr);
+            out_str(o, ").tag) {\n");
+            u64 a = 0;
+            while (a < nargs) {
+                ast::MatchArm* arm = arms[a];
+                u64 tag = cectx_variant_tag(cx, arm->variant_name);
+                ast::Variant* vr = cectx_find_variant(cx, arm->variant_name);
+                out_str(o, "    case ");
+                out_u64(o, tag);
+                out_str(o, ": {\n");
+                /* extract payloads into the arm's bindings */
+                u64 b = 0;
+                while (b < arm->nbindings && vr != 0 && b < vr->npayloads) {
+                    out_str(o, "        ");
+                    out_ctype(o, vr->payload_tys[b]);
+                    out_str(o, " ");
+                    out_str(o, arm->bindings[b]);
+                    out_str(o, " = (");
+                    emit_c_expr(cx, o, expr);
+                    out_str(o, ").payload.");
+                    out_str(o, vr->name);
+                    out_str(o, "._");
+                    out_u64(o, b);
+                    out_str(o, ";\n");
+                    b = b + 1;
+                }
+                u64 s = 0;
+                while (s < arm->nbody) { emit_c_stmt(cx, o, arm->body[s], 2); s = s + 1; }
+                out_str(o, "        break;\n");
+                out_str(o, "    }\n");
+                a = a + 1;
+            }
+            k = 0;
+            while (k < ind) { out_str(o, "    "); k = k + 1; }
+            out_str(o, "}\n");
         }
         _ => { }
     }
 }
 
 /* Emit one function definition. `main` maps to int main(void). */
-void emit_c_func(Out* o, ast::FuncDecl* fd) {
+void emit_c_func(CEmitCtx* cx, Out* o, ast::FuncDecl* fd) {
     if (streq_eq(fd->name, "main") != 0) {
         out_str(o, "int main(void) {\n");
     } else {
@@ -351,7 +490,7 @@ void emit_c_func(Out* o, ast::FuncDecl* fd) {
         out_str(o, ") {\n");
     }
     u64 i = 0;
-    while (i < fd->nbody) { emit_c_stmt(o, fd->body[i], 1); i = i + 1; }
+    while (i < fd->nbody) { emit_c_stmt(cx, o, fd->body[i], 1); i = i + 1; }
     out_str(o, "}\n\n");
 }
 
@@ -360,6 +499,14 @@ void emit_c_program(Out* o, ast::Program* prog) {
     out_str(o, "#include <stdint.h>\n");
     out_str(o, "#include <stdlib.h>\n\n");
     u64 i = 0;
+    /* Enums are emitted before structs: a struct field may reference an enum
+     * type (e.g. `TokenKind kind`), so the enum definitions must come first. */
+    while (i < prog->nenums) {
+        emit_c_enum(o, prog->enums[i]);
+        i = i + 1;
+    }
+    out_str(o, "\n");
+    i = 0;
     while (i < prog->nstructs) {
         ast::StructDef* sd = prog->structs[i];
         out_str(o, "struct ");
@@ -378,9 +525,43 @@ void emit_c_program(Out* o, ast::Program* prog) {
         i = i + 1;
     }
     out_str(o, "\n");
+    CEmitCtx cx;
+    cx.enums = prog->enums;
+    cx.nenums = prog->nenums;
     i = 0;
     while (i < prog->nfuncs) {
-        emit_c_func(o, prog->funcs[i]);
+        emit_c_func(&cx, o, prog->funcs[i]);
         i = i + 1;
     }
+}
+
+/* Emit one enum as a tagged struct: `struct Name { int32_t tag; union { ... }
+ * payload; };`. Each variant becomes a member struct in the union whose fields
+ * are the payload types named _0, _1, ... (binding names come from match
+ * arms). The tag value of variant k is k (declaration order). */
+void emit_c_enum(Out* o, ast::EnumDef* ed) {
+    out_str(o, "struct ");
+    out_str(o, ed->name);
+    out_str(o, " {\n");
+    out_str(o, "    int32_t tag;\n");
+    out_str(o, "    union {\n");
+    u64 v = 0;
+    while (v < ed->nvariants) {
+        ast::Variant* vr = &ed->variants[v];
+        out_str(o, "        struct { ");
+        u64 p = 0;
+        while (p < vr->npayloads) {
+            out_ctype(o, vr->payload_tys[p]);
+            out_str(o, " _");
+            out_u64(o, p);
+            out_str(o, "; ");
+            p = p + 1;
+        }
+        out_str(o, "} ");
+        out_str(o, vr->name);
+        out_str(o, ";\n");
+        v = v + 1;
+    }
+    out_str(o, "    } payload;\n");
+    out_str(o, "};\n\n");
 }

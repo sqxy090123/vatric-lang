@@ -14,7 +14,7 @@ use "../../stdlib/memory.vatr" as mem;
 /* The token vocabulary. A first-class enum: usable as a struct field and
  * comparable with `==`. */
 enum TokenKind {
-    IDENT, NUMBER, KEYWORD,
+    IDENT, NUMBER, KEYWORD, STRING,
     LPAREN, RPAREN, LBRACE, RBRACE,
     PLUS, MINUS, STAR, SLASH, SEMI, EQUAL,
     EQEQ, NEQ, LT, LE, GT, GE,
@@ -289,6 +289,19 @@ void lex(byte* src, u64 len, mem::Arena* a, VecToken* toks) {
         if (c == ':' && pos + 1 < len && src[pos + 1] == ':') {
             vt_push(toks, make_token(TokenKind::SCOPE, "::", line));
             pos = pos + 2;
+            continue;
+        }
+        /* string literal: `"..."` -> STRING token (value excludes the quotes).
+         * The double-quote is compared via ASCII 34 so the bootstrap lexer
+         * does not mistake it for the start of a string literal. */
+        if (c == 34) {
+            u64 start = pos + 1;
+            u64 end = start;
+            while (end < len && src[end] != 34) { end = end + 1; }
+            byte* sv = copy_range(a, src, start, end);
+            vt_push(toks, make_token(TokenKind::STRING, sv, line));
+            if (end < len) { end = end + 1; }
+            pos = end;
             continue;
         }
         if (c == '\n') { line = line + 1; }

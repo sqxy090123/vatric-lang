@@ -24,13 +24,15 @@ enum BinOp {
  * in `match` arms. */
 enum Expr {
     IntLit(i64),
+    StrLit(byte*),
     Var(byte*),
     Binary(Expr*, BinOp, Expr*),
     Call(byte*, Expr**, u64),
     AddrOf(Expr*),
     Deref(Expr*),
     Member(Expr*, byte*, u8),
-    Index(Expr*, Expr*)
+    Index(Expr*, Expr*),
+    EnumConstruct(byte*, byte*, Expr**, u64)
 }
 
 /* Statements. */
@@ -45,7 +47,8 @@ enum Stmt {
     ContinueStmt,
     DerefAssign(Expr*, Expr*),
     MemberAssign(Expr*, byte*, u8, Expr*),
-    IndexStore(Expr*, Expr*, Expr*)
+    IndexStore(Expr*, Expr*, Expr*),
+    MatchStmt(Expr*, MatchArm**, u64)
 }
 
 /* A struct field: `type name`. */
@@ -139,6 +142,12 @@ Expr* new_int_lit(mem::Arena* a, i64 value) {
     return e;
 }
 
+Expr* new_str_lit(mem::Arena* a, byte* value) {
+    Expr* e = mem::arena_alloc(a, node_sz());
+    *e = Expr::StrLit(value);
+    return e;
+}
+
 Expr* new_var(mem::Arena* a, byte* name) {
     Expr* e = mem::arena_alloc(a, node_sz());
     *e = Expr::Var(name);
@@ -187,6 +196,15 @@ Expr* new_member(mem::Arena* a, Expr* base, byte* field, u8 is_dot) {
 Expr* new_index(mem::Arena* a, Expr* base, Expr* index) {
     Expr* e = mem::arena_alloc(a, node_sz());
     *e = Expr::Index(base, index);
+    return e;
+}
+
+/* `EnumName::Variant(args)` -- construct an enum value. The tag is resolved at
+ * codegen time from the enum definition (variant declaration order). */
+Expr* new_enum_construct(mem::Arena* a, byte* enum_name, byte* variant_name,
+                         Expr** args, u64 nargs) {
+    Expr* e = mem::arena_alloc(a, node_sz());
+    *e = Expr::EnumConstruct(enum_name, variant_name, args, nargs);
     return e;
 }
 
@@ -282,6 +300,12 @@ MatchStmt* new_match_stmt(mem::Arena* a, Expr* expr, MatchArm** arms, u64 nargs)
     ms->arms = arms;
     ms->nargs = nargs;
     return ms;
+}
+
+Stmt* new_match(mem::Arena* a, Expr* expr, MatchArm** arms, u64 nargs) {
+    Stmt* s = mem::arena_alloc(a, node_sz());
+    *s = Stmt::MatchStmt(expr, arms, nargs);
+    return s;
 }
 
 /* `*target = value` -- store through a pointer. */

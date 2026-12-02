@@ -179,9 +179,39 @@ ast::Expr* parse_primary(Parser* p) {
                 p_advance(p);
                 e = ast::new_int_lit(p->a, parse_int(t.value));
             } else {
-                if (t.kind == lx::TokenKind::IDENT) {
-                    p_advance(p);
-                    /* `name` is a bare variable; `name(args)` is a function call. */
+            if (t.kind == lx::TokenKind::STRING) {
+                p_advance(p);
+                e = ast::new_str_lit(p->a, t.value);
+            } else {
+            if (t.kind == lx::TokenKind::IDENT) {
+                p_advance(p);
+                /* `Enum::Variant(args)` -- enum construction. Vatric's `&&`/`||`
+                 * do not short-circuit, but here we use nested ifs anyway. */
+                if (p_check(p, lx::TokenKind::SCOPE) != 0) {
+                    p_advance(p); /* '::' */
+                    lx::Token variant = p_expect(p, lx::TokenKind::IDENT, "expected variant name after '::'");
+                    ast::Expr** args = ast::new_expr_array(p->a, call_arg_cap());
+                    u64 nargs = 0;
+                    /* Payload parens are optional: `Shape::Circle(5)` carries a
+                     * payload while `TokenKind::LPAREN` is a bare zero-payload
+                     * variant used as a value. */
+                    if (p_check(p, lx::TokenKind::LPAREN) != 0) {
+                        p_advance(p); /* '(' */
+                        if (p_check(p, lx::TokenKind::RPAREN) == 0) {
+                            while (true) {
+                                ast::Expr* a2 = parse_expr(p);
+                                if (p->failed != 0) { return 0; }
+                                args[nargs] = a2;
+                                nargs = nargs + 1;
+                                if (p_match(p, lx::TokenKind::COMMA) != 0) { continue; }
+                                break;
+                            }
+                        }
+                        p_expect(p, lx::TokenKind::RPAREN, "expected ')' after payload");
+                        if (p->failed != 0) { return 0; }
+                    }
+                    e = ast::new_enum_construct(p->a, t.value, variant.value, args, nargs);
+                } else {
                     if (p_check(p, lx::TokenKind::LPAREN) == 0) {
                         e = ast::new_var(p->a, t.value);
                     } else {
@@ -202,14 +232,16 @@ ast::Expr* parse_primary(Parser* p) {
                         if (p->failed != 0) { return 0; }
                         e = ast::new_call(p->a, t.value, args, nargs);
                     }
+                }
                 } else {
-                    if (t.kind == lx::TokenKind::LPAREN) {
-                        p_advance(p);
-                        e = parse_expr(p);
-                        p_expect(p, lx::TokenKind::RPAREN, "expected ')'");
-                    } else {
-                        p_error(p, "expected expression", t);
-                        return 0;
+                        if (t.kind == lx::TokenKind::LPAREN) {
+                            p_advance(p);
+                            e = parse_expr(p);
+                            p_expect(p, lx::TokenKind::RPAREN, "expected ')'");
+                        } else {
+                            p_error(p, "expected expression", t);
+                            return 0;
+                        }
                     }
                 }
             }
@@ -392,7 +424,7 @@ ast::Stmt* parse_match_stmt(Parser* p) {
     }
     p_expect(p, lx::TokenKind::RBRACE, "expected '}' to close match body");
     if (p->failed != 0) { return 0; }
-    return ast::new_match_stmt(p->a, expr, arms, nargs);
+    return ast::new_match(p->a, expr, arms, nargs);
 }
 
 ast::Stmt* parse_stmt(Parser* p) {
@@ -424,13 +456,22 @@ ast::Stmt* parse_stmt(Parser* p) {
             if (p->failed != 0) { return 0; }
             p_expect(p, lx::TokenKind::SEMI, "expected ';' after member assignment");
             if (p->failed != 0) { return 0; }
-            /* base is `base->field` / `base.field`; split into (base, field). */
+            /* base may be a simple member (`base->field`) or an indexed member
+             * (`base->data[i]`). Split accordingly into a MemberAssign or an
+             * IndexStore; an unrecognized shape leaves the nulls that would
+             * crash codegen, so treat anything else as a plain expression. */
             byte* field = 0;
             u8 is_dot = 0;
             ast::Expr* b = 0;
+            u8 is_index = 0;
+            ast::Expr* idx = 0;
             match (*base) {
                 ast::Expr::Member(bb, ff, idot) => { b = bb; field = ff; is_dot = idot; }
+                ast::Expr::Index(ib, ii) => { b = ib; idx = ii; is_index = 1; }
                 _ => { }
+            }
+            if (is_index != 0) {
+                return ast::new_index_store(p->a, b, idx, value);
             }
             return ast::new_member_assign(p->a, b, field, is_dot, value);
         }

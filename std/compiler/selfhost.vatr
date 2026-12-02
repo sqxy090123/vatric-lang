@@ -118,11 +118,11 @@ void arena_free(Arena* a) {
 
 
 enum TokenKind {
-    IDENT, NUMBER, KEYWORD,
+    IDENT, NUMBER, KEYWORD, STRING,
     LPAREN, RPAREN, LBRACE, RBRACE,
     PLUS, MINUS, STAR, SLASH, SEMI, EQUAL,
     EQEQ, NEQ, LT, LE, GT, GE,
-    COMMA, AMP, ARROW, LBRACKET, RBRACKET, DOT, EOF
+    COMMA, AMP, ARROW, LBRACKET, RBRACKET, DOT, COLON, SCOPE, EOF
 }
 
 
@@ -177,6 +177,7 @@ TokenKind punct_kind(u8 c) {
     if (c == '[') { return TokenKind::LBRACKET; }
     if (c == ']') { return TokenKind::RBRACKET; }
     if (c == '.') { return TokenKind::DOT; }
+    if (c == ':') { return TokenKind::COLON; }
     return TokenKind::EOF;
 }
 
@@ -341,6 +342,72 @@ void lex(byte* src, u64 len, Arena* a, VecToken* toks) {
                 continue;
             }
         }
+        
+
+        if (c == 39) {
+            pos = pos + 1;
+            u8 ch = 0;
+            if (pos < len) {
+                ch = src[pos];
+                if (ch == 92) { 
+                    pos = pos + 1;
+                    if (pos < len) {
+                        u8 e = src[pos];
+                        if (e == 'n') { ch = '\n'; }
+                        else if (e == 't') { ch = '\t'; }
+                        else { ch = e; }
+                        pos = pos + 1;
+                    }
+                } else {
+                    pos = pos + 1;
+                }
+            }
+            if (pos < len && src[pos] == 39) { pos = pos + 1; }
+            
+            byte* tmp = arena_alloc(a, 4);
+            byte* ns = arena_alloc(a, 8);
+            u8 v = ch;
+            u64 tn = 0;
+            if (v == 0) { tmp[0] = '0'; tn = 1; }
+            else {
+                while (v > 0) {
+                    u8 d = v - (v / 10) * 10;
+                    u8 dch = '0';
+                    if (d == 1) { dch = '1'; } else if (d == 2) { dch = '2'; }
+                    else if (d == 3) { dch = '3'; } else if (d == 4) { dch = '4'; }
+                    else if (d == 5) { dch = '5'; } else if (d == 6) { dch = '6'; }
+                    else if (d == 7) { dch = '7'; } else if (d == 8) { dch = '8'; }
+                    else { dch = '9'; }
+                    tmp[tn] = dch;
+                    tn = tn + 1;
+                    v = v / 10;
+                }
+            }
+            u64 ri = 0;
+            while (ri < tn) { ns[ri] = tmp[tn - 1 - ri]; ri = ri + 1; }
+            ns[tn] = 0;
+            vt_push(toks, make_token(TokenKind::NUMBER, ns, line));
+            continue;
+        }
+        
+        if (c == ':' && pos + 1 < len && src[pos + 1] == ':') {
+            vt_push(toks, make_token(TokenKind::SCOPE, "::", line));
+            pos = pos + 2;
+            continue;
+        }
+        
+
+
+        if (c == 34) {
+            u64 start = pos + 1;
+            u64 end = start;
+            while (end < len && src[end] != 34) { end = end + 1; }
+            byte* sv = copy_range(a, src, start, end);
+            vt_push(toks, make_token(TokenKind::STRING, sv, line));
+            if (end < len) { end = end + 1; }
+            pos = end;
+            continue;
+        }
         if (c == '\n') { line = line + 1; }
         if (is_space(c) != 0) {
             pos = pos + 1;
@@ -444,13 +511,15 @@ enum BinOp {
 
 enum Expr {
     IntLit(i64),
+    StrLit(byte*),
     Var(byte*),
     Binary(Expr*, BinOp, Expr*),
     Call(byte*, Expr**, u64),
     AddrOf(Expr*),
     Deref(Expr*),
     Member(Expr*, byte*, u8),
-    Index(Expr*, Expr*)
+    Index(Expr*, Expr*),
+    EnumConstruct(byte*, byte*, Expr**, u64)
 }
 
 
@@ -465,7 +534,8 @@ enum Stmt {
     ContinueStmt,
     DerefAssign(Expr*, Expr*),
     MemberAssign(Expr*, byte*, u8, Expr*),
-    IndexStore(Expr*, Expr*, Expr*)
+    IndexStore(Expr*, Expr*, Expr*),
+    MatchStmt(Expr*, MatchArm**, u64)
 }
 
 
@@ -508,6 +578,41 @@ struct Program {
     u64 nfuncs;
     StructDef** structs;
     u64 nstructs;
+    EnumDef** enums;
+    u64 nenums;
+}
+
+
+
+struct Variant {
+    byte* name;
+    byte** payload_tys;
+    u64 npayloads;
+}
+
+
+
+struct EnumDef {
+    byte* name;
+    Variant* variants;
+    u64 nvariants;
+}
+
+
+
+struct MatchArm {
+    byte* variant_name;
+    byte** bindings;
+    u64 nbindings;
+    Stmt** body;
+    u64 nbody;
+}
+
+
+struct MatchStmt {
+    Expr* expr;
+    MatchArm** arms;
+    u64 nargs;
 }
 
 
@@ -521,6 +626,12 @@ u64 node_sz() { return 64; }
 Expr* new_int_lit(Arena* a, i64 value) {
     Expr* e = arena_alloc(a, node_sz());
     *e = Expr::IntLit(value);
+    return e;
+}
+
+Expr* new_str_lit(Arena* a, byte* value) {
+    Expr* e = arena_alloc(a, node_sz());
+    *e = Expr::StrLit(value);
     return e;
 }
 
@@ -576,6 +687,15 @@ Expr* new_index(Arena* a, Expr* base, Expr* index) {
 }
 
 
+
+Expr* new_enum_construct(Arena* a, byte* enum_name, byte* variant_name,
+                         Expr** args, u64 nargs) {
+    Expr* e = arena_alloc(a, node_sz());
+    *e = Expr::EnumConstruct(enum_name, variant_name, args, nargs);
+    return e;
+}
+
+
 Stmt* new_member_assign(Arena* a, Expr* base, byte* field, u8 is_dot, Expr* value) {
     Stmt* s = arena_alloc(a, node_sz());
     *s = Stmt::MemberAssign(base, field, is_dot, value);
@@ -622,6 +742,57 @@ StructDef* new_struct_def(Arena* a, byte* name, FieldDef* fields, u64 nfields) {
 
 StructDef** new_struct_array(Arena* a, u64 cap) {
     return arena_alloc(a, cap * 8);
+}
+
+
+u64 variant_sz() { return 24; }    
+u64 enumdef_sz() { return 24; }    
+u64 matcharm_sz() { return 40; }   
+u64 matchstmt_sz() { return 16; }  
+
+Variant* new_variant_array(Arena* a, u64 cap) {
+    return arena_alloc(a, cap * variant_sz());
+}
+
+EnumDef* new_enum_def(Arena* a, byte* name, Variant* variants, u64 nvariants) {
+    EnumDef* ed = arena_alloc(a, enumdef_sz());
+    ed->name = name;
+    ed->variants = variants;
+    ed->nvariants = nvariants;
+    return ed;
+}
+
+EnumDef** new_enum_array(Arena* a, u64 cap) {
+    return arena_alloc(a, cap * 8);
+}
+
+MatchArm** new_match_arm_array(Arena* a, u64 cap) {
+    return arena_alloc(a, cap * 8);
+}
+
+MatchArm* new_match_arm(Arena* a, byte* variant_name, byte** bindings,
+                        u64 nbindings, Stmt** body, u64 nbody) {
+    MatchArm* ma = arena_alloc(a, matcharm_sz());
+    ma->variant_name = variant_name;
+    ma->bindings = bindings;
+    ma->nbindings = nbindings;
+    ma->body = body;
+    ma->nbody = nbody;
+    return ma;
+}
+
+MatchStmt* new_match_stmt(Arena* a, Expr* expr, MatchArm** arms, u64 nargs) {
+    MatchStmt* ms = arena_alloc(a, matchstmt_sz());
+    ms->expr = expr;
+    ms->arms = arms;
+    ms->nargs = nargs;
+    return ms;
+}
+
+Stmt* new_match(Arena* a, Expr* expr, MatchArm** arms, u64 nargs) {
+    Stmt* s = arena_alloc(a, node_sz());
+    *s = Stmt::MatchStmt(expr, arms, nargs);
+    return s;
 }
 
 
@@ -866,9 +1037,39 @@ Expr* parse_primary(Parser* p) {
                 p_advance(p);
                 e = new_int_lit(p->a, parse_int(t.value));
             } else {
-                if (t.kind == TokenKind::IDENT) {
-                    p_advance(p);
+            if (t.kind == TokenKind::STRING) {
+                p_advance(p);
+                e = new_str_lit(p->a, t.value);
+            } else {
+            if (t.kind == TokenKind::IDENT) {
+                p_advance(p);
+                
+
+                if (p_check(p, TokenKind::SCOPE) != 0) {
+                    p_advance(p); 
+                    Token variant = p_expect(p, TokenKind::IDENT, "expected variant name after '::'");
+                    Expr** args = new_expr_array(p->a, call_arg_cap());
+                    u64 nargs = 0;
                     
+
+
+                    if (p_check(p, TokenKind::LPAREN) != 0) {
+                        p_advance(p); 
+                        if (p_check(p, TokenKind::RPAREN) == 0) {
+                            while (true) {
+                                Expr* a2 = parse_expr(p);
+                                if (p->failed != 0) { return 0; }
+                                args[nargs] = a2;
+                                nargs = nargs + 1;
+                                if (p_match(p, TokenKind::COMMA) != 0) { continue; }
+                                break;
+                            }
+                        }
+                        p_expect(p, TokenKind::RPAREN, "expected ')' after payload");
+                        if (p->failed != 0) { return 0; }
+                    }
+                    e = new_enum_construct(p->a, t.value, variant.value, args, nargs);
+                } else {
                     if (p_check(p, TokenKind::LPAREN) == 0) {
                         e = new_var(p->a, t.value);
                     } else {
@@ -889,14 +1090,16 @@ Expr* parse_primary(Parser* p) {
                         if (p->failed != 0) { return 0; }
                         e = new_call(p->a, t.value, args, nargs);
                     }
+                }
                 } else {
-                    if (t.kind == TokenKind::LPAREN) {
-                        p_advance(p);
-                        e = parse_expr(p);
-                        p_expect(p, TokenKind::RPAREN, "expected ')'");
-                    } else {
-                        p_error(p, "expected expression", t);
-                        return 0;
+                        if (t.kind == TokenKind::LPAREN) {
+                            p_advance(p);
+                            e = parse_expr(p);
+                            p_expect(p, TokenKind::RPAREN, "expected ')'");
+                        } else {
+                            p_error(p, "expected expression", t);
+                            return 0;
+                        }
                     }
                 }
             }
@@ -1032,6 +1235,56 @@ Stmt* parse_while(Parser* p) {
     return new_while(p->a, cond, body, nbody);
 }
 
+
+
+Stmt* parse_match_stmt(Parser* p) {
+    p_advance(p); 
+    p_expect(p, TokenKind::LPAREN, "expected '(' after 'match'");
+    Expr* expr = parse_expr(p);
+    p_expect(p, TokenKind::RPAREN, "expected ')' after match expression");
+    p_expect(p, TokenKind::LBRACE, "expected '{' to open match body");
+    if (p->failed != 0) { return 0; }
+    MatchArm** arms = new_match_arm_array(p->a, body_cap());
+    u64 nargs = 0;
+    while (p_check(p, TokenKind::RBRACE) == 0 &&
+           p_check(p, TokenKind::EOF) == 0) {
+        
+        Token seg = p_expect(p, TokenKind::IDENT, "expected pattern");
+        byte* vname = seg.value;
+        while (p_check(p, TokenKind::SCOPE) != 0) {
+            p_advance(p); 
+            seg = p_expect(p, TokenKind::IDENT, "expected name after '::'");
+            vname = seg.value;
+        }
+        
+        byte** bindings = arena_alloc(p->a, call_arg_cap() * 8);
+        u64 nbind = 0;
+        if (p_match(p, TokenKind::LPAREN) != 0) {
+            while (p_check(p, TokenKind::RPAREN) == 0) {
+                Token b = p_expect(p, TokenKind::IDENT, "expected binding name");
+                if (nbind < call_arg_cap()) { bindings[nbind] = b.value; nbind = nbind + 1; }
+                if (p_match(p, TokenKind::COMMA) != 0) { continue; }
+                break;
+            }
+            p_expect(p, TokenKind::RPAREN, "expected ')' after bindings");
+        }
+        
+        p_expect(p, TokenKind::EQUAL, "expected '=>' in match arm");
+        p_expect(p, TokenKind::GT, "expected '>' after '=' in match arm");
+        if (p->failed != 0) { return 0; }
+        u64 nbody = 0;
+        Stmt** body = parse_block(p, &nbody);
+        if (p->failed != 0) { return 0; }
+        if (nargs < body_cap()) {
+            arms[nargs] = new_match_arm(p->a, vname, bindings, nbind, body, nbody);
+            nargs = nargs + 1;
+        }
+    }
+    p_expect(p, TokenKind::RBRACE, "expected '}' to close match body");
+    if (p->failed != 0) { return 0; }
+    return new_match(p->a, expr, arms, nargs);
+}
+
 Stmt* parse_stmt(Parser* p) {
     if (p->failed != 0) { return 0; }
     Token t = p_peek(p);
@@ -1093,6 +1346,7 @@ Stmt* parse_stmt(Parser* p) {
 
     if (p_kw(p, "if") != 0) { return parse_if(p); }
     if (p_kw(p, "while") != 0) { return parse_while(p); }
+    if (p_kw(p, "match") != 0) { return parse_match_stmt(p); }
     if (p_kw(p, "break") != 0) {
         p_advance(p);
         p_expect(p, TokenKind::SEMI, "expected ';' after 'break'");
@@ -1189,7 +1443,7 @@ u64 param_sz() { return 16; }
 u64 body_cap() { return 64; }
 u64 ptr_sz() { return 8; }      
 u64 funcdecl_sz() { return 48; }
-u64 program_sz() { return 32; } 
+u64 program_sz() { return 48; } 
 
 
 
@@ -1303,6 +1557,51 @@ StructDef* parse_struct(Parser* p) {
 }
 
 
+
+EnumDef* parse_enum(Parser* p) {
+    if (p->failed != 0) { return 0; }
+    p_advance(p); 
+    Token name = p_expect(p, TokenKind::IDENT, "expected enum name");
+    p_expect(p, TokenKind::LBRACE, "expected '{' to open enum body");
+    if (p->failed != 0) { return 0; }
+    Variant* variants = new_variant_array(p->a, field_cap());
+    u64 nvariants = 0;
+    while (p_check(p, TokenKind::RBRACE) == 0 &&
+           p_check(p, TokenKind::EOF) == 0) {
+        Token vname = p_expect(p, TokenKind::IDENT, "expected variant name");
+        if (p->failed != 0) { return 0; }
+        byte** ptys = new_expr_array(p->a, call_arg_cap()); 
+        u64 np = 0;
+        if (p_match(p, TokenKind::LPAREN) != 0) {
+            while (p_check(p, TokenKind::RPAREN) == 0) {
+                Token pty = p_expect(p, TokenKind::IDENT, "expected payload type");
+                u8 pty_ptr = 0;
+                if (p_check(p, TokenKind::STAR) != 0) { p_advance(p); pty_ptr = 1; }
+                if (np < call_arg_cap()) {
+                    ptys[np] = make_type_name(p->a, pty.value, pty_ptr);
+                    np = np + 1;
+                }
+                if (p_match(p, TokenKind::COMMA) != 0) { continue; }
+                break;
+            }
+            p_expect(p, TokenKind::RPAREN, "expected ')' after variant payload");
+        }
+        if (p->failed != 0) { return 0; }
+        if (nvariants < field_cap()) {
+            variants[nvariants].name = vname.value;
+            variants[nvariants].payload_tys = ptys;
+            variants[nvariants].npayloads = np;
+            nvariants = nvariants + 1;
+        }
+        if (p_match(p, TokenKind::COMMA) != 0) { continue; }
+        break;
+    }
+    p_expect(p, TokenKind::RBRACE, "expected '}' to close enum body");
+    if (p->failed != 0) { return 0; }
+    return new_enum_def(p->a, name.value, variants, nvariants);
+}
+
+
 Program* parse_program(Parser* p) {
     
 
@@ -1311,6 +1610,8 @@ Program* parse_program(Parser* p) {
     u64 n = 0;
     StructDef** structs = new_struct_array(p->a, p->toks->length);
     u64 nstructs = 0;
+    EnumDef** enums = new_enum_array(p->a, p->toks->length);
+    u64 nenums = 0;
     while (p_check(p, TokenKind::EOF) == 0) {
         u64 pos_before = p->pos;
         if (p_kw(p, "struct") != 0) {
@@ -1321,7 +1622,15 @@ Program* parse_program(Parser* p) {
                 continue;
             }
         } else {
-            if (p_kw(p, "func") != 0) {
+            if (p_kw(p, "enum") != 0) {
+                EnumDef* ed = parse_enum(p);
+                if (ed != 0) {
+                    enums[nenums] = ed;
+                    nenums = nenums + 1;
+                    continue;
+                }
+            } else {
+                if (p_kw(p, "func") != 0) {
                 FuncDecl* fd = parse_func(p);
                 if (fd != 0) {
                     funcs[n] = fd;
@@ -1356,6 +1665,7 @@ Program* parse_program(Parser* p) {
                 }
             }
         }
+        }
         
 
         p_synchronize(p);
@@ -1367,6 +1677,8 @@ Program* parse_program(Parser* p) {
     prog->nfuncs = n;
     prog->structs = structs;
     prog->nstructs = nstructs;
+    prog->enums = enums;
+    prog->nenums = nenums;
     return prog;
 }
 
@@ -2902,6 +3214,7 @@ void out_ctype(Out* o, byte* ty) {
 
 
 void out_ctype_base(Out* o, byte* ty, u64 n) {
+    if (n == 0) { out_str(o, "int64_t"); return; }  
     if (n == 3 && ty[0] == 'i' && ty[1] == '6' && ty[2] == '4') { out_str(o, "int64_t"); return; }
     if (n == 3 && ty[0] == 'u' && ty[1] == '6' && ty[2] == '4') { out_str(o, "uint64_t"); return; }
     if (n == 4 && ty[0] == 'b' && ty[1] == 'y' && ty[2] == 't' && ty[3] == 'e') { out_str(o, "uint8_t"); return; }
@@ -2941,16 +3254,81 @@ void out_binsym(Out* o, BinOp op) {
 }
 
 
-void emit_c_expr(Out* o, Expr* e) {
+
+struct CEmitCtx {
+    EnumDef** enums;
+    u64 nenums;
+}
+
+
+u64 cectx_tag(CEmitCtx* cx, byte* enum_name, byte* variant_name) {
+    u64 i = 0;
+    while (i < cx->nenums) {
+        EnumDef* ed = cx->enums[i];
+        if (streq_eq(ed->name, enum_name) != 0) {
+            u64 v = 0;
+            while (v < ed->nvariants) {
+                if (streq_eq(ed->variants[v].name, variant_name) != 0) { return v; }
+                v = v + 1;
+            }
+            return 0;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+
+
+Variant* cectx_find_variant(CEmitCtx* cx, byte* variant_name) {
+    u64 i = 0;
+    while (i < cx->nenums) {
+        EnumDef* ed = cx->enums[i];
+        u64 v = 0;
+        while (v < ed->nvariants) {
+            if (streq_eq(ed->variants[v].name, variant_name) != 0) {
+                return &ed->variants[v];
+            }
+            v = v + 1;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+
+u64 cectx_variant_tag(CEmitCtx* cx, byte* variant_name) {
+    u64 i = 0;
+    while (i < cx->nenums) {
+        EnumDef* ed = cx->enums[i];
+        u64 v = 0;
+        while (v < ed->nvariants) {
+            if (streq_eq(ed->variants[v].name, variant_name) != 0) { return v; }
+            v = v + 1;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+
+void emit_c_expr(CEmitCtx* cx, Out* o, Expr* e) {
     if (e == 0) { return; }
     match (*e) {
         Expr::IntLit(v) => { out_i64(o, v); }
+        Expr::StrLit(sv) => {
+            
+
+            out_ch(o, 34);
+            out_str(o, sv);
+            out_ch(o, 34);
+        }
         Expr::Var(name) => { out_str(o, name); }
         Expr::Binary(lhs, op, rhs) => {
             out_str(o, "(");
-            emit_c_expr(o, lhs);
+            emit_c_expr(cx, o, lhs);
             out_binsym(o, op);
-            emit_c_expr(o, rhs);
+            emit_c_expr(cx, o, rhs);
             out_str(o, ")");
         }
         Expr::Call(name, args, nargs) => {
@@ -2959,37 +3337,58 @@ void emit_c_expr(Out* o, Expr* e) {
             u64 i = 0;
             while (i < nargs) {
                 if (i > 0) { out_str(o, ", "); }
-                emit_c_expr(o, args[i]);
+                emit_c_expr(cx, o, args[i]);
                 i = i + 1;
             }
             out_str(o, ")");
         }
         Expr::AddrOf(inner) => {
             out_str(o, "&");
-            emit_c_expr(o, inner);
+            emit_c_expr(cx, o, inner);
         }
         Expr::Deref(inner) => {
             out_str(o, "*");
-            emit_c_expr(o, inner);
+            emit_c_expr(cx, o, inner);
         }
         Expr::Member(base, field, is_dot) => {
-            emit_c_expr(o, base);
+            emit_c_expr(cx, o, base);
             
             if (is_dot != 0) { out_str(o, "."); } else { out_str(o, "->"); }
             out_str(o, field);
         }
         Expr::Index(base, idx) => {
-            emit_c_expr(o, base);
+            emit_c_expr(cx, o, base);
             out_str(o, "[");
-            emit_c_expr(o, idx);
+            emit_c_expr(cx, o, idx);
             out_str(o, "]");
+        }
+        Expr::EnumConstruct(ename, vname, args, nargs) => {
+            
+            u64 tag = cectx_tag(cx, ename, vname);
+            out_str(o, "(struct ");
+            out_str(o, ename);
+            out_str(o, "){ .tag = ");
+            out_u64(o, tag);
+            out_str(o, ", .payload.");
+            out_str(o, vname);
+            out_str(o, " = { ");
+            u64 i = 0;
+            while (i < nargs) {
+                if (i > 0) { out_str(o, ", "); }
+                out_str(o, "._");
+                out_u64(o, i);
+                out_str(o, " = ");
+                emit_c_expr(cx, o, args[i]);
+                i = i + 1;
+            }
+            out_str(o, " } }");
         }
         _ => { }
     }
 }
 
 
-void emit_c_stmt(Out* o, Stmt* s, u64 ind) {
+void emit_c_stmt(CEmitCtx* cx, Out* o, Stmt* s, u64 ind) {
     if (s == 0) { return; }
     u64 k = 0;
     while (k < ind) { out_str(o, "    "); k = k + 1; }
@@ -2997,43 +3396,55 @@ void emit_c_stmt(Out* o, Stmt* s, u64 ind) {
         Stmt::VarDecl(name, ty, init) => {
             
 
-            out_ctype(o, ty);
+            u64 tn = 0;
+            while (tn < 1 && ty[tn] != 0) { tn = tn + 1; }
+            if (tn == 0 && init != 0) {
+                match (*init) {
+                    Expr::EnumConstruct(ename, vname, args, nargs) => {
+                        out_str(o, "struct ");
+                        out_str(o, ename);
+                    }
+                    _ => { out_str(o, "int64_t"); }
+                }
+            } else {
+                out_ctype(o, ty);
+            }
             out_str(o, " ");
             out_str(o, name);
             if (init != 0) {
                 out_str(o, " = ");
-                emit_c_expr(o, init);
+                emit_c_expr(cx, o, init);
             }
             out_str(o, ";\n");
         }
         Stmt::AssignStmt(name, value) => {
             out_str(o, name);
             out_str(o, " = ");
-            emit_c_expr(o, value);
+            emit_c_expr(cx, o, value);
             out_str(o, ";\n");
         }
         Stmt::ReturnStmt(value) => {
             out_str(o, "return ");
-            emit_c_expr(o, value);
+            emit_c_expr(cx, o, value);
             out_str(o, ";\n");
         }
         Stmt::ExprStmt(expr) => {
-            emit_c_expr(o, expr);
+            emit_c_expr(cx, o, expr);
             out_str(o, ";\n");
         }
         Stmt::IfStmt(cond, then_body, nthen, else_body, nelse) => {
             out_str(o, "if (");
-            emit_c_expr(o, cond);
+            emit_c_expr(cx, o, cond);
             out_str(o, ") {\n");
             u64 i = 0;
-            while (i < nthen) { emit_c_stmt(o, then_body[i], ind + 1); i = i + 1; }
+            while (i < nthen) { emit_c_stmt(cx, o, then_body[i], ind + 1); i = i + 1; }
             k = 0;
             while (k < ind) { out_str(o, "    "); k = k + 1; }
             out_str(o, "}");
             if (else_body != 0) {
                 out_str(o, " else {\n");
                 i = 0;
-                while (i < nelse) { emit_c_stmt(o, else_body[i], ind + 1); i = i + 1; }
+                while (i < nelse) { emit_c_stmt(cx, o, else_body[i], ind + 1); i = i + 1; }
                 k = 0;
                 while (k < ind) { out_str(o, "    "); k = k + 1; }
                 out_str(o, "}");
@@ -3042,10 +3453,10 @@ void emit_c_stmt(Out* o, Stmt* s, u64 ind) {
         }
         Stmt::WhileStmt(cond, body, nbody) => {
             out_str(o, "while (");
-            emit_c_expr(o, cond);
+            emit_c_expr(cx, o, cond);
             out_str(o, ") {\n");
             u64 i = 0;
-            while (i < nbody) { emit_c_stmt(o, body[i], ind + 1); i = i + 1; }
+            while (i < nbody) { emit_c_stmt(cx, o, body[i], ind + 1); i = i + 1; }
             k = 0;
             while (k < ind) { out_str(o, "    "); k = k + 1; }
             out_str(o, "}\n");
@@ -3054,33 +3465,73 @@ void emit_c_stmt(Out* o, Stmt* s, u64 ind) {
         Stmt::ContinueStmt => { out_str(o, "continue;\n"); }
         Stmt::DerefAssign(target, value) => {
             out_str(o, "*");
-            emit_c_expr(o, target);
+            emit_c_expr(cx, o, target);
             out_str(o, " = ");
-            emit_c_expr(o, value);
+            emit_c_expr(cx, o, value);
             out_str(o, ";\n");
         }
         Stmt::MemberAssign(base, field, is_dot, value) => {
-            emit_c_expr(o, base);
+            emit_c_expr(cx, o, base);
             if (is_dot != 0) { out_str(o, "."); } else { out_str(o, "->"); }
             out_str(o, field);
             out_str(o, " = ");
-            emit_c_expr(o, value);
+            emit_c_expr(cx, o, value);
             out_str(o, ";\n");
         }
         Stmt::IndexStore(base, idx, value) => {
-            emit_c_expr(o, base);
+            emit_c_expr(cx, o, base);
             out_str(o, "[");
-            emit_c_expr(o, idx);
+            emit_c_expr(cx, o, idx);
             out_str(o, "] = ");
-            emit_c_expr(o, value);
+            emit_c_expr(cx, o, value);
             out_str(o, ";\n");
+        }
+        Stmt::MatchStmt(expr, arms, nargs) => {
+            
+
+            out_str(o, "switch ((");
+            emit_c_expr(cx, o, expr);
+            out_str(o, ").tag) {\n");
+            u64 a = 0;
+            while (a < nargs) {
+                MatchArm* arm = arms[a];
+                u64 tag = cectx_variant_tag(cx, arm->variant_name);
+                Variant* vr = cectx_find_variant(cx, arm->variant_name);
+                out_str(o, "    case ");
+                out_u64(o, tag);
+                out_str(o, ": {\n");
+                
+                u64 b = 0;
+                while (b < arm->nbindings && vr != 0 && b < vr->npayloads) {
+                    out_str(o, "        ");
+                    out_ctype(o, vr->payload_tys[b]);
+                    out_str(o, " ");
+                    out_str(o, arm->bindings[b]);
+                    out_str(o, " = (");
+                    emit_c_expr(cx, o, expr);
+                    out_str(o, ").payload.");
+                    out_str(o, vr->name);
+                    out_str(o, "._");
+                    out_u64(o, b);
+                    out_str(o, ";\n");
+                    b = b + 1;
+                }
+                u64 s = 0;
+                while (s < arm->nbody) { emit_c_stmt(cx, o, arm->body[s], 2); s = s + 1; }
+                out_str(o, "        break;\n");
+                out_str(o, "    }\n");
+                a = a + 1;
+            }
+            k = 0;
+            while (k < ind) { out_str(o, "    "); k = k + 1; }
+            out_str(o, "}\n");
         }
         _ => { }
     }
 }
 
 
-void emit_c_func(Out* o, FuncDecl* fd) {
+void emit_c_func(CEmitCtx* cx, Out* o, FuncDecl* fd) {
     if (streq_eq(fd->name, "main") != 0) {
         out_str(o, "int main(void) {\n");
     } else {
@@ -3099,7 +3550,7 @@ void emit_c_func(Out* o, FuncDecl* fd) {
         out_str(o, ") {\n");
     }
     u64 i = 0;
-    while (i < fd->nbody) { emit_c_stmt(o, fd->body[i], 1); i = i + 1; }
+    while (i < fd->nbody) { emit_c_stmt(cx, o, fd->body[i], 1); i = i + 1; }
     out_str(o, "}\n\n");
 }
 
@@ -3108,6 +3559,14 @@ void emit_c_program(Out* o, Program* prog) {
     out_str(o, "#include <stdint.h>\n");
     out_str(o, "#include <stdlib.h>\n\n");
     u64 i = 0;
+    
+
+    while (i < prog->nenums) {
+        emit_c_enum(o, prog->enums[i]);
+        i = i + 1;
+    }
+    out_str(o, "\n");
+    i = 0;
     while (i < prog->nstructs) {
         StructDef* sd = prog->structs[i];
         out_str(o, "struct ");
@@ -3126,11 +3585,45 @@ void emit_c_program(Out* o, Program* prog) {
         i = i + 1;
     }
     out_str(o, "\n");
+    CEmitCtx cx;
+    cx.enums = prog->enums;
+    cx.nenums = prog->nenums;
     i = 0;
     while (i < prog->nfuncs) {
-        emit_c_func(o, prog->funcs[i]);
+        emit_c_func(&cx, o, prog->funcs[i]);
         i = i + 1;
     }
+}
+
+
+
+
+
+void emit_c_enum(Out* o, EnumDef* ed) {
+    out_str(o, "struct ");
+    out_str(o, ed->name);
+    out_str(o, " {\n");
+    out_str(o, "    int32_t tag;\n");
+    out_str(o, "    union {\n");
+    u64 v = 0;
+    while (v < ed->nvariants) {
+        Variant* vr = &ed->variants[v];
+        out_str(o, "        struct { ");
+        u64 p = 0;
+        while (p < vr->npayloads) {
+            out_ctype(o, vr->payload_tys[p]);
+            out_str(o, " _");
+            out_u64(o, p);
+            out_str(o, "; ");
+            p = p + 1;
+        }
+        out_str(o, "} ");
+        out_str(o, vr->name);
+        out_str(o, ";\n");
+        v = v + 1;
+    }
+    out_str(o, "    } payload;\n");
+    out_str(o, "};\n\n");
 }
 /* ==== end cemit ==== */
 
