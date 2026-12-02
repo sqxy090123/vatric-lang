@@ -6,7 +6,7 @@ compiles a single translation unit (a set of top-level functions); it has no
 module system yet. To feed the compiler its own source, we therefore flatten
 the modular pipeline into one `use`-free .vatr file:
 
-    memory.vatr + lexer.vatr + ast.vatr + parser.vatr + codegen.vatr + main.vatr
+    memory.vatr + lexer.vatr + ast.vatr + parser.vatr + codegen.vatr + cemit.vatr + main.vatr
         -> std/compiler/selfhost.vatr
 
 Each input is processed by:
@@ -34,11 +34,12 @@ MODULES = [
     ("std/parser/ast.vatr", "ast"),
     ("std/parser/parser.vatr", "parser"),
     ("std/codegen/codegen.vatr", "codegen"),
+    ("std/cemit/cemit.vatr", "cemit"),
     ("std/compiler/main.vatr", "driver"),
 ]
 
 # Qualified-name prefixes to flatten (namespace alias -> nothing).
-PREFIXES = ["mem::", "lx::", "ast::", "ps::", "cg::"]
+PREFIXES = ["mem::", "lx::", "ast::", "ps::", "cg::", "ce::"]
 
 USE_RE = re.compile(r'^\s*use\s+"[^"]*"\s+as\s+\w+\s*;\s*$')
 
@@ -97,7 +98,7 @@ def main() -> int:
         "/* std/compiler/selfhost.vatr -- AUTO-GENERATED, do not edit.\n"
         " *\n"
         " * Flattened single-file image of the pure-Vatric compiler pipeline\n"
-        " * (memory + lexer + ast + parser + codegen + driver), produced by\n"
+        " * (memory + lexer + ast + parser + codegen + cemit + driver), produced by\n"
         " * std/compiler/selfhost_merge.py. This is the source that the Vatric\n"
         " * compiler compiles when it compiles itself (the self-hosting jump).\n"
         " */\n"
