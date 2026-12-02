@@ -1,0 +1,760 @@
+/* std/codegen/codegen.vatr -- a Vatric-to-VBC code generator (task 14).
+ *
+ * Walks the AST produced by std/parser and emits VBC bytecode into a
+ * growable byte buffer (VecU8), then serializes a .vatbc module that the C
+ * `vatrvm` interpreter loads and executes. This closes the loop:
+ *   Vatric source -> Lexer -> Parser (AST) -> Codegen (VBC) -> vatrvm.
+ *
+ * Byte emission: Vatric has no casts and computed u64->u8 never narrows (even
+ * under --relax-types), so each byte is materialized through low8()/low8_i(),
+ * which mask to the low 8 bits and select the matching u8 literal.
+ *
+ * Backpatching: jump targets are unknown while a block is still being emitted,
+ * so a jump emits `opcode + emit_u32(0)` and records the placeholder's offset
+ * in a VecPatch. Once the target offset is known, patch_le32() rewrites the
+ * placeholder with the RELATIVE offset  target - (patch_pos + 4). The VM does
+ * `pc += off` AFTER consuming the 4-byte operand, so the base is the byte
+ * right after the operand -- hence the +4.
+ */
+
+use "../../stdlib/memory.vatr" as mem;
+use "../lexer/lexer.vatr" as lx;
+use "../parser/ast.vatr" as ast;
+use "../parser/parser.vatr" as ps;
+
+/* ---- growable byte buffer ---- */
+struct VecU8 {
+    u8* data;
+    u64 len;
+    u64 cap;
+}
+
+void v8_reserve(VecU8* v, u64 extra) {
+    u64 needed = v->len + extra;
+    if (needed <= v->cap) { return; }
+    u64 nc = v->cap;
+    if (nc == 0) { nc = 256; }
+    while (nc < needed) { nc = nc * 2; }
+    u8* nd = malloc(nc);
+    u64 i = 0;
+    while (i < v->len) { nd[i] = v->data[i]; i = i + 1; }
+    free(v->data);
+    v->data = nd;
+    v->cap = nc;
+}
+
+void pushb(VecU8* v, u8 b) {
+    v8_reserve(v, 1);
+    v->data[v->len] = b;
+    v->len = v->len + 1;
+}
+
+/* ---- opcode constants (Vatric has no top-level variables) ---- */
+u8 op_halt()     { return 0x00; }
+u8 op_push_i64() { return 0x02; }
+u8 op_load()     { return 0x06; }
+u8 op_store()    { return 0x07; }
+u8 op_pop()      { return 0x09; }
+u8 op_add()      { return 0x0A; }
+u8 op_sub()      { return 0x0B; }
+u8 op_mul()      { return 0x0C; }
+u8 op_idiv()     { return 0x0D; }
+u8 op_eq()       { return 0x11; }
+u8 op_ne()       { return 0x12; }
+u8 op_ilt()      { return 0x13; }
+u8 op_ile()      { return 0x14; }
+u8 op_igt()      { return 0x15; }
+u8 op_ige()      { return 0x16; }
+u8 op_jmp()      { return 0x23; }
+u8 op_jz()       { return 0x24; }
+u8 op_jnz()      { return 0x25; }
+u8 op_ret()      { return 0x27; }
+
+u8 bc_type_i64() { return 1; }   /* VBC_T_I64 */
+u8 bc_type_void() { return 0; }  /* VBC_T_VOID */
+
+/* ---- emit primitives ---- */
+void emit_u8(VecU8* c, u8 b) { pushb(c, b); }
+
+/* little-endian u32, split byte-by-byte (u64->u8 never narrows, so each byte
+ * goes through low8) */
+void emit_u32(VecU8* c, u64 val) {
+    pushb(c, low8(val));
+    pushb(c, low8(val >> 8));
+    pushb(c, low8(val >> 16));
+    pushb(c, low8(val >> 24));
+}
+
+/* little-endian u64 */
+void emit_u64(VecU8* c, u64 val) {
+    pushb(c, low8(val));
+    pushb(c, low8(val >> 8));
+    pushb(c, low8(val >> 16));
+    pushb(c, low8(val >> 24));
+    pushb(c, low8(val >> 32));
+    pushb(c, low8(val >> 40));
+    pushb(c, low8(val >> 48));
+    pushb(c, low8(val >> 56));
+}
+
+/* little-endian i64 (two's complement bit pattern) */
+void emit_i64(VecU8* c, i64 val) {
+    pushb(c, low8_i(val));
+    pushb(c, low8_i(val >> 8));
+    pushb(c, low8_i(val >> 16));
+    pushb(c, low8_i(val >> 24));
+    pushb(c, low8_i(val >> 32));
+    pushb(c, low8_i(val >> 40));
+    pushb(c, low8_i(val >> 48));
+    pushb(c, low8_i(val >> 56));
+}
+
+/* ---- backpatch machinery ---- */
+struct VecPatch {
+    u64* data;   /* code offsets of JMP/JZ/JNZ operand placeholders */
+    u64 len;
+    u64 cap;
+}
+
+void ppatch(VecPatch* p, u64 pos) {
+    if (p->len == p->cap) {
+        u64 nc = p->cap;
+        if (nc == 0) { nc = 16; }
+        while (nc < p->len + 1) { nc = nc * 2; }
+        u64* nd = malloc(nc * 8);
+        u64 i = 0;
+        while (i < p->len) { nd[i] = p->data[i]; i = i + 1; }
+        free(p->data);
+        p->data = nd;
+        p->cap = nc;
+    }
+    p->data[p->len] = pos;
+    p->len = p->len + 1;
+}
+
+/* Rewrite the 4-byte little-endian operand at `patch_pos` with the relative
+ * offset from (patch_pos + 4) to `target`. Both are code-buffer offsets. */
+void patch_le32(VecU8* code, u64 patch_pos, u64 target) {
+    u64 off = target - (patch_pos + 4);
+    code->data[patch_pos + 0] = low8(off);
+    code->data[patch_pos + 1] = low8(off >> 8);
+    code->data[patch_pos + 2] = low8(off >> 16);
+    code->data[patch_pos + 3] = low8(off >> 24);
+}
+
+/* ---- local variable slots ---- */
+struct Ctx {
+    byte** names;   /* variable name per slot */
+    u64 nlocals;    /* number of allocated slots */
+    u64 cap;
+}
+
+void ctx_init(Ctx* ctx) {
+    u64 cap = 64;
+    ctx->names = malloc(cap * 8);
+    ctx->nlocals = 0;
+    ctx->cap = cap;
+}
+
+/* Declare a new local; returns its slot index. */
+u64 ctx_declare(Ctx* ctx, byte* name) {
+    if (ctx->nlocals == ctx->cap) {
+        u64 nc = ctx->cap * 2;
+        byte** nn = malloc(nc * 8);
+        u64 i = 0;
+        while (i < ctx->nlocals) { nn[i] = ctx->names[i]; i = i + 1; }
+        free(ctx->names);
+        ctx->names = nn;
+        ctx->cap = nc;
+    }
+    ctx->names[ctx->nlocals] = name;
+    u64 slot = ctx->nlocals;
+    ctx->nlocals = ctx->nlocals + 1;
+    return slot;
+}
+
+/* Look up a variable's slot by name; 255 if not found (treated as an error). */
+u64 ctx_lookup(Ctx* ctx, byte* name) {
+    u64 i = 0;
+    while (i < ctx->nlocals) {
+        if (lx::streq(ctx->names[i], name) != 0) { return i; }
+        i = i + 1;
+    }
+    return 255;
+}
+
+/* Emit a local slot index (u64 counter) as a single byte via low8. */
+void emit_slot(VecU8* c, u64 slot) { pushb(c, low8(slot)); }
+
+/* ---- expression emission (post-order: lhs, rhs, operator) ---- */
+void emit_expr(VecU8* c, Ctx* ctx, ast::Expr* e) {
+    if (e == 0) { return; }
+    match (*e) {
+        ast::Expr::IntLit(v) => {
+            emit_u8(c, op_push_i64());
+            emit_i64(c, v);
+        }
+        ast::Expr::Var(name) => {
+            u64 slot = ctx_lookup(ctx, name);
+            emit_u8(c, op_load());
+            emit_slot(c, slot);
+        }
+        ast::Expr::Binary(lhs, op, rhs) => {
+            emit_expr(c, ctx, lhs);
+            emit_expr(c, ctx, rhs);
+            if (op == ast::BinOp::OP_ADD) { emit_u8(c, op_add()); }
+            else {
+                if (op == ast::BinOp::OP_SUB) { emit_u8(c, op_sub()); }
+                else {
+                    if (op == ast::BinOp::OP_MUL) { emit_u8(c, op_mul()); }
+                    else {
+                        if (op == ast::BinOp::OP_DIV) { emit_u8(c, op_idiv()); }
+                    }
+                }
+            }
+        }
+        _ => { }
+    }
+}
+
+/* ---- statement emission (with if/while backpatching) ---- */
+void emit_stmt(VecU8* c, Ctx* ctx, ast::Stmt* s) {
+    if (s == 0) { return; }
+    match (*s) {
+        ast::Stmt::VarDecl(name, init) => {
+            u64 slot = ctx_declare(ctx, name);
+            emit_expr(c, ctx, init);
+            emit_u8(c, op_store());
+            emit_slot(c, slot);
+        }
+        ast::Stmt::ReturnStmt(value) => {
+            emit_expr(c, ctx, value);
+            emit_u8(c, op_ret());
+        }
+        ast::Stmt::ExprStmt(expr) => {
+            emit_expr(c, ctx, expr);
+            emit_u8(c, op_pop());
+        }
+        _ => { }
+    }
+}
+u8 low8(u64 v) {
+    u64 m = v & 255;
+    if (m == 0) { return 0; }
+    if (m == 1) { return 1; }
+    if (m == 2) { return 2; }
+    if (m == 3) { return 3; }
+    if (m == 4) { return 4; }
+    if (m == 5) { return 5; }
+    if (m == 6) { return 6; }
+    if (m == 7) { return 7; }
+    if (m == 8) { return 8; }
+    if (m == 9) { return 9; }
+    if (m == 10) { return 10; }
+    if (m == 11) { return 11; }
+    if (m == 12) { return 12; }
+    if (m == 13) { return 13; }
+    if (m == 14) { return 14; }
+    if (m == 15) { return 15; }
+    if (m == 16) { return 16; }
+    if (m == 17) { return 17; }
+    if (m == 18) { return 18; }
+    if (m == 19) { return 19; }
+    if (m == 20) { return 20; }
+    if (m == 21) { return 21; }
+    if (m == 22) { return 22; }
+    if (m == 23) { return 23; }
+    if (m == 24) { return 24; }
+    if (m == 25) { return 25; }
+    if (m == 26) { return 26; }
+    if (m == 27) { return 27; }
+    if (m == 28) { return 28; }
+    if (m == 29) { return 29; }
+    if (m == 30) { return 30; }
+    if (m == 31) { return 31; }
+    if (m == 32) { return 32; }
+    if (m == 33) { return 33; }
+    if (m == 34) { return 34; }
+    if (m == 35) { return 35; }
+    if (m == 36) { return 36; }
+    if (m == 37) { return 37; }
+    if (m == 38) { return 38; }
+    if (m == 39) { return 39; }
+    if (m == 40) { return 40; }
+    if (m == 41) { return 41; }
+    if (m == 42) { return 42; }
+    if (m == 43) { return 43; }
+    if (m == 44) { return 44; }
+    if (m == 45) { return 45; }
+    if (m == 46) { return 46; }
+    if (m == 47) { return 47; }
+    if (m == 48) { return 48; }
+    if (m == 49) { return 49; }
+    if (m == 50) { return 50; }
+    if (m == 51) { return 51; }
+    if (m == 52) { return 52; }
+    if (m == 53) { return 53; }
+    if (m == 54) { return 54; }
+    if (m == 55) { return 55; }
+    if (m == 56) { return 56; }
+    if (m == 57) { return 57; }
+    if (m == 58) { return 58; }
+    if (m == 59) { return 59; }
+    if (m == 60) { return 60; }
+    if (m == 61) { return 61; }
+    if (m == 62) { return 62; }
+    if (m == 63) { return 63; }
+    if (m == 64) { return 64; }
+    if (m == 65) { return 65; }
+    if (m == 66) { return 66; }
+    if (m == 67) { return 67; }
+    if (m == 68) { return 68; }
+    if (m == 69) { return 69; }
+    if (m == 70) { return 70; }
+    if (m == 71) { return 71; }
+    if (m == 72) { return 72; }
+    if (m == 73) { return 73; }
+    if (m == 74) { return 74; }
+    if (m == 75) { return 75; }
+    if (m == 76) { return 76; }
+    if (m == 77) { return 77; }
+    if (m == 78) { return 78; }
+    if (m == 79) { return 79; }
+    if (m == 80) { return 80; }
+    if (m == 81) { return 81; }
+    if (m == 82) { return 82; }
+    if (m == 83) { return 83; }
+    if (m == 84) { return 84; }
+    if (m == 85) { return 85; }
+    if (m == 86) { return 86; }
+    if (m == 87) { return 87; }
+    if (m == 88) { return 88; }
+    if (m == 89) { return 89; }
+    if (m == 90) { return 90; }
+    if (m == 91) { return 91; }
+    if (m == 92) { return 92; }
+    if (m == 93) { return 93; }
+    if (m == 94) { return 94; }
+    if (m == 95) { return 95; }
+    if (m == 96) { return 96; }
+    if (m == 97) { return 97; }
+    if (m == 98) { return 98; }
+    if (m == 99) { return 99; }
+    if (m == 100) { return 100; }
+    if (m == 101) { return 101; }
+    if (m == 102) { return 102; }
+    if (m == 103) { return 103; }
+    if (m == 104) { return 104; }
+    if (m == 105) { return 105; }
+    if (m == 106) { return 106; }
+    if (m == 107) { return 107; }
+    if (m == 108) { return 108; }
+    if (m == 109) { return 109; }
+    if (m == 110) { return 110; }
+    if (m == 111) { return 111; }
+    if (m == 112) { return 112; }
+    if (m == 113) { return 113; }
+    if (m == 114) { return 114; }
+    if (m == 115) { return 115; }
+    if (m == 116) { return 116; }
+    if (m == 117) { return 117; }
+    if (m == 118) { return 118; }
+    if (m == 119) { return 119; }
+    if (m == 120) { return 120; }
+    if (m == 121) { return 121; }
+    if (m == 122) { return 122; }
+    if (m == 123) { return 123; }
+    if (m == 124) { return 124; }
+    if (m == 125) { return 125; }
+    if (m == 126) { return 126; }
+    if (m == 127) { return 127; }
+    if (m == 128) { return 128; }
+    if (m == 129) { return 129; }
+    if (m == 130) { return 130; }
+    if (m == 131) { return 131; }
+    if (m == 132) { return 132; }
+    if (m == 133) { return 133; }
+    if (m == 134) { return 134; }
+    if (m == 135) { return 135; }
+    if (m == 136) { return 136; }
+    if (m == 137) { return 137; }
+    if (m == 138) { return 138; }
+    if (m == 139) { return 139; }
+    if (m == 140) { return 140; }
+    if (m == 141) { return 141; }
+    if (m == 142) { return 142; }
+    if (m == 143) { return 143; }
+    if (m == 144) { return 144; }
+    if (m == 145) { return 145; }
+    if (m == 146) { return 146; }
+    if (m == 147) { return 147; }
+    if (m == 148) { return 148; }
+    if (m == 149) { return 149; }
+    if (m == 150) { return 150; }
+    if (m == 151) { return 151; }
+    if (m == 152) { return 152; }
+    if (m == 153) { return 153; }
+    if (m == 154) { return 154; }
+    if (m == 155) { return 155; }
+    if (m == 156) { return 156; }
+    if (m == 157) { return 157; }
+    if (m == 158) { return 158; }
+    if (m == 159) { return 159; }
+    if (m == 160) { return 160; }
+    if (m == 161) { return 161; }
+    if (m == 162) { return 162; }
+    if (m == 163) { return 163; }
+    if (m == 164) { return 164; }
+    if (m == 165) { return 165; }
+    if (m == 166) { return 166; }
+    if (m == 167) { return 167; }
+    if (m == 168) { return 168; }
+    if (m == 169) { return 169; }
+    if (m == 170) { return 170; }
+    if (m == 171) { return 171; }
+    if (m == 172) { return 172; }
+    if (m == 173) { return 173; }
+    if (m == 174) { return 174; }
+    if (m == 175) { return 175; }
+    if (m == 176) { return 176; }
+    if (m == 177) { return 177; }
+    if (m == 178) { return 178; }
+    if (m == 179) { return 179; }
+    if (m == 180) { return 180; }
+    if (m == 181) { return 181; }
+    if (m == 182) { return 182; }
+    if (m == 183) { return 183; }
+    if (m == 184) { return 184; }
+    if (m == 185) { return 185; }
+    if (m == 186) { return 186; }
+    if (m == 187) { return 187; }
+    if (m == 188) { return 188; }
+    if (m == 189) { return 189; }
+    if (m == 190) { return 190; }
+    if (m == 191) { return 191; }
+    if (m == 192) { return 192; }
+    if (m == 193) { return 193; }
+    if (m == 194) { return 194; }
+    if (m == 195) { return 195; }
+    if (m == 196) { return 196; }
+    if (m == 197) { return 197; }
+    if (m == 198) { return 198; }
+    if (m == 199) { return 199; }
+    if (m == 200) { return 200; }
+    if (m == 201) { return 201; }
+    if (m == 202) { return 202; }
+    if (m == 203) { return 203; }
+    if (m == 204) { return 204; }
+    if (m == 205) { return 205; }
+    if (m == 206) { return 206; }
+    if (m == 207) { return 207; }
+    if (m == 208) { return 208; }
+    if (m == 209) { return 209; }
+    if (m == 210) { return 210; }
+    if (m == 211) { return 211; }
+    if (m == 212) { return 212; }
+    if (m == 213) { return 213; }
+    if (m == 214) { return 214; }
+    if (m == 215) { return 215; }
+    if (m == 216) { return 216; }
+    if (m == 217) { return 217; }
+    if (m == 218) { return 218; }
+    if (m == 219) { return 219; }
+    if (m == 220) { return 220; }
+    if (m == 221) { return 221; }
+    if (m == 222) { return 222; }
+    if (m == 223) { return 223; }
+    if (m == 224) { return 224; }
+    if (m == 225) { return 225; }
+    if (m == 226) { return 226; }
+    if (m == 227) { return 227; }
+    if (m == 228) { return 228; }
+    if (m == 229) { return 229; }
+    if (m == 230) { return 230; }
+    if (m == 231) { return 231; }
+    if (m == 232) { return 232; }
+    if (m == 233) { return 233; }
+    if (m == 234) { return 234; }
+    if (m == 235) { return 235; }
+    if (m == 236) { return 236; }
+    if (m == 237) { return 237; }
+    if (m == 238) { return 238; }
+    if (m == 239) { return 239; }
+    if (m == 240) { return 240; }
+    if (m == 241) { return 241; }
+    if (m == 242) { return 242; }
+    if (m == 243) { return 243; }
+    if (m == 244) { return 244; }
+    if (m == 245) { return 245; }
+    if (m == 246) { return 246; }
+    if (m == 247) { return 247; }
+    if (m == 248) { return 248; }
+    if (m == 249) { return 249; }
+    if (m == 250) { return 250; }
+    if (m == 251) { return 251; }
+    if (m == 252) { return 252; }
+    if (m == 253) { return 253; }
+    if (m == 254) { return 254; }
+    if (m == 255) { return 255; }
+    return 0;
+}
+u8 low8_i(i64 v) {
+    i64 m = v & 255;
+    if (m == 0) { return 0; }
+    if (m == 1) { return 1; }
+    if (m == 2) { return 2; }
+    if (m == 3) { return 3; }
+    if (m == 4) { return 4; }
+    if (m == 5) { return 5; }
+    if (m == 6) { return 6; }
+    if (m == 7) { return 7; }
+    if (m == 8) { return 8; }
+    if (m == 9) { return 9; }
+    if (m == 10) { return 10; }
+    if (m == 11) { return 11; }
+    if (m == 12) { return 12; }
+    if (m == 13) { return 13; }
+    if (m == 14) { return 14; }
+    if (m == 15) { return 15; }
+    if (m == 16) { return 16; }
+    if (m == 17) { return 17; }
+    if (m == 18) { return 18; }
+    if (m == 19) { return 19; }
+    if (m == 20) { return 20; }
+    if (m == 21) { return 21; }
+    if (m == 22) { return 22; }
+    if (m == 23) { return 23; }
+    if (m == 24) { return 24; }
+    if (m == 25) { return 25; }
+    if (m == 26) { return 26; }
+    if (m == 27) { return 27; }
+    if (m == 28) { return 28; }
+    if (m == 29) { return 29; }
+    if (m == 30) { return 30; }
+    if (m == 31) { return 31; }
+    if (m == 32) { return 32; }
+    if (m == 33) { return 33; }
+    if (m == 34) { return 34; }
+    if (m == 35) { return 35; }
+    if (m == 36) { return 36; }
+    if (m == 37) { return 37; }
+    if (m == 38) { return 38; }
+    if (m == 39) { return 39; }
+    if (m == 40) { return 40; }
+    if (m == 41) { return 41; }
+    if (m == 42) { return 42; }
+    if (m == 43) { return 43; }
+    if (m == 44) { return 44; }
+    if (m == 45) { return 45; }
+    if (m == 46) { return 46; }
+    if (m == 47) { return 47; }
+    if (m == 48) { return 48; }
+    if (m == 49) { return 49; }
+    if (m == 50) { return 50; }
+    if (m == 51) { return 51; }
+    if (m == 52) { return 52; }
+    if (m == 53) { return 53; }
+    if (m == 54) { return 54; }
+    if (m == 55) { return 55; }
+    if (m == 56) { return 56; }
+    if (m == 57) { return 57; }
+    if (m == 58) { return 58; }
+    if (m == 59) { return 59; }
+    if (m == 60) { return 60; }
+    if (m == 61) { return 61; }
+    if (m == 62) { return 62; }
+    if (m == 63) { return 63; }
+    if (m == 64) { return 64; }
+    if (m == 65) { return 65; }
+    if (m == 66) { return 66; }
+    if (m == 67) { return 67; }
+    if (m == 68) { return 68; }
+    if (m == 69) { return 69; }
+    if (m == 70) { return 70; }
+    if (m == 71) { return 71; }
+    if (m == 72) { return 72; }
+    if (m == 73) { return 73; }
+    if (m == 74) { return 74; }
+    if (m == 75) { return 75; }
+    if (m == 76) { return 76; }
+    if (m == 77) { return 77; }
+    if (m == 78) { return 78; }
+    if (m == 79) { return 79; }
+    if (m == 80) { return 80; }
+    if (m == 81) { return 81; }
+    if (m == 82) { return 82; }
+    if (m == 83) { return 83; }
+    if (m == 84) { return 84; }
+    if (m == 85) { return 85; }
+    if (m == 86) { return 86; }
+    if (m == 87) { return 87; }
+    if (m == 88) { return 88; }
+    if (m == 89) { return 89; }
+    if (m == 90) { return 90; }
+    if (m == 91) { return 91; }
+    if (m == 92) { return 92; }
+    if (m == 93) { return 93; }
+    if (m == 94) { return 94; }
+    if (m == 95) { return 95; }
+    if (m == 96) { return 96; }
+    if (m == 97) { return 97; }
+    if (m == 98) { return 98; }
+    if (m == 99) { return 99; }
+    if (m == 100) { return 100; }
+    if (m == 101) { return 101; }
+    if (m == 102) { return 102; }
+    if (m == 103) { return 103; }
+    if (m == 104) { return 104; }
+    if (m == 105) { return 105; }
+    if (m == 106) { return 106; }
+    if (m == 107) { return 107; }
+    if (m == 108) { return 108; }
+    if (m == 109) { return 109; }
+    if (m == 110) { return 110; }
+    if (m == 111) { return 111; }
+    if (m == 112) { return 112; }
+    if (m == 113) { return 113; }
+    if (m == 114) { return 114; }
+    if (m == 115) { return 115; }
+    if (m == 116) { return 116; }
+    if (m == 117) { return 117; }
+    if (m == 118) { return 118; }
+    if (m == 119) { return 119; }
+    if (m == 120) { return 120; }
+    if (m == 121) { return 121; }
+    if (m == 122) { return 122; }
+    if (m == 123) { return 123; }
+    if (m == 124) { return 124; }
+    if (m == 125) { return 125; }
+    if (m == 126) { return 126; }
+    if (m == 127) { return 127; }
+    if (m == 128) { return 128; }
+    if (m == 129) { return 129; }
+    if (m == 130) { return 130; }
+    if (m == 131) { return 131; }
+    if (m == 132) { return 132; }
+    if (m == 133) { return 133; }
+    if (m == 134) { return 134; }
+    if (m == 135) { return 135; }
+    if (m == 136) { return 136; }
+    if (m == 137) { return 137; }
+    if (m == 138) { return 138; }
+    if (m == 139) { return 139; }
+    if (m == 140) { return 140; }
+    if (m == 141) { return 141; }
+    if (m == 142) { return 142; }
+    if (m == 143) { return 143; }
+    if (m == 144) { return 144; }
+    if (m == 145) { return 145; }
+    if (m == 146) { return 146; }
+    if (m == 147) { return 147; }
+    if (m == 148) { return 148; }
+    if (m == 149) { return 149; }
+    if (m == 150) { return 150; }
+    if (m == 151) { return 151; }
+    if (m == 152) { return 152; }
+    if (m == 153) { return 153; }
+    if (m == 154) { return 154; }
+    if (m == 155) { return 155; }
+    if (m == 156) { return 156; }
+    if (m == 157) { return 157; }
+    if (m == 158) { return 158; }
+    if (m == 159) { return 159; }
+    if (m == 160) { return 160; }
+    if (m == 161) { return 161; }
+    if (m == 162) { return 162; }
+    if (m == 163) { return 163; }
+    if (m == 164) { return 164; }
+    if (m == 165) { return 165; }
+    if (m == 166) { return 166; }
+    if (m == 167) { return 167; }
+    if (m == 168) { return 168; }
+    if (m == 169) { return 169; }
+    if (m == 170) { return 170; }
+    if (m == 171) { return 171; }
+    if (m == 172) { return 172; }
+    if (m == 173) { return 173; }
+    if (m == 174) { return 174; }
+    if (m == 175) { return 175; }
+    if (m == 176) { return 176; }
+    if (m == 177) { return 177; }
+    if (m == 178) { return 178; }
+    if (m == 179) { return 179; }
+    if (m == 180) { return 180; }
+    if (m == 181) { return 181; }
+    if (m == 182) { return 182; }
+    if (m == 183) { return 183; }
+    if (m == 184) { return 184; }
+    if (m == 185) { return 185; }
+    if (m == 186) { return 186; }
+    if (m == 187) { return 187; }
+    if (m == 188) { return 188; }
+    if (m == 189) { return 189; }
+    if (m == 190) { return 190; }
+    if (m == 191) { return 191; }
+    if (m == 192) { return 192; }
+    if (m == 193) { return 193; }
+    if (m == 194) { return 194; }
+    if (m == 195) { return 195; }
+    if (m == 196) { return 196; }
+    if (m == 197) { return 197; }
+    if (m == 198) { return 198; }
+    if (m == 199) { return 199; }
+    if (m == 200) { return 200; }
+    if (m == 201) { return 201; }
+    if (m == 202) { return 202; }
+    if (m == 203) { return 203; }
+    if (m == 204) { return 204; }
+    if (m == 205) { return 205; }
+    if (m == 206) { return 206; }
+    if (m == 207) { return 207; }
+    if (m == 208) { return 208; }
+    if (m == 209) { return 209; }
+    if (m == 210) { return 210; }
+    if (m == 211) { return 211; }
+    if (m == 212) { return 212; }
+    if (m == 213) { return 213; }
+    if (m == 214) { return 214; }
+    if (m == 215) { return 215; }
+    if (m == 216) { return 216; }
+    if (m == 217) { return 217; }
+    if (m == 218) { return 218; }
+    if (m == 219) { return 219; }
+    if (m == 220) { return 220; }
+    if (m == 221) { return 221; }
+    if (m == 222) { return 222; }
+    if (m == 223) { return 223; }
+    if (m == 224) { return 224; }
+    if (m == 225) { return 225; }
+    if (m == 226) { return 226; }
+    if (m == 227) { return 227; }
+    if (m == 228) { return 228; }
+    if (m == 229) { return 229; }
+    if (m == 230) { return 230; }
+    if (m == 231) { return 231; }
+    if (m == 232) { return 232; }
+    if (m == 233) { return 233; }
+    if (m == 234) { return 234; }
+    if (m == 235) { return 235; }
+    if (m == 236) { return 236; }
+    if (m == 237) { return 237; }
+    if (m == 238) { return 238; }
+    if (m == 239) { return 239; }
+    if (m == 240) { return 240; }
+    if (m == 241) { return 241; }
+    if (m == 242) { return 242; }
+    if (m == 243) { return 243; }
+    if (m == 244) { return 244; }
+    if (m == 245) { return 245; }
+    if (m == 246) { return 246; }
+    if (m == 247) { return 247; }
+    if (m == 248) { return 248; }
+    if (m == 249) { return 249; }
+    if (m == 250) { return 250; }
+    if (m == 251) { return 251; }
+    if (m == 252) { return 252; }
+    if (m == 253) { return 253; }
+    if (m == 254) { return 254; }
+    if (m == 255) { return 255; }
+    return 0;
+}

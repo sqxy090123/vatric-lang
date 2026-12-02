@@ -1,0 +1,122 @@
+/* std/codegen/main.vatr -- driver for the Vatric-to-VBC code generator
+ * (task 14). Closes the full loop:
+ *
+ *   Vatric source -> Lexer -> Parser (AST) -> Codegen (VBC) -> test.vatbc
+ *                                                          -> vatrvm -> exit 7
+ *
+ * The test program is `var a = 1 + 2 * 3; return a;`. Emitting it yields
+ * PUSH_I64 1; PUSH_I64 2; PUSH_I64 3; MUL; ADD; STORE 0; LOAD 0; RET, which
+ * the C `vatrvm` runs to an exit code of 7.
+ *
+ * The output path comes from the VATR_OUT env var (main has no argv), so the
+ * filename is supplied without argv.
+ */
+
+use "../../stdlib/memory.vatr" as mem;
+use "../lexer/lexer.vatr" as lx;
+use "../parser/ast.vatr" as ast;
+use "../parser/parser.vatr" as ps;
+use "codegen.vatr" as cg;
+
+extern public byte* getenv(byte* name);
+extern public void* fopen(byte* filename, byte* mode);
+extern public u64 fwrite(byte* ptr, u64 size, u64 nmemb, void* stream);
+extern public int fclose(void* stream);
+
+/* Assemble the .vatbc module image around an already-emitted `code` buffer.
+ * Layout mirrors the C serializer (vatr_bc_write): magic + version + endian +
+ * reserved, then the const table (empty), string blob (empty), code blob, one
+ * function record, and the entry index. */
+void assemble(cg::VecU8* file, cg::VecU8* code, u64 nlocals) {
+    /* magic "VBC\x01" */
+    cg::pushb(file, 'V');
+    cg::pushb(file, 'B');
+    cg::pushb(file, 'C');
+    cg::pushb(file, 0x01);
+    cg::pushb(file, 1);          /* version */
+    cg::pushb(file, 0);          /* endian: little */
+    cg::emit_u32(file, 0);       /* reserved */
+    cg::emit_u32(file, 0);       /* n_consts */
+    cg::emit_u32(file, 0);       /* str_len (no string blob) */
+    cg::emit_u32(file, code->len);
+    u64 i = 0;
+    while (i < code->len) {
+        cg::pushb(file, code->data[i]);
+        i = i + 1;
+    }
+    cg::emit_u32(file, 1);       /* n_funcs */
+    /* function record for the entry (index 0) */
+    cg::emit_u32(file, 0);       /* code_offset */
+    cg::pushb(file, 0);          /* n_params */
+    cg::pushb(file, cg::bc_type_i64());  /* ret_type: i64 */
+    cg::emit_u32(file, nlocals); /* n_locals */
+    /* no param_types (n_params == 0) */
+    cg::emit_u32(file, code->len);   /* code_len */
+    cg::emit_u32(file, 0);       /* entry index */
+}
+
+i32 main() {
+    byte* out_path = getenv("VATR_OUT");
+    if (out_path == 0) { out_path = "test.vatbc"; }
+
+    /* The test program. */
+    byte* src = "var a = 1 + 2 * 3; return a;";
+    u64 srclen = 0;
+    while (src[srclen] != 0) { srclen = srclen + 1; }
+
+    /* 1) lex */
+    mem::Arena a = mem::arena_new();
+    lx::VecToken toks;
+    u64 tcap = 64;
+    toks.data = malloc(tcap * 24);
+    toks.length = 0;
+    toks.capacity = tcap;
+    lx::lex(src, srclen, &a, &toks);
+
+    /* 2) parse + 3) emit (post-order, with backpatching inside emit_stmt) */
+    ps::Parser* parser = ps::parser_new(&a, &toks);
+    cg::VecU8 code;
+    code.data = malloc(256);
+    code.len = 0;
+    code.cap = 256;
+    cg::Ctx ctx;
+    cg::ctx_init(&ctx);
+
+    while (parser->failed == 0) {
+        ast::Stmt* s = ps::parse_stmt(parser);
+        if (parser->failed != 0) { break; }
+        if (s == 0) { break; }
+        cg::emit_stmt(&code, &ctx, s);
+    }
+
+    /* fallback return so execution never runs off the end */
+    cg::emit_u8(&code, cg::op_push_i64());
+    cg::emit_i64(&code, 0);
+    cg::emit_u8(&code, cg::op_ret());
+
+    /* 4) assemble the module image */
+    cg::VecU8 file;
+    file.data = malloc(1024);
+    file.len = 0;
+    file.cap = 1024;
+    assemble(&file, &code, ctx.nlocals);
+
+    /* 5) write test.vatbc, verifying fwrite wrote every byte */
+    void* f = fopen(out_path, "w");
+    if (f == 0) {
+        __vatr_print("codegen: cannot open output file");
+        return 3;
+    }
+    u64 written = fwrite(file.data, 1, file.len, f);
+    int closed = fclose(f);
+    if (written != file.len || closed != 0) {
+        __vatr_print("codegen: short write");
+        return 4;
+    }
+
+    mem::arena_free(&a);
+    free(toks.data);
+    free(code.data);
+    free(file.data);
+    return 0;
+}

@@ -736,6 +736,38 @@ static void parser_check(const char *vatricc, const char *src_root,
     free(out);
 }
 
+/* Task 14: dogfooding codegen (std/codegen). Compiles std/codegen/main.vatr
+ * (the Vatric-written compiler), runs it to emit a .vatbc for
+ * `var a = 1 + 2 * 3; return a;`, then executes that bytecode on the C
+ * `vatrvm`. Exit code 7 proves the whole loop is real:
+ *   Vatric source -> Lexer -> Parser (AST) -> Codegen (VBC) -> vatrvm -> 7. */
+static void codegen_check(const char *vatricc, const char *vatrvm,
+                          const char *src_root, const char *tmp_dir) {
+    char src[1024], compiler[1024], vatbc[1024];
+    snprintf(src, sizeof(src), "%s/std/codegen/main.vatr", src_root);
+    snprintf(compiler, sizeof(compiler), "%s/vcodegen", tmp_dir);
+    snprintf(vatbc, sizeof(vatbc), "%s/test.vatbc", tmp_dir);
+
+    /* compile the Vatric-written compiler */
+    const char *co[] = {vatricc, src, "-o", compiler, NULL};
+    CHECK_EQ(run_cmd(co, 1), 0);
+
+    /* run it to emit bytecode (VATR_OUT supplies the filename without argv) */
+    setenv("VATR_OUT", vatbc, 1);
+    const char *gen[] = {compiler, NULL};
+    CHECK_EQ(run_cmd(gen, 1), 0);
+    unsetenv("VATR_OUT");
+
+    /* the .vatbc must exist and be non-trivial */
+    struct stat st;
+    CHECK(stat(vatbc, &st) == 0);
+    CHECK(st.st_size > 40); /* header + 44 bytes of code + func record */
+
+    /* execute the emitted bytecode on the C interpreter: exit 7 = 1 + 2 * 3 */
+    const char *run[] = {vatrvm, vatbc, NULL};
+    CHECK_EQ(run_cmd(run, 1), 7);
+}
+
 int main(int argc, char **argv) {
     if (argc < 5) {
         fprintf(stderr, "usage: %s <vatricc> <vatrvm> <fixtures-dir> "
@@ -794,6 +826,9 @@ int main(int argc, char **argv) {
     /* task 13: dogfooding parser (std/parser) -- precedence climbing,
      * parens, func decls, error recovery */
     parser_check(vatricc, src_root, tmp_dir);
+
+    /* task 14: dogfooding codegen (std/codegen) -- full loop to VBC + vatrvm */
+    codegen_check(vatricc, vatrvm, src_root, tmp_dir);
 
     /* negative: non-integer parallel_for range must not compile */
     expect_compile_fail(vatricc, fixtures, "pf_neg_float", tmp_dir);

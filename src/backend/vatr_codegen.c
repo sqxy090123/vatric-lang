@@ -165,9 +165,19 @@ static StructEntry *get_struct_entry(CG *cg, const VatrStructDef *def) {
         if (cg->structs[i].def == def) return &cg->structs[i];
     }
     if (cg->struct_n == cg->struct_cap) {
+        /* Grow by allocating a new block and COPYING the old entries. The
+         * scratch arena's calloc does not preserve prior contents across a
+         * fresh allocation, so without the copy every previously-registered
+         * struct (and its cached LLVM named type) would be forgotten once the
+         * table grows past its initial capacity -- producing duplicate
+         * LLVMStructCreateNamed types that fail verification. */
         size_t nc = cg->struct_cap ? cg->struct_cap * 2 : 8;
-        cg->structs = (StructEntry *)vatr_arena_calloc(cg->scratch, nc,
-                                                       sizeof(StructEntry));
+        StructEntry *ns = (StructEntry *)vatr_arena_calloc(cg->scratch, nc,
+                                                           sizeof(StructEntry));
+        if (cg->struct_n) {
+            memcpy(ns, cg->structs, cg->struct_n * sizeof(StructEntry));
+        }
+        cg->structs = ns;
         cg->struct_cap = nc;
     }
     StructEntry *se = &cg->structs[cg->struct_n++];
@@ -227,9 +237,14 @@ static EnumEntry *get_enum_entry(CG *cg, const VatrEnumDef *def) {
         if (cg->enums[i].def == def) return &cg->enums[i];
     }
     if (cg->enum_n == cg->enum_cap) {
+        /* Copy old entries on growth (see get_struct_entry). */
         size_t nc = cg->enum_cap ? cg->enum_cap * 2 : 8;
-        cg->enums = (EnumEntry *)vatr_arena_calloc(cg->scratch, nc,
-                                                   sizeof(EnumEntry));
+        EnumEntry *ne = (EnumEntry *)vatr_arena_calloc(cg->scratch, nc,
+                                                       sizeof(EnumEntry));
+        if (cg->enum_n) {
+            memcpy(ne, cg->enums, cg->enum_n * sizeof(EnumEntry));
+        }
+        cg->enums = ne;
         cg->enum_cap = nc;
     }
     EnumEntry *ee = &cg->enums[cg->enum_n++];
