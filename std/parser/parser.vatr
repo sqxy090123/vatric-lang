@@ -364,7 +364,18 @@ ast::Stmt* parse_if(Parser* p) {
     ast::Stmt** else_body = 0;
     if (p_kw(p, "else") != 0) {
         p_advance(p); /* 'else' */
-        else_body = parse_block(p, &nelse);
+        /* `else if` chains: the else body may be another `if` rather than a
+         * brace block. Wrap the nested if as a one-statement block so the AST
+         * shape stays uniform (else_body is always a Stmt** array). */
+        if (p_kw(p, "if") != 0) {
+            ast::Stmt* nested = parse_if(p);
+            if (p->failed != 0) { return 0; }
+            else_body = ast::new_stmt_array(p->a, 1);
+            else_body[0] = nested;
+            nelse = 1;
+        } else {
+            else_body = parse_block(p, &nelse);
+        }
     }
     if (p->failed != 0) { return 0; }
     return ast::new_if(p->a, cond, then_body, nthen, else_body, nelse);
