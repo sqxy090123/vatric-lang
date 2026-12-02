@@ -237,6 +237,53 @@ void lex(byte* src, u64 len, mem::Arena* a, VecToken* toks) {
                 continue;
             }
         }
+        /* char literal: 'X' or '\n' -> NUMBER token with the ASCII value.
+         * 39 is the single-quote character. */
+        if (c == 39) {
+            pos = pos + 1;
+            u8 ch = 0;
+            if (pos < len) {
+                ch = src[pos];
+                if (ch == 92) { /* backslash escape */
+                    pos = pos + 1;
+                    if (pos < len) {
+                        u8 e = src[pos];
+                        if (e == 'n') { ch = '\n'; }
+                        else if (e == 't') { ch = '\t'; }
+                        else { ch = e; }
+                        pos = pos + 1;
+                    }
+                } else {
+                    pos = pos + 1;
+                }
+            }
+            if (pos < len && src[pos] == 39) { pos = pos + 1; }
+            /* emit NUMBER token with the ASCII value as a decimal string */
+            byte* tmp = mem::arena_alloc(a, 4);
+            byte* ns = mem::arena_alloc(a, 8);
+            u8 v = ch;
+            u64 tn = 0;
+            if (v == 0) { tmp[0] = '0'; tn = 1; }
+            else {
+                while (v > 0) {
+                    u8 d = v - (v / 10) * 10;
+                    u8 dch = '0';
+                    if (d == 1) { dch = '1'; } else if (d == 2) { dch = '2'; }
+                    else if (d == 3) { dch = '3'; } else if (d == 4) { dch = '4'; }
+                    else if (d == 5) { dch = '5'; } else if (d == 6) { dch = '6'; }
+                    else if (d == 7) { dch = '7'; } else if (d == 8) { dch = '8'; }
+                    else { dch = '9'; }
+                    tmp[tn] = dch;
+                    tn = tn + 1;
+                    v = v / 10;
+                }
+            }
+            u64 ri = 0;
+            while (ri < tn) { ns[ri] = tmp[tn - 1 - ri]; ri = ri + 1; }
+            ns[tn] = 0;
+            vt_push(toks, make_token(TokenKind::NUMBER, ns, line));
+            continue;
+        }
         if (c == '\n') { line = line + 1; }
         if (is_space(c) != 0) {
             pos = pos + 1;
