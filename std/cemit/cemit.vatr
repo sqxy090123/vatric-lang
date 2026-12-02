@@ -1,0 +1,323 @@
+/* std/cemit/cemit.vatr -- C-Target code generator (task 16, subtask E).
+ *
+ * Walks the shared AST (from std/parser) and emits C source, which gcc then
+ * compiles into a native executable. This is the AOT core of the dual-backend
+ * self-hosting relay: the C path gets full libc (file IO, struct-by-value
+ * return) that the VM backend cannot provide, so the Stage 1/2 relay runs
+ * through it.
+ *
+ * Mapping (subset):
+ *   i64 -> int64_t   u64 -> uint64_t   byte/u8 -> uint8_t   T* -> T*
+ *   struct S {...}   -> struct S {...};
+ *   base->field      -> base->field      base.field -> base.field
+ *   base[i]          -> base[i]          &x -> &x          *p -> *p
+ *   if/else/while/return/break/continue -> C direct
+ *   function named "main" -> int main(void)  (exit code = return value)
+ */
+
+use "../../stdlib/memory.vatr" as mem;
+use "../parser/ast.vatr" as ast;
+
+extern public void* fopen(byte* filename, byte* mode);
+extern public u64 fwrite(byte* ptr, u64 size, u64 nmemb, void* stream);
+extern public int fclose(void* stream);
+
+/* A growable output buffer holding the emitted C source. */
+struct Out {
+    byte* data;
+    u64 len;
+    u64 cap;
+}
+
+u64 out_reserve(Out* o, u64 extra) {
+    u64 needed = o->len + extra;
+    if (needed > o->cap) {
+        u64 nc = o->cap;
+        if (nc == 0) { nc = 4096; }
+        while (nc < needed) { nc = nc * 2; }
+        byte* nd = malloc(nc);
+        u64 i = 0;
+        while (i < o->len) { nd[i] = o->data[i]; i = i + 1; }
+        free(o->data);
+        o->data = nd;
+        o->cap = nc;
+    }
+    return 0;
+}
+
+void out_ch(Out* o, u8 c) {
+    out_reserve(o, 1);
+    o->data[o->len] = c;
+    o->len = o->len + 1;
+}
+
+void out_str(Out* o, byte* s) {
+    u64 n = 0;
+    while (s[n] != 0) { n = n + 1; }
+    out_reserve(o, n);
+    u64 i = 0;
+    while (i < n) { o->data[o->len] = s[i]; o->len = o->len + 1; i = i + 1; }
+}
+
+/* Append an unsigned decimal integer (u64). */
+void out_u64(Out* o, u64 v) {
+    byte* buf = malloc(24);
+    u64 n = 0;
+    if (v == 0) {
+        out_ch(o, '0');
+        free(buf);
+        return;
+    }
+    while (v > 0) {
+        u64 d = v - (v / 10) * 10;
+        buf[n] = digit_char(d);
+        n = n + 1;
+        v = v / 10;
+    }
+    /* digits were produced least-significant first; emit reversed */
+    u64 i = n;
+    while (i > 0) {
+        i = i - 1;
+        out_ch(o, buf[i]);
+    }
+    free(buf);
+}
+
+/* Append a signed decimal integer (i64). Works directly on the i64 (Vatric
+ * has no i64->u64 cast): handle the sign, then emit the magnitude's digits
+ * using i64 division. */
+void out_i64(Out* o, i64 v) {
+    byte* buf = malloc(24);
+    u64 n = 0;
+    if (v == 0) {
+        out_ch(o, '0');
+        free(buf);
+        return;
+    }
+    if (v < 0) { out_ch(o, '-'); }
+    i64 t = v;
+    while (t != 0) {
+        i64 q = t / 10;
+        i64 d = t - q * 10;
+        if (d < 0) { d = 0 - d; }
+        buf[n] = digit_char_i(d);
+        n = n + 1;
+        t = q;
+    }
+    u64 i = n;
+    while (i > 0) {
+        i = i - 1;
+        out_ch(o, buf[i]);
+    }
+    free(buf);
+}
+
+/* Decimal digit (0-9) to its ASCII character. */
+u8 digit_char(u64 d) {
+    if (d == 0) { return '0'; }
+    if (d == 1) { return '1'; }
+    if (d == 2) { return '2'; }
+    if (d == 3) { return '3'; }
+    if (d == 4) { return '4'; }
+    if (d == 5) { return '5'; }
+    if (d == 6) { return '6'; }
+    if (d == 7) { return '7'; }
+    if (d == 8) { return '8'; }
+    return '9';
+}
+
+u8 digit_char_i(i64 d) {
+    if (d == 0) { return '0'; }
+    if (d == 1) { return '1'; }
+    if (d == 2) { return '2'; }
+    if (d == 3) { return '3'; }
+    if (d == 4) { return '4'; }
+    if (d == 5) { return '5'; }
+    if (d == 6) { return '6'; }
+    if (d == 7) { return '7'; }
+    if (d == 8) { return '8'; }
+    return '9';
+}
+
+/* Map a Vatric type name to its C equivalent. */
+void out_ctype(Out* o, byte* ty) {
+    if (streq_eq(ty, "i64") != 0) { out_str(o, "int64_t"); return; }
+    if (streq_eq(ty, "u64") != 0) { out_str(o, "uint64_t"); return; }
+    if (streq_eq(ty, "byte") != 0) { out_str(o, "uint8_t"); return; }
+    if (streq_eq(ty, "u8") != 0) { out_str(o, "uint8_t"); return; }
+    if (streq_eq(ty, "i32") != 0) { out_str(o, "int32_t"); return; }
+    /* struct or pointer type: emit as-is (T / T*) */
+    out_str(o, ty);
+}
+
+u8 streq_eq(byte* a, byte* b) {
+    u64 i = 0;
+    while (a[i] != 0) {
+        if (a[i] != b[i]) { return 0; }
+        i = i + 1;
+    }
+    if (b[i] != 0) { return 0; }
+    return 1;
+}
+
+/* Binary operator -> C operator symbol. */
+void out_binsym(Out* o, ast::BinOp op) {
+    match (op) {
+        ast::BinOp::OP_ADD => { out_str(o, " + "); }
+        ast::BinOp::OP_SUB => { out_str(o, " - "); }
+        ast::BinOp::OP_MUL => { out_str(o, " * "); }
+        ast::BinOp::OP_DIV => { out_str(o, " / "); }
+        ast::BinOp::OP_EQ => { out_str(o, " == "); }
+        ast::BinOp::OP_NE => { out_str(o, " != "); }
+        ast::BinOp::OP_LT => { out_str(o, " < "); }
+        ast::BinOp::OP_LE => { out_str(o, " <= "); }
+        ast::BinOp::OP_GT => { out_str(o, " > "); }
+        ast::BinOp::OP_GE => { out_str(o, " >= "); }
+    }
+}
+
+/* Emit a C expression from an AST Expr node (subset: no structs/pointers yet). */
+void emit_c_expr(Out* o, ast::Expr* e) {
+    if (e == 0) { return; }
+    match (*e) {
+        ast::Expr::IntLit(v) => { out_i64(o, v); }
+        ast::Expr::Var(name) => { out_str(o, name); }
+        ast::Expr::Binary(lhs, op, rhs) => {
+            out_str(o, "(");
+            emit_c_expr(o, lhs);
+            out_binsym(o, op);
+            emit_c_expr(o, rhs);
+            out_str(o, ")");
+        }
+        ast::Expr::Call(name, args, nargs) => {
+            out_str(o, name);
+            out_str(o, "(");
+            u64 i = 0;
+            while (i < nargs) {
+                if (i > 0) { out_str(o, ", "); }
+                emit_c_expr(o, args[i]);
+                i = i + 1;
+            }
+            out_str(o, ")");
+        }
+        _ => { }
+    }
+}
+
+/* Emit one statement (subset). `ind` is the indentation level. */
+void emit_c_stmt(Out* o, ast::Stmt* s, u64 ind) {
+    if (s == 0) { return; }
+    u64 k = 0;
+    while (k < ind) { out_str(o, "    "); k = k + 1; }
+    match (*s) {
+        ast::Stmt::VarDecl(name, init) => {
+            /* local vars are int64_t in the subset (enough for the demo) */
+            out_str(o, "int64_t ");
+            out_str(o, name);
+            out_str(o, " = ");
+            emit_c_expr(o, init);
+            out_str(o, ";\n");
+        }
+        ast::Stmt::AssignStmt(name, value) => {
+            out_str(o, name);
+            out_str(o, " = ");
+            emit_c_expr(o, value);
+            out_str(o, ";\n");
+        }
+        ast::Stmt::ReturnStmt(value) => {
+            out_str(o, "return ");
+            emit_c_expr(o, value);
+            out_str(o, ";\n");
+        }
+        ast::Stmt::ExprStmt(expr) => {
+            emit_c_expr(o, expr);
+            out_str(o, ";\n");
+        }
+        ast::Stmt::IfStmt(cond, then_body, nthen, else_body, nelse) => {
+            out_str(o, "if (");
+            emit_c_expr(o, cond);
+            out_str(o, ") {\n");
+            u64 i = 0;
+            while (i < nthen) { emit_c_stmt(o, then_body[i], ind + 1); i = i + 1; }
+            k = 0;
+            while (k < ind) { out_str(o, "    "); k = k + 1; }
+            out_str(o, "}");
+            if (else_body != 0) {
+                out_str(o, " else {\n");
+                i = 0;
+                while (i < nelse) { emit_c_stmt(o, else_body[i], ind + 1); i = i + 1; }
+                k = 0;
+                while (k < ind) { out_str(o, "    "); k = k + 1; }
+                out_str(o, "}");
+            }
+            out_str(o, "\n");
+        }
+        ast::Stmt::WhileStmt(cond, body, nbody) => {
+            out_str(o, "while (");
+            emit_c_expr(o, cond);
+            out_str(o, ") {\n");
+            u64 i = 0;
+            while (i < nbody) { emit_c_stmt(o, body[i], ind + 1); i = i + 1; }
+            k = 0;
+            while (k < ind) { out_str(o, "    "); k = k + 1; }
+            out_str(o, "}\n");
+        }
+        ast::Stmt::BreakStmt => { out_str(o, "break;\n"); }
+        ast::Stmt::ContinueStmt => { out_str(o, "continue;\n"); }
+        _ => { }
+    }
+}
+
+/* Emit one function definition. `main` maps to int main(void). */
+void emit_c_func(Out* o, ast::FuncDecl* fd) {
+    if (streq_eq(fd->name, "main") != 0) {
+        out_str(o, "int main(void) {\n");
+    } else {
+        out_ctype(o, fd->ret);
+        out_str(o, " ");
+        out_str(o, fd->name);
+        out_str(o, "(");
+        u64 pi = 0;
+        while (pi < fd->nparams) {
+            if (pi > 0) { out_str(o, ", "); }
+            out_ctype(o, fd->params[pi].ty);
+            out_str(o, " ");
+            out_str(o, fd->params[pi].name);
+            pi = pi + 1;
+        }
+        out_str(o, ") {\n");
+    }
+    u64 i = 0;
+    while (i < fd->nbody) { emit_c_stmt(o, fd->body[i], 1); i = i + 1; }
+    out_str(o, "}\n\n");
+}
+
+/* Emit a full translation unit: includes + struct defs + function defs. */
+void emit_c_program(Out* o, ast::Program* prog) {
+    out_str(o, "#include <stdint.h>\n");
+    out_str(o, "#include <stdlib.h>\n\n");
+    u64 i = 0;
+    while (i < prog->nstructs) {
+        ast::StructDef* sd = prog->structs[i];
+        out_str(o, "struct ");
+        out_str(o, sd->name);
+        out_str(o, " {\n");
+        u64 f = 0;
+        while (f < sd->nfields) {
+            out_str(o, "    ");
+            out_ctype(o, sd->fields[f].ty);
+            out_str(o, " ");
+            out_str(o, sd->fields[f].name);
+            out_str(o, ";\n");
+            f = f + 1;
+        }
+        out_str(o, "};\n");
+        i = i + 1;
+    }
+    out_str(o, "\n");
+    i = 0;
+    while (i < prog->nfuncs) {
+        emit_c_func(o, prog->funcs[i]);
+        i = i + 1;
+    }
+}

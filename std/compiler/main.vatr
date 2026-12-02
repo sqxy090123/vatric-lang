@@ -18,12 +18,14 @@ use "../lexer/lexer.vatr" as lx;
 use "../parser/ast.vatr" as ast;
 use "../parser/parser.vatr" as ps;
 use "../codegen/codegen.vatr" as cg;
+use "../cemit/cemit.vatr" as ce;
 
 extern public byte* getenv(byte* name);
 extern public void* fopen(byte* filename, byte* mode);
 extern public u64 fread(byte* ptr, u64 size, u64 nmemb, void* stream);
 extern public u64 fwrite(byte* ptr, u64 size, u64 nmemb, void* stream);
 extern public int fclose(void* stream);
+extern public int system(byte* command);
 
 /* NUL-terminated string equality (for locating the "main" entry function). */
 u8 streq_lit(byte* a, byte* b) {
@@ -89,6 +91,54 @@ void assemble(cg::VecU8* file, cg::VecU8* code, cg::VecFunc* funcs) {
     cg::emit_u32(file, entry);
 }
 
+/* C-Target path (subtask E): emit C source for `prog` to out_path (a .c file),
+ * then invoke gcc to compile it into a native executable. Runs in its own
+ * function so the large emit buffer lives on this frame, not main's.
+ * Returns the process exit code (0 on success). */
+i32 run_c_target(ast::Program* prog, byte* out_path) {
+    ce::Out out;
+    out.data = malloc(65536);
+    out.len = 0;
+    out.cap = 65536;
+    ce::emit_c_program(&out, prog);
+
+    void* fo = fopen(out_path, "wb");
+    if (fo == 0) {
+        __vatr_print("vatc: cannot open C output file");
+        return 3;
+    }
+    u64 w = fwrite(out.data, 1, out.len, fo);
+    fclose(fo);
+    free(out.data);
+    if (w != out.len) {
+        __vatr_print("vatc: short write on C output");
+        return 4;
+    }
+
+    /* Invoke gcc: output binary = out_path minus trailing ".c". */
+    byte* gcc_cmd = malloc(4096);
+    u64 gi = 0;
+    byte* g = "gcc -O1 -o ";
+    u64 gn = 0;
+    while (g[gn] != 0) { gcc_cmd[gi] = g[gn]; gi = gi + 1; gn = gn + 1; }
+    u64 opn = 0;
+    while (out_path[opn] != 0) { opn = opn + 1; }
+    u64 copyn = opn;
+    if (opn >= 2 && out_path[opn - 1] == 'c' && out_path[opn - 2] == '.') {
+        copyn = opn - 2;
+    }
+    u64 bi = 0;
+    while (bi < copyn) { gcc_cmd[gi] = out_path[bi]; gi = gi + 1; bi = bi + 1; }
+    gcc_cmd[gi] = ' '; gi = gi + 1;
+    u64 ci = 0;
+    while (out_path[ci] != 0) { gcc_cmd[gi] = out_path[ci]; gi = gi + 1; ci = ci + 1; }
+    gcc_cmd[gi] = 0;
+    int rc = system(gcc_cmd);
+    free(gcc_cmd);
+    if (rc != 0) { return 5; }
+    return 0;
+}
+
 i32 main() {
     byte* in_path = getenv("VATR_IN");
     byte* out_path = getenv("VATR_OUT");
@@ -121,6 +171,22 @@ i32 main() {
     ps::Parser* parser = ps::parser_new(&a, &toks);
     ast::Program* prog = ps::parse_program(parser);
 
+    /* 2b) C-Target: if VATR_TARGET=c, emit C source to VATR_OUT instead of
+     * bytecode, then invoke gcc to produce a native executable. Runs in its
+     * own function to keep main's stack frame small (subtask E). */
+    byte* target = getenv("VATR_TARGET");
+    /* NOTE: Vatric's `&&` does NOT short-circuit, so guard streq_lit with a
+     * nested if -- calling streq_lit(target, ...) with target==0 would
+     * dereference NULL. */
+    u8 is_c = 0;
+    if (target != 0) { is_c = streq_lit(target, "c"); }
+    if (is_c != 0) {
+        i32 rc = run_c_target(prog, out_path);
+        mem::arena_free(&a);
+        free(src);
+        free(toks.data);
+        return rc;
+    }
     /* 3) compile: emit every function body into one shared code blob */
     cg::VecU8 code;
     code.data = malloc(4096);
