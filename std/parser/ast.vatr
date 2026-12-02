@@ -26,7 +26,9 @@ enum Expr {
     IntLit(i64),
     Var(byte*),
     Binary(Expr*, BinOp, Expr*),
-    Call(byte*, Expr**, u64)
+    Call(byte*, Expr**, u64),
+    AddrOf(Expr*),
+    Deref(Expr*)
 }
 
 /* Statements. */
@@ -38,7 +40,8 @@ enum Stmt {
     IfStmt(Expr*, Stmt**, u64, Stmt**, u64),
     WhileStmt(Expr*, Stmt**, u64),
     BreakStmt,
-    ContinueStmt
+    ContinueStmt,
+    DerefAssign(Expr*, Expr*)
 }
 
 /* A function parameter: `type name`. */
@@ -100,6 +103,25 @@ Expr* new_call(mem::Arena* a, byte* name, Expr** args, u64 nargs) {
     Expr* e = mem::arena_alloc(a, node_sz());
     *e = Expr::Call(name, args, nargs);
     return e;
+}
+
+Expr* new_addr_of(mem::Arena* a, Expr* inner) {
+    Expr* e = mem::arena_alloc(a, node_sz());
+    *e = Expr::AddrOf(inner);
+    return e;
+}
+
+Expr* new_deref(mem::Arena* a, Expr* inner) {
+    Expr* e = mem::arena_alloc(a, node_sz());
+    *e = Expr::Deref(inner);
+    return e;
+}
+
+/* `*target = value` -- store through a pointer. */
+Stmt* new_deref_assign(mem::Arena* a, Expr* target, Expr* value) {
+    Stmt* s = mem::arena_alloc(a, node_sz());
+    *s = Stmt::DerefAssign(target, value);
+    return s;
 }
 
 Stmt* new_var_decl(mem::Arena* a, byte* name, Expr* init) {

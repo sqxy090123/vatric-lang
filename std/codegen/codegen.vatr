@@ -71,9 +71,16 @@ u8 op_jnz()      { return 0x25; }
 u8 op_call()     { return 0x26; }
 u8 op_ret()      { return 0x27; }
 u8 op_retv()     { return 0x28; }
+u8 op_addr()     { return 0x29; }   /* ADDR   u8 slot: -> &locals[slot]        */
+u8 op_deref()    { return 0x2A; }   /* DEREF  u8 size: ptr -> value            */
+u8 op_storef()   { return 0x2B; }   /* STOREF u8 size: ptr,val -> (store)      */
 
 u8 bc_type_i64() { return 1; }   /* VBC_T_I64 */
 u8 bc_type_void() { return 0; }  /* VBC_T_VOID */
+
+/* The pointer/heap layer only handles 8-byte (i64/u64/pointer) values for now,
+ * so every dereference/store-through-pointer uses this size. */
+u8 ptr_size() { return 8; }
 
 /* ---- emit primitives ---- */
 void emit_u8(VecU8* c, u8 b) { pushb(c, b); }
@@ -312,6 +319,23 @@ void emit_expr(VecU8* c, Ctx* ctx, ast::Expr* e) {
             emit_u8(c, op_call());
             emit_u32(c, idx);
         }
+        ast::Expr::AddrOf(inner) => {
+            /* Only `&var` (address of a local slot) is supported for now. */
+            match (*inner) {
+                ast::Expr::Var(name) => {
+                    u64 slot = ctx_lookup(ctx, name);
+                    emit_u8(c, op_addr());
+                    emit_slot(c, slot);
+                }
+                _ => { }
+            }
+        }
+        ast::Expr::Deref(inner) => {
+            /* `*p`: load the pointer, then read ptr_size() bytes through it. */
+            emit_expr(c, ctx, inner);
+            emit_u8(c, op_deref());
+            emit_u8(c, ptr_size());
+        }
         _ => { }
     }
 }
@@ -340,6 +364,18 @@ void emit_stmt(VecU8* c, Ctx* ctx, ast::Stmt* s) {
             emit_expr(c, ctx, value);
             emit_u8(c, op_store());
             emit_slot(c, slot);
+        }
+        ast::Stmt::DerefAssign(target, value) => {
+            /* `*ptr = value`: STOREF pops (ptr, value) with value on top, so
+             * emit the address first, then the value. The target is `*ptr`; we
+             * emit its inner pointer expression as the store address. */
+            match (*target) {
+                ast::Expr::Deref(ptr) => { emit_expr(c, ctx, ptr); }
+                _ => { }
+            }
+            emit_expr(c, ctx, value);
+            emit_u8(c, op_storef());
+            emit_u8(c, ptr_size());
         }
         ast::Stmt::ReturnStmt(value) => {
             emit_expr(c, ctx, value);

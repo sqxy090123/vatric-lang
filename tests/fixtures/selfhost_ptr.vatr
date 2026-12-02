@@ -1,0 +1,15 @@
+/* selfhost_ptr.vatr -- pointer/heap layer regression (task 16, step 2).
+ *
+ * Exercises the ADDR (address-of), DEREF (read through pointer) and STOREF
+ * (write through pointer) instructions that the pure-Vatric codegen now emits,
+ * compiled by vatc_vatr and run on vatrvm.
+ *
+ * main returns 7: x = 5, p = &x, *p = 7 (STOREF), return *p (DEREF) -> 7.
+ */
+
+func main() {
+    var x = 5;
+    var p = &x;
+    *p = 7;
+    return *p;
+}

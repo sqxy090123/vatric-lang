@@ -132,6 +132,16 @@ u64 print_expr(byte* buf, u64 p, ast::Expr* e) {
             p = print_expr(buf, p, rhs);
             p = append_str(buf, p, " )");
         }
+        ast::Expr::AddrOf(inner) => {
+            p = append_str(buf, p, "AddrOf(");
+            p = print_expr(buf, p, inner);
+            p = append_char(buf, p, ')');
+        }
+        ast::Expr::Deref(inner) => {
+            p = append_str(buf, p, "Deref(");
+            p = print_expr(buf, p, inner);
+            p = append_char(buf, p, ')');
+        }
         _ => { }
     }
     return p;
@@ -155,6 +165,13 @@ u64 print_stmt(byte* buf, u64 p, ast::Stmt* s) {
         ast::Stmt::ExprStmt(expr) => {
             p = append_str(buf, p, "ExprStmt(");
             p = print_expr(buf, p, expr);
+            p = append_char(buf, p, ')');
+        }
+        ast::Stmt::DerefAssign(target, value) => {
+            p = append_str(buf, p, "DerefAssign(");
+            p = print_expr(buf, p, target);
+            p = append_str(buf, p, ", ");
+            p = print_expr(buf, p, value);
             p = append_char(buf, p, ')');
         }
         _ => { }

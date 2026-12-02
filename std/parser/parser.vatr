@@ -159,6 +159,21 @@ i64 p_kw(Parser* p, byte* word) {
 ast::Expr* parse_primary(Parser* p) {
     if (p->failed != 0) { return 0; }
     lx::Token t = p_peek(p);
+    /* Prefix `&` (address-of) and `*` (dereference) bind tightest: they are
+     * handled here, inside the innermost expression level, so `*p + 1` parses
+     * as `(*p) + 1`. */
+    if (t.kind == lx::TokenKind::AMP) {
+        p_advance(p);
+        ast::Expr* operand = parse_primary(p);
+        if (p->failed != 0) { return 0; }
+        return ast::new_addr_of(p->a, operand);
+    }
+    if (t.kind == lx::TokenKind::STAR) {
+        p_advance(p);
+        ast::Expr* operand = parse_primary(p);
+        if (p->failed != 0) { return 0; }
+        return ast::new_deref(p->a, operand);
+    }
     if (t.kind == lx::TokenKind::NUMBER) {
         p_advance(p);
         return ast::new_int_lit(p->a, parse_int(t.value));
@@ -301,6 +316,19 @@ ast::Stmt* parse_while(Parser* p) {
 ast::Stmt* parse_stmt(Parser* p) {
     if (p->failed != 0) { return 0; }
     lx::Token t = p_peek(p);
+
+    /* dereference assignment: `*ptr = value;` */
+    if (t.kind == lx::TokenKind::STAR) {
+        p_advance(p); /* '*' */
+        ast::Expr* ptr = parse_expr(p);
+        if (p->failed != 0) { return 0; }
+        p_expect(p, lx::TokenKind::EQUAL, "expected '=' in dereference assignment");
+        ast::Expr* value = parse_expr(p);
+        if (p->failed != 0) { return 0; }
+        p_expect(p, lx::TokenKind::SEMI, "expected ';' after dereference assignment");
+        if (p->failed != 0) { return 0; }
+        return ast::new_deref_assign(p->a, ast::new_deref(p->a, ptr), value);
+    }
 
     if (p_kw(p, "var") != 0) {
         p_advance(p);

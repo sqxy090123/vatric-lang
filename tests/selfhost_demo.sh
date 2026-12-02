@@ -37,3 +37,19 @@ if [ "$rc" -ne 202 ]; then
     exit 1
 fi
 echo "selfhost_demo: OK (vatc_vatr compiled selfhost_demo.vatr, vatrvm exit 202)"
+
+# 4) Pointer/heap layer (task 16 step 2): ADDR/DEREF/STOREF through vatc_vatr.
+VATR_IN="$SRC_ROOT/tests/fixtures/selfhost_ptr.vatr" \
+VATR_OUT="$WORK/ptr.vatbc" \
+"$WORK/vatc_vatr"
+
+set +e
+"$VATRVM" "$WORK/ptr.vatbc"
+prc=$?
+set -e
+
+if [ "$prc" -ne 7 ]; then
+    echo "selfhost_ptr: expected exit 7, got $prc" >&2
+    exit 1
+fi
+echo "selfhost_ptr: OK (ADDR/DEREF/STOREF pointer layer, vatrvm exit 7)"
