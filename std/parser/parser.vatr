@@ -504,7 +504,10 @@ ast::Stmt* parse_stmt(Parser* p) {
 
     if (p_kw(p, "return") != 0) {
         p_advance(p);
-        ast::Expr* value = parse_expr(p);
+        /* `return;` (void function) vs `return expr;`: a bare return has no
+         * value expression, so check for ';' before parsing one. */
+        ast::Expr* value = 0;
+        if (p_check(p, lx::TokenKind::SEMI) == 0) { value = parse_expr(p); }
         p_expect(p, lx::TokenKind::SEMI, "expected ';' after return value");
         if (p->failed != 0) { return 0; }
         return ast::new_return(p->a, value);
