@@ -89,8 +89,40 @@ future interactions.
     struct fields / enum payloads / fn params (consume all '*'s); bare
     'return;'; payload-less enums lower to C enums (TokenKind, BinOp);
     true/false -> 1/0.
-  - NEXT BLOCKER: double-pointer typed local declaration `Expr** args = ...`
-    (parse_primary line ~1063). parse_stmt's typed-decl lookahead only handles
-    single '*' (k1==STAR,k2==IDENT); double '*' needs k4 lookahead. Two fix
-    attempts caused SIGSEGV — needs careful re-implementation. Blocks
-    parse_primary and ~66 parser/codegen/driver functions.
+  - NEXT BLOCKER (RESOLVED this session): double-pointer typed local declaration
+    `Expr** args = ...`. FIXED via: parse_stmt typed-decl k4 lookahead + 2-star
+    consume; parse_cfunc double-pointer return; parse_program double-pointer fn
+    def; make_type_name appends is_ptr stars; out_ctype strips all trailing stars.
+    Result: 87 functions emitted, 0 gcc errors (commit fa7f2d2).
+
+[Project Knowledge Summary]
+- Date: 2026-12-03
+- Context: Task 16 self-hosting, debugging SIGSEGV + function emission cascade.
+- Category: Build & Troubleshooting
+- Instructions:
+  - SIGSEGV ROOT CAUSE (was misdiagnosed as parser bug): emit_c_stmt MatchStmt
+    handler line ~524 `while (b < arm->nbindings && vr != 0 && b < vr->npayloads)`.
+    Vatric && does NOT short-circuit, so vr->npayloads derefed null when vr==0
+    (wildcard arm `_ => {}`). Fixed with nested ifs. The crash was in the CEMIT
+    phase (emit_c_stmt), NOT parse — the "parse done" print was buffered/lost.
+  - DEBUG METHOD that cracked it: `vatricc main.vatr -emit-obj -o x.o` then
+    `gcc -g -rdynamic segv_bt.c x.o` (segv_bt.c = SIGSEGV handler printing
+    backtrace_symbols_fd). Backtrace showed emit_c_stmt, not parser.
+  - p->failed CASCADE (KEY finding): p->failed is set by p_error, recovered by
+    p_synchronize, but NEVER reset between functions. So one function's recovered
+    error drops ALL subsequent functions (parse_cfunc early-returns on failed!=0).
+    FIX: `p->failed = 0;` at start of each parse_program loop iteration.
+    This jumps emission 87 -> 142 functions.
+  - BUT the p->failed reset exposes 180 pre-existing gcc errors in the
+    newly-emitted functions (NEXT SESSION work):
+    * struct Ctx (typecheck context, selfhost line ~1909) is DROPPED by
+      parse_struct — 117 "invalid use of undefined type struct Ctx" errors.
+      struct Ctx has double-pointer fields (byte** names). parse_struct field
+      loop sets fty_ptr=1 (flag) not count -> wrong but shouldn't drop; root
+      cause of the drop NOT yet found.
+    * struct VecPatch dropped — 13 errors.
+    * ~50 misc: incompatible types (struct Expr vs struct Expr*), duplicate case
+      value, two-or-more-data-types.
+  - CURRENT STABLE: 87 functions, 0 gcc errors (p->failed reset REVERTED to keep
+    build clean). To continue: re-add p->failed reset, then fix struct Ctx/VecPatch
+    emission + type errors so all ~130 functions compile.
