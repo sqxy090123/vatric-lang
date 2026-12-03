@@ -3711,9 +3711,19 @@ void emit_c_stmt(CEmitCtx* cx, Out* o, Stmt* s, u64 ind) {
                 MatchArm* arm = arms[a];
                 u64 tag = cectx_variant_tag(cx, arm->variant_name);
                 Variant* vr = cectx_find_variant(cx, arm->variant_name);
-                out_str(o, "    case ");
-                out_u64(o, tag);
-                out_str(o, ": {\n");
+                
+
+
+
+
+
+                if (vr == 0) {
+                    out_str(o, "    default: {\n");
+                } else {
+                    out_str(o, "    case ");
+                    out_u64(o, tag);
+                    out_str(o, ": {\n");
+                }
                 
                 u64 b = 0;
                 while (b < arm->nbindings) {

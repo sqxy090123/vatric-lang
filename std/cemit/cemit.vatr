@@ -533,9 +533,19 @@ void emit_c_stmt(CEmitCtx* cx, Out* o, ast::Stmt* s, u64 ind) {
                 ast::MatchArm* arm = arms[a];
                 u64 tag = cectx_variant_tag(cx, arm->variant_name);
                 ast::Variant* vr = cectx_find_variant(cx, arm->variant_name);
-                out_str(o, "    case ");
-                out_u64(o, tag);
-                out_str(o, ": {\n");
+                /* A wildcard arm (`_`) matches no named variant, so
+                 * cectx_find_variant returns 0. Lower it to C's `default:`
+                 * ("match everything else") instead of `case 0:` -- emitting
+                 * `case 0:` both mis-semantic (it pins the arm to variant #0)
+                 * and collides with the real tag-0 arm, tripping gcc's
+                 * "duplicate case value". Named arms keep `case tag:`. */
+                if (vr == 0) {
+                    out_str(o, "    default: {\n");
+                } else {
+                    out_str(o, "    case ");
+                    out_u64(o, tag);
+                    out_str(o, ": {\n");
+                }
                 /* extract payloads into the arm's bindings */
                 u64 b = 0;
                 while (b < arm->nbindings) {
