@@ -215,6 +215,15 @@ void out_binsym(Out* o, ast::BinOp op) {
 struct CEmitCtx {
     ast::EnumDef** enums;
     u64 nenums;
+    /* Declared-type environment: names of in-scope params/locals -> their
+     * declared type. Lets match lowering tell a payload-less enum (lowered to
+     * a plain C enum, switched directly) from a payload enum (a tagged struct,
+     * switched via `.tag`). Fixed cap; entries are arena strings. */
+    byte** var_names;
+    byte** var_types;
+    u64 nvars;
+    u64 var_cap;
+    mem::Arena* a;
 }
 
 /* Is `name` a payload-less enum (lowered to a plain C enum)? */
@@ -233,6 +242,49 @@ u8 cectx_is_simple(CEmitCtx* cx, byte* name) {
         i = i + 1;
     }
     return 0;
+}
+
+/* --- Declared-type environment (resolves a bare-name match scrutinee) --- */
+
+/* Reset the environment and (re)size it. Called once per function so a
+ * scrutinee never resolves to a name left over from a prior function. */
+void cectx_vars_reset(CEmitCtx* cx, u64 cap) {
+    cx->var_names = mem::arena_alloc(cx->a, cap * 8);
+    cx->var_types = mem::arena_alloc(cx->a, cap * 8);
+    cx->nvars = 0;
+    cx->var_cap = cap;
+}
+
+/* Register `name` -> `ty` (both arena strings): a param or a local decl. */
+void cectx_vars_add(CEmitCtx* cx, byte* name, byte* ty) {
+    if (cx->nvars >= cx->var_cap) { return; }
+    cx->var_names[cx->nvars] = name;
+    cx->var_types[cx->nvars] = ty;
+    cx->nvars = cx->nvars + 1;
+}
+
+/* Declared type of a bare name; 0 if not in scope. */
+byte* cectx_var_type(CEmitCtx* cx, byte* name) {
+    u64 i = 0;
+    while (i < cx->nvars) {
+        if (streq_eq(cx->var_names[i], name) != 0) { return cx->var_types[i]; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+/* Is the declared type of `name` a payload-less enum (a plain C enum, switched
+ * directly rather than via `.tag`)? A pointer type still needs `.tag`, so only
+ * a non-pointer simple enum counts. */
+u8 cectx_var_is_simple(CEmitCtx* cx, byte* name) {
+    byte* ty = cectx_var_type(cx, name);
+    if (ty == 0) { return 0; }
+    u64 n = 0;
+    while (ty[n] != 0) { n = n + 1; }
+    u64 stars = 0;
+    while (n > stars && ty[n - 1 - stars] == '*') { stars = stars + 1; }
+    if (stars != 0) { return 0; }
+    return cectx_is_simple(cx, ty);
 }
 
 /* Resolve the tag (declaration-order index) of a variant within an enum. */
@@ -424,6 +476,27 @@ void emit_c_expr(CEmitCtx* cx, Out* o, ast::Expr* e) {
     }
 }
 
+/* Emit the head of a match lowering: `switch (x)` for a bare-name scrutinee
+ * whose declared type is a payload-less enum (a plain C enum), else
+ * `switch ((x).tag)` for a tagged-struct payload enum. Dereferences and member
+ * accesses are always tagged structs, so they keep the `.tag` form. */
+void emit_c_match_head(CEmitCtx* cx, Out* o, ast::Expr* e) {
+    u8 simple = 0;
+    match (*e) {
+        ast::Expr::Var(name) => { simple = cectx_var_is_simple(cx, name); }
+        _ => { }
+    }
+    out_str(o, "switch (");
+    if (simple != 0) {
+        emit_c_expr(cx, o, e);
+    } else {
+        out_str(o, "(");
+        emit_c_expr(cx, o, e);
+        out_str(o, ").tag");
+    }
+    out_str(o, ") {\n");
+}
+
 /* Emit one statement (subset). `ind` is the indentation level. */
 void emit_c_stmt(CEmitCtx* cx, Out* o, ast::Stmt* s, u64 ind) {
     if (s == 0) { return; }
@@ -435,13 +508,18 @@ void emit_c_stmt(CEmitCtx* cx, Out* o, ast::Stmt* s, u64 ind) {
              * enum-construction initializer, else default to int64_t. */
             u64 tn = 0;
             while (tn < 1 && ty[tn] != 0) { tn = tn + 1; }
+            /* Capture the declared type name for the environment: an explicit
+             * type, or the enum name inferred from an enum-construction init.
+             * Only enum types matter for bare-name match resolution. */
+            byte* decl_ty = ty;
             if (tn == 0 && init != 0) {
                 match (*init) {
                     ast::Expr::EnumConstruct(ename, vname, args, nargs) => {
                         out_str(o, "struct ");
                         out_str(o, ename);
+                        decl_ty = ename;
                     }
-                    _ => { out_str(o, "int64_t"); }
+                    _ => { out_str(o, "int64_t"); decl_ty = 0; }
                 }
             } else {
                 out_ctype(cx, o, ty);
@@ -453,6 +531,7 @@ void emit_c_stmt(CEmitCtx* cx, Out* o, ast::Stmt* s, u64 ind) {
                 emit_c_expr(cx, o, init);
             }
             out_str(o, ";\n");
+            if (decl_ty != 0) { cectx_vars_add(cx, name, decl_ty); }
         }
         ast::Stmt::AssignStmt(name, value) => {
             out_str(o, name);
@@ -529,11 +608,10 @@ void emit_c_stmt(CEmitCtx* cx, Out* o, ast::Stmt* s, u64 ind) {
             out_str(o, ";\n");
         }
         ast::Stmt::MatchStmt(expr, arms, nargs) => {
-            /* Lower to a switch on the matched expression's tag. Each arm's
-             * payloads are extracted from the union into its bindings. */
-            out_str(o, "switch ((");
-            emit_c_expr(cx, o, expr);
-            out_str(o, ").tag) {\n");
+            /* Lower to a switch on the matched value. A bare-name scrutinee of
+             * a payload-less enum switches the value directly; everything else
+             * (tagged structs) switches on `.tag`. emit_c_match_head decides. */
+            emit_c_match_head(cx, o, expr);
             u64 a = 0;
             while (a < nargs) {
                 ast::MatchArm* arm = arms[a];
@@ -611,6 +689,14 @@ void emit_c_func(CEmitCtx* cx, Out* o, ast::FuncDecl* fd) {
         }
         out_str(o, ") {\n");
     }
+    /* Register params in the declared-type environment before the body, so a
+     * bare-name `match` on a parameter resolves its type. */
+    cectx_vars_reset(cx, 64);
+    u64 ri = 0;
+    while (ri < fd->nparams) {
+        cectx_vars_add(cx, fd->params[ri].name, fd->params[ri].ty);
+        ri = ri + 1;
+    }
     u64 i = 0;
     while (i < fd->nbody) { emit_c_stmt(cx, o, fd->body[i], 1); i = i + 1; }
     out_str(o, "}\n\n");
@@ -623,6 +709,12 @@ void emit_c_program(Out* o, ast::Program* prog) {
     CEmitCtx cx;
     cx.enums = prog->enums;
     cx.nenums = prog->nenums;
+    /* Scratch arena for the declared-type map (param/local names + type
+     * strings). Small and bounded; freed at process exit. Kept on CEmitCtx so
+     * each function's reset can allocate. */
+    mem::Arena vara = mem::arena_new();
+    cx.a = &vara;
+    cectx_vars_reset(&cx, 64);
     u64 i = 0;
     /* Enums are emitted before structs: a struct field may reference an enum
      * type (e.g. `TokenKind kind`), so the enum definitions must come first. */

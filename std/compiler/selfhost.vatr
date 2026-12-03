@@ -3393,6 +3393,15 @@ void out_binsym(Out* o, BinOp op) {
 struct CEmitCtx {
     EnumDef** enums;
     u64 nenums;
+    
+
+
+
+    byte** var_names;
+    byte** var_types;
+    u64 nvars;
+    u64 var_cap;
+    Arena* a;
 }
 
 
@@ -3411,6 +3420,49 @@ u8 cectx_is_simple(CEmitCtx* cx, byte* name) {
         i = i + 1;
     }
     return 0;
+}
+
+
+
+
+
+void cectx_vars_reset(CEmitCtx* cx, u64 cap) {
+    cx->var_names = arena_alloc(cx->a, cap * 8);
+    cx->var_types = arena_alloc(cx->a, cap * 8);
+    cx->nvars = 0;
+    cx->var_cap = cap;
+}
+
+
+void cectx_vars_add(CEmitCtx* cx, byte* name, byte* ty) {
+    if (cx->nvars >= cx->var_cap) { return; }
+    cx->var_names[cx->nvars] = name;
+    cx->var_types[cx->nvars] = ty;
+    cx->nvars = cx->nvars + 1;
+}
+
+
+byte* cectx_var_type(CEmitCtx* cx, byte* name) {
+    u64 i = 0;
+    while (i < cx->nvars) {
+        if (streq_eq(cx->var_names[i], name) != 0) { return cx->var_types[i]; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+
+
+
+u8 cectx_var_is_simple(CEmitCtx* cx, byte* name) {
+    byte* ty = cectx_var_type(cx, name);
+    if (ty == 0) { return 0; }
+    u64 n = 0;
+    while (ty[n] != 0) { n = n + 1; }
+    u64 stars = 0;
+    while (n > stars && ty[n - 1 - stars] == '*') { stars = stars + 1; }
+    if (stars != 0) { return 0; }
+    return cectx_is_simple(cx, ty);
 }
 
 
@@ -3603,6 +3655,27 @@ void emit_c_expr(CEmitCtx* cx, Out* o, Expr* e) {
 }
 
 
+
+
+
+void emit_c_match_head(CEmitCtx* cx, Out* o, Expr* e) {
+    u8 simple = 0;
+    match (*e) {
+        Expr::Var(name) => { simple = cectx_var_is_simple(cx, name); }
+        _ => { }
+    }
+    out_str(o, "switch (");
+    if (simple != 0) {
+        emit_c_expr(cx, o, e);
+    } else {
+        out_str(o, "(");
+        emit_c_expr(cx, o, e);
+        out_str(o, ").tag");
+    }
+    out_str(o, ") {\n");
+}
+
+
 void emit_c_stmt(CEmitCtx* cx, Out* o, Stmt* s, u64 ind) {
     if (s == 0) { return; }
     u64 k = 0;
@@ -3613,13 +3686,18 @@ void emit_c_stmt(CEmitCtx* cx, Out* o, Stmt* s, u64 ind) {
 
             u64 tn = 0;
             while (tn < 1 && ty[tn] != 0) { tn = tn + 1; }
+            
+
+
+            byte* decl_ty = ty;
             if (tn == 0 && init != 0) {
                 match (*init) {
                     Expr::EnumConstruct(ename, vname, args, nargs) => {
                         out_str(o, "struct ");
                         out_str(o, ename);
+                        decl_ty = ename;
                     }
-                    _ => { out_str(o, "int64_t"); }
+                    _ => { out_str(o, "int64_t"); decl_ty = 0; }
                 }
             } else {
                 out_ctype(cx, o, ty);
@@ -3631,6 +3709,7 @@ void emit_c_stmt(CEmitCtx* cx, Out* o, Stmt* s, u64 ind) {
                 emit_c_expr(cx, o, init);
             }
             out_str(o, ";\n");
+            if (decl_ty != 0) { cectx_vars_add(cx, name, decl_ty); }
         }
         Stmt::AssignStmt(name, value) => {
             out_str(o, name);
@@ -3709,9 +3788,8 @@ void emit_c_stmt(CEmitCtx* cx, Out* o, Stmt* s, u64 ind) {
         Stmt::MatchStmt(expr, arms, nargs) => {
             
 
-            out_str(o, "switch ((");
-            emit_c_expr(cx, o, expr);
-            out_str(o, ").tag) {\n");
+
+            emit_c_match_head(cx, o, expr);
             u64 a = 0;
             while (a < nargs) {
                 MatchArm* arm = arms[a];
@@ -3789,6 +3867,14 @@ void emit_c_func(CEmitCtx* cx, Out* o, FuncDecl* fd) {
         }
         out_str(o, ") {\n");
     }
+    
+
+    cectx_vars_reset(cx, 64);
+    u64 ri = 0;
+    while (ri < fd->nparams) {
+        cectx_vars_add(cx, fd->params[ri].name, fd->params[ri].ty);
+        ri = ri + 1;
+    }
     u64 i = 0;
     while (i < fd->nbody) { emit_c_stmt(cx, o, fd->body[i], 1); i = i + 1; }
     out_str(o, "}\n\n");
@@ -3801,6 +3887,12 @@ void emit_c_program(Out* o, Program* prog) {
     CEmitCtx cx;
     cx.enums = prog->enums;
     cx.nenums = prog->nenums;
+    
+
+
+    Arena vara = arena_new();
+    cx.a = &vara;
+    cectx_vars_reset(&cx, 64);
     u64 i = 0;
     
 
