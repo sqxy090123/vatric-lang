@@ -647,7 +647,7 @@ ast::Stmt* parse_stmt(Parser* p) {
 /* Fixed capacities for arena-allocated arrays (Vatric has no vectors here). */
 u64 param_cap() { return 16; }
 u64 call_arg_cap() { return 16; }
-u64 field_cap() { return 32; }   /* max fields per struct (generous fixed cap) */
+u64 field_cap() { return 128; }   /* max fields per struct / variants per enum (must exceed TokenKind's 33 members) */
 u64 param_sz() { return 16; }   /* ast::Param = byte* + byte* */
 u64 body_cap() { return 64; }
 u64 ptr_sz() { return 8; }      /* one ast::Stmt* slot */
