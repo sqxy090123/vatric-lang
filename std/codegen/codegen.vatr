@@ -66,6 +66,8 @@ u8 op_ilt()      { return 0x13; }
 u8 op_ile()      { return 0x14; }
 u8 op_igt()      { return 0x15; }
 u8 op_ige()      { return 0x16; }
+u8 op_shl()      { return 0x30; }   /* SHL    -            a,b -> a << (b & 63)   */
+u8 op_shr()      { return 0x31; }   /* SHR    -            a,b -> a >> (b & 63) arithmetic */
 u8 op_jmp()      { return 0x23; }
 u8 op_jz()       { return 0x24; }
 u8 op_jnz()      { return 0x25; }
@@ -489,6 +491,8 @@ u8 binop_opcode(ast::BinOp op) {
     if (op == ast::BinOp::OP_LT) { return op_ilt(); }
     if (op == ast::BinOp::OP_LE) { return op_ile(); }
     if (op == ast::BinOp::OP_GT) { return op_igt(); }
+    if (op == ast::BinOp::OP_SHL) { return op_shl(); }
+    if (op == ast::BinOp::OP_SHR) { return op_shr(); }
     return op_ige();
 }
 

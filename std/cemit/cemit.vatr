@@ -336,11 +336,25 @@ void emit_c_expr(CEmitCtx* cx, Out* o, ast::Expr* e) {
                 else { out_str(o, "("); emit_c_expr(cx, o, rhs); out_str(o, ").tag"); }
                 }
             } else {
+            if (op == ast::BinOp::OP_SHL || op == ast::BinOp::OP_SHR) {
+                /* Shifts emit a masked, parenthesized form `(a << (b & 63))` /
+                 * `(a >> (b & 63))` so the C backend matches the VM bit-for-bit
+                 * and avoids C's undefined behavior for shift counts >= 64.
+                 * out_binsym has no shift symbol by design -- the wrapping must
+                 * happen here at the expression-emission site. */
+                out_str(o, "(");
+                emit_c_expr(cx, o, lhs);
+                if (op == ast::BinOp::OP_SHL) { out_str(o, " << ("); }
+                else { out_str(o, " >> ("); }
+                emit_c_expr(cx, o, rhs);
+                out_str(o, " & 63))");
+            } else {
                 out_str(o, "(");
                 emit_c_expr(cx, o, lhs);
                 out_binsym(o, op);
                 emit_c_expr(cx, o, rhs);
                 out_str(o, ")");
+            }
             }
         }
         ast::Expr::Call(name, args, nargs) => {

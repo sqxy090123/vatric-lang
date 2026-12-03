@@ -240,6 +240,8 @@ static const char *op_name(uint8_t op) {
     case VBC_OP_ILE: return "ILE";
     case VBC_OP_IGT: return "IGT";
     case VBC_OP_IGE: return "IGE";
+    case VBC_OP_SHL: return "SHL";
+    case VBC_OP_SHR: return "SHR";
     case VBC_OP_ULT: return "ULT";
     case VBC_OP_ULE: return "ULE";
     case VBC_OP_UGT: return "UGT";
@@ -548,6 +550,12 @@ int vatr_vm_run(const VatrVm *vm, int trace, int64_t *ret, VatrError *err) {
         case VBC_OP_ILE: { uint64_t a, b; POP2(a, b); PUSH((int64_t)a <= (int64_t)b); pc += 1; break; }
         case VBC_OP_IGT: { uint64_t a, b; POP2(a, b); PUSH((int64_t)a > (int64_t)b); pc += 1; break; }
         case VBC_OP_IGE: { uint64_t a, b; POP2(a, b); PUSH((int64_t)a >= (int64_t)b); pc += 1; break; }
+        /* Shifts treat the value as signed i64 and mask the shift amount to
+         * 64 (b & 63) so both backends agree and C's `b >= 64` UB is avoided.
+         * SHR is arithmetic (sign-extending) to match VM/C semantics; SHL
+         * truncates to 64 bits. */
+        case VBC_OP_SHL: { uint64_t a, b; POP2(a, b); PUSH((int64_t)a << (b & 63)); pc += 1; break; }
+        case VBC_OP_SHR: { uint64_t a, b; POP2(a, b); PUSH((int64_t)a >> (b & 63)); pc += 1; break; }
         case VBC_OP_ULT: { uint64_t a, b; POP2(a, b); PUSH(a < b); pc += 1; break; }
         case VBC_OP_ULE: { uint64_t a, b; POP2(a, b); PUSH(a <= b); pc += 1; break; }
         case VBC_OP_UGT: { uint64_t a, b; POP2(a, b); PUSH(a > b); pc += 1; break; }

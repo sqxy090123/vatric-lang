@@ -171,6 +171,22 @@ i32 main() {
     ps::Parser* parser = ps::parser_new(&a, &toks);
     ast::Program* prog = ps::parse_program(parser);
 
+    /* Surface parse errors: p_error records them on the parser but does not
+     * print, so the driver must check and abort here or a rejected program
+     * (e.g. the unsupported '>>=' compound shift) would silently compile. */
+    if (parser->failed != 0) {
+        __vatr_print("vatc: parse error: ");
+        __vatr_print(parser->err);
+        __vatr_print(" (near '");
+        __vatr_print(parser->err_found);
+        __vatr_print("')");
+        __vatr_print("\n");
+        mem::arena_free(&a);
+        free(src);
+        free(toks.data);
+        return 1;
+    }
+
     /* 2b) C-Target: if VATR_TARGET=c, emit C source to VATR_OUT instead of
      * bytecode, then invoke gcc to produce a native executable. Runs in its
      * own function to keep main's stack frame small (subtask E). */

@@ -17,7 +17,7 @@ enum TokenKind {
     IDENT, NUMBER, KEYWORD, STRING,
     LPAREN, RPAREN, LBRACE, RBRACE,
     PLUS, MINUS, STAR, SLASH, SEMI, EQUAL,
-    EQEQ, NEQ, LT, LE, GT, GE,
+    EQEQ, NEQ, LT, LE, GT, GE, SHL, SHR,
     COMMA, AMP, ARROW, LBRACKET, RBRACKET, DOT, COLON, SCOPE,
     ANDAND, OROR, EOF
 }
@@ -357,12 +357,28 @@ void lex(byte* src, u64 len, mem::Arena* a, VecToken* toks) {
                                     pos = pos + 2;
                                 } else {
                                     if (c == '<') {
-                                        vt_push(toks, make_token(TokenKind::LT, "<", line));
-                                        pos = pos + 1;
+                                        /* '<<' (SHL) longest-match before '<' (LT).
+                                         * '<<=' lexes as SHL then EQUAL; the parser
+                                         * rejects it explicitly (see parse_binary). */
+                                        if (n == '<') {
+                                            vt_push(toks, make_token(TokenKind::SHL, "<<", line));
+                                            pos = pos + 2;
+                                        } else {
+                                            vt_push(toks, make_token(TokenKind::LT, "<", line));
+                                            pos = pos + 1;
+                                        }
                                     } else {
                                         if (c == '>') {
-                                            vt_push(toks, make_token(TokenKind::GT, ">", line));
-                                            pos = pos + 1;
+                                            /* '>>' (SHR) longest-match before '>' (GT).
+                                             * '>>=' lexes as SHR then EQUAL; the parser
+                                             * rejects it explicitly (see parse_binary). */
+                                            if (n == '>') {
+                                                vt_push(toks, make_token(TokenKind::SHR, ">>", line));
+                                                pos = pos + 2;
+                                            } else {
+                                                vt_push(toks, make_token(TokenKind::GT, ">", line));
+                                                pos = pos + 1;
+                                            }
                                         } else {
                                             if (c == '!') {
                                                 /* bare '!' is not a valid single token here */

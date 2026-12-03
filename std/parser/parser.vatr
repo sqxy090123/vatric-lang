@@ -131,18 +131,23 @@ i64 parse_int(byte* s) {
     return result;
 }
 
-/* Precedence of a binary operator; higher binds tighter. */
+/* Precedence of a binary operator; higher binds tighter. Mirrors the token-level
+ * tok_prec scale (1..7) so AST-level and token-level precedence agree. */
 i64 prec_of(ast::BinOp op) {
-    if (op == ast::BinOp::OP_MUL) { return 4; }
-    if (op == ast::BinOp::OP_DIV) { return 4; }
-    if (op == ast::BinOp::OP_ADD) { return 3; }
-    if (op == ast::BinOp::OP_SUB) { return 3; }
-    if (op == ast::BinOp::OP_LT) { return 2; }
-    if (op == ast::BinOp::OP_LE) { return 2; }
-    if (op == ast::BinOp::OP_GT) { return 2; }
-    if (op == ast::BinOp::OP_GE) { return 2; }
-    if (op == ast::BinOp::OP_EQ) { return 1; }
-    if (op == ast::BinOp::OP_NE) { return 1; }
+    if (op == ast::BinOp::OP_OR) { return 1; }
+    if (op == ast::BinOp::OP_AND) { return 2; }
+    if (op == ast::BinOp::OP_EQ) { return 3; }
+    if (op == ast::BinOp::OP_NE) { return 3; }
+    if (op == ast::BinOp::OP_LT) { return 4; }
+    if (op == ast::BinOp::OP_LE) { return 4; }
+    if (op == ast::BinOp::OP_GT) { return 4; }
+    if (op == ast::BinOp::OP_GE) { return 4; }
+    if (op == ast::BinOp::OP_SHL) { return 5; }
+    if (op == ast::BinOp::OP_SHR) { return 5; }
+    if (op == ast::BinOp::OP_ADD) { return 6; }
+    if (op == ast::BinOp::OP_SUB) { return 6; }
+    if (op == ast::BinOp::OP_MUL) { return 7; }
+    if (op == ast::BinOp::OP_DIV) { return 7; }
     return 0;
 }
 
@@ -281,10 +286,15 @@ ast::Expr* parse_primary(Parser* p) {
 i64 tok_prec(lx::TokenKind k) {
     if (k == lx::TokenKind::ANDAND) { return 1; }
     if (k == lx::TokenKind::OROR) { return 1; }
-    if (k == lx::TokenKind::STAR) { return 6; }
-    if (k == lx::TokenKind::SLASH) { return 6; }
-    if (k == lx::TokenKind::PLUS) { return 5; }
-    if (k == lx::TokenKind::MINUS) { return 5; }
+    /* Shift (5) sits strictly below additive (6) and strictly above relational
+     * (4), matching C precedence (`*` > `+` > `>>` > `<`). Multiplicative was
+     * raised to 7 to keep additive/shift/relational distinct. */
+    if (k == lx::TokenKind::STAR) { return 7; }
+    if (k == lx::TokenKind::SLASH) { return 7; }
+    if (k == lx::TokenKind::PLUS) { return 6; }
+    if (k == lx::TokenKind::MINUS) { return 6; }
+    if (k == lx::TokenKind::SHL) { return 5; }
+    if (k == lx::TokenKind::SHR) { return 5; }
     if (k == lx::TokenKind::LT) { return 4; }
     if (k == lx::TokenKind::LE) { return 4; }
     if (k == lx::TokenKind::GT) { return 4; }
@@ -304,6 +314,8 @@ ast::BinOp tok_binop(lx::TokenKind k) {
     if (k == lx::TokenKind::LE) { return ast::BinOp::OP_LE; }
     if (k == lx::TokenKind::GT) { return ast::BinOp::OP_GT; }
     if (k == lx::TokenKind::GE) { return ast::BinOp::OP_GE; }
+    if (k == lx::TokenKind::SHL) { return ast::BinOp::OP_SHL; }
+    if (k == lx::TokenKind::SHR) { return ast::BinOp::OP_SHR; }
     if (k == lx::TokenKind::EQEQ) { return ast::BinOp::OP_EQ; }
     if (k == lx::TokenKind::ANDAND) { return ast::BinOp::OP_AND; }
     if (k == lx::TokenKind::OROR) { return ast::BinOp::OP_OR; }
@@ -319,6 +331,21 @@ ast::Expr* parse_binary(Parser* p, i64 min_prec) {
         i64 prec = tok_prec(t.kind);
         if (prec == 0) { break; }
         if (prec < min_prec) { break; }
+        /* Compound shift assignment '<<=' / '>>=' lexes as SHL/SHR followed by
+         * EQUAL. Intercept here and reject with a clear message before the
+         * assignment layer ever sees it. */
+        if (t.kind == lx::TokenKind::SHL || t.kind == lx::TokenKind::SHR) {
+            lx::TokenKind nkind = lx::TokenKind::EOF;
+            if (p->pos + 1 < p->toks->length) { nkind = p->toks->data[p->pos + 1].kind; }
+            if (nkind == lx::TokenKind::EQUAL) {
+                if (t.kind == lx::TokenKind::SHL) {
+                    p_error(p, "compound shift assignment '<<=' is not supported yet (write x = x << e)", t);
+                } else {
+                    p_error(p, "compound shift assignment '>>=' is not supported yet (write x = x >> e)", t);
+                }
+                return 0;
+            }
+        }
         p_advance(p);
         ast::BinOp op = tok_binop(t.kind);
         ast::Expr* rhs = parse_binary(p, prec + 1);
@@ -797,6 +824,11 @@ ast::Program* parse_program(Parser* p) {
     u64 nenums = 0;
     while (p_check(p, lx::TokenKind::EOF) == 0) {
         u64 pos_before = p->pos;
+        /* Reset the recoverable-error flag each iteration: p_synchronize
+         * recovers a single bad declaration, but p->failed stayed set and made
+         * every subsequent parse_cfunc early-return (dropping all following
+         * top-level functions). Resetting here keeps a recovered error local. */
+        p->failed = 0;
         if (p_kw(p, "struct") != 0) {
             ast::StructDef* sd = parse_struct(p);
             if (sd != 0) {

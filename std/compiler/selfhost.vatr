@@ -121,7 +121,7 @@ enum TokenKind {
     IDENT, NUMBER, KEYWORD, STRING,
     LPAREN, RPAREN, LBRACE, RBRACE,
     PLUS, MINUS, STAR, SLASH, SEMI, EQUAL,
-    EQEQ, NEQ, LT, LE, GT, GE,
+    EQEQ, NEQ, LT, LE, GT, GE, SHL, SHR,
     COMMA, AMP, ARROW, LBRACKET, RBRACKET, DOT, COLON, SCOPE,
     ANDAND, OROR, EOF
 }
@@ -461,12 +461,28 @@ void lex(byte* src, u64 len, Arena* a, VecToken* toks) {
                                     pos = pos + 2;
                                 } else {
                                     if (c == '<') {
-                                        vt_push(toks, make_token(TokenKind::LT, "<", line));
-                                        pos = pos + 1;
+                                        
+
+
+                                        if (n == '<') {
+                                            vt_push(toks, make_token(TokenKind::SHL, "<<", line));
+                                            pos = pos + 2;
+                                        } else {
+                                            vt_push(toks, make_token(TokenKind::LT, "<", line));
+                                            pos = pos + 1;
+                                        }
                                     } else {
                                         if (c == '>') {
-                                            vt_push(toks, make_token(TokenKind::GT, ">", line));
-                                            pos = pos + 1;
+                                            
+
+
+                                            if (n == '>') {
+                                                vt_push(toks, make_token(TokenKind::SHR, ">>", line));
+                                                pos = pos + 2;
+                                            } else {
+                                                vt_push(toks, make_token(TokenKind::GT, ">", line));
+                                                pos = pos + 1;
+                                            }
                                         } else {
                                             if (c == '!') {
                                                 
@@ -515,7 +531,7 @@ void lex(byte* src, u64 len, Arena* a, VecToken* toks) {
 enum BinOp {
     OP_ADD, OP_SUB, OP_MUL, OP_DIV,
     OP_EQ, OP_NE, OP_LT, OP_LE, OP_GT, OP_GE,
-    OP_AND, OP_OR
+    OP_AND, OP_OR, OP_SHL, OP_SHR
 }
 
 
@@ -1004,17 +1020,22 @@ i64 parse_int(byte* s) {
 }
 
 
+
 i64 prec_of(BinOp op) {
-    if (op == BinOp::OP_MUL) { return 4; }
-    if (op == BinOp::OP_DIV) { return 4; }
-    if (op == BinOp::OP_ADD) { return 3; }
-    if (op == BinOp::OP_SUB) { return 3; }
-    if (op == BinOp::OP_LT) { return 2; }
-    if (op == BinOp::OP_LE) { return 2; }
-    if (op == BinOp::OP_GT) { return 2; }
-    if (op == BinOp::OP_GE) { return 2; }
-    if (op == BinOp::OP_EQ) { return 1; }
-    if (op == BinOp::OP_NE) { return 1; }
+    if (op == BinOp::OP_OR) { return 1; }
+    if (op == BinOp::OP_AND) { return 2; }
+    if (op == BinOp::OP_EQ) { return 3; }
+    if (op == BinOp::OP_NE) { return 3; }
+    if (op == BinOp::OP_LT) { return 4; }
+    if (op == BinOp::OP_LE) { return 4; }
+    if (op == BinOp::OP_GT) { return 4; }
+    if (op == BinOp::OP_GE) { return 4; }
+    if (op == BinOp::OP_SHL) { return 5; }
+    if (op == BinOp::OP_SHR) { return 5; }
+    if (op == BinOp::OP_ADD) { return 6; }
+    if (op == BinOp::OP_SUB) { return 6; }
+    if (op == BinOp::OP_MUL) { return 7; }
+    if (op == BinOp::OP_DIV) { return 7; }
     return 0;
 }
 
@@ -1153,10 +1174,15 @@ Expr* parse_primary(Parser* p) {
 i64 tok_prec(TokenKind k) {
     if (k == TokenKind::ANDAND) { return 1; }
     if (k == TokenKind::OROR) { return 1; }
-    if (k == TokenKind::STAR) { return 6; }
-    if (k == TokenKind::SLASH) { return 6; }
-    if (k == TokenKind::PLUS) { return 5; }
-    if (k == TokenKind::MINUS) { return 5; }
+    
+
+
+    if (k == TokenKind::STAR) { return 7; }
+    if (k == TokenKind::SLASH) { return 7; }
+    if (k == TokenKind::PLUS) { return 6; }
+    if (k == TokenKind::MINUS) { return 6; }
+    if (k == TokenKind::SHL) { return 5; }
+    if (k == TokenKind::SHR) { return 5; }
     if (k == TokenKind::LT) { return 4; }
     if (k == TokenKind::LE) { return 4; }
     if (k == TokenKind::GT) { return 4; }
@@ -1176,6 +1202,8 @@ BinOp tok_binop(TokenKind k) {
     if (k == TokenKind::LE) { return BinOp::OP_LE; }
     if (k == TokenKind::GT) { return BinOp::OP_GT; }
     if (k == TokenKind::GE) { return BinOp::OP_GE; }
+    if (k == TokenKind::SHL) { return BinOp::OP_SHL; }
+    if (k == TokenKind::SHR) { return BinOp::OP_SHR; }
     if (k == TokenKind::EQEQ) { return BinOp::OP_EQ; }
     if (k == TokenKind::ANDAND) { return BinOp::OP_AND; }
     if (k == TokenKind::OROR) { return BinOp::OP_OR; }
@@ -1191,6 +1219,21 @@ Expr* parse_binary(Parser* p, i64 min_prec) {
         i64 prec = tok_prec(t.kind);
         if (prec == 0) { break; }
         if (prec < min_prec) { break; }
+        
+
+
+        if (t.kind == TokenKind::SHL || t.kind == TokenKind::SHR) {
+            TokenKind nkind = TokenKind::EOF;
+            if (p->pos + 1 < p->toks->length) { nkind = p->toks->data[p->pos + 1].kind; }
+            if (nkind == TokenKind::EQUAL) {
+                if (t.kind == TokenKind::SHL) {
+                    p_error(p, "compound shift assignment '<<=' is not supported yet (write x = x << e)", t);
+                } else {
+                    p_error(p, "compound shift assignment '>>=' is not supported yet (write x = x >> e)", t);
+                }
+                return 0;
+            }
+        }
         p_advance(p);
         BinOp op = tok_binop(t.kind);
         Expr* rhs = parse_binary(p, prec + 1);
@@ -1669,6 +1712,11 @@ Program* parse_program(Parser* p) {
     u64 nenums = 0;
     while (p_check(p, TokenKind::EOF) == 0) {
         u64 pos_before = p->pos;
+        
+
+
+
+        p->failed = 0;
         if (p_kw(p, "struct") != 0) {
             StructDef* sd = parse_struct(p);
             if (sd != 0) {
@@ -1812,6 +1860,8 @@ u8 op_ilt()      { return 0x13; }
 u8 op_ile()      { return 0x14; }
 u8 op_igt()      { return 0x15; }
 u8 op_ige()      { return 0x16; }
+u8 op_shl()      { return 0x30; }   
+u8 op_shr()      { return 0x31; }   
 u8 op_jmp()      { return 0x23; }
 u8 op_jz()       { return 0x24; }
 u8 op_jnz()      { return 0x25; }
@@ -2235,6 +2285,8 @@ u8 binop_opcode(BinOp op) {
     if (op == BinOp::OP_LT) { return op_ilt(); }
     if (op == BinOp::OP_LE) { return op_ile(); }
     if (op == BinOp::OP_GT) { return op_igt(); }
+    if (op == BinOp::OP_SHL) { return op_shl(); }
+    if (op == BinOp::OP_SHR) { return op_shr(); }
     return op_ige();
 }
 
@@ -3459,11 +3511,25 @@ void emit_c_expr(CEmitCtx* cx, Out* o, Expr* e) {
                 else { out_str(o, "("); emit_c_expr(cx, o, rhs); out_str(o, ").tag"); }
                 }
             } else {
+            if (op == BinOp::OP_SHL || op == BinOp::OP_SHR) {
+                
+
+
+
+
+                out_str(o, "(");
+                emit_c_expr(cx, o, lhs);
+                if (op == BinOp::OP_SHL) { out_str(o, " << ("); }
+                else { out_str(o, " >> ("); }
+                emit_c_expr(cx, o, rhs);
+                out_str(o, " & 63))");
+            } else {
                 out_str(o, "(");
                 emit_c_expr(cx, o, lhs);
                 out_binsym(o, op);
                 emit_c_expr(cx, o, rhs);
                 out_str(o, ")");
+            }
             }
         }
         Expr::Call(name, args, nargs) => {
@@ -3995,6 +4061,22 @@ i32 main() {
     
     Parser* parser = parser_new(&a, &toks);
     Program* prog = parse_program(parser);
+
+    
+
+
+    if (parser->failed != 0) {
+        __vatr_print("vatc: parse error: ");
+        __vatr_print(parser->err);
+        __vatr_print(" (near '");
+        __vatr_print(parser->err_found);
+        __vatr_print("')");
+        __vatr_print("\n");
+        arena_free(&a);
+        free(src);
+        free(toks.data);
+        return 1;
+    }
 
     
 
