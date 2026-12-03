@@ -164,6 +164,12 @@ void out_ctype_base(CEmitCtx* cx, Out* o, byte* ty, u64 n) {
     if (n == 2 && ty[0] == 'u' && ty[1] == '8') { out_str(o, "uint8_t"); return; }
     if (n == 3 && ty[0] == 'i' && ty[1] == '3' && ty[2] == '2') { out_str(o, "int32_t"); return; }
     if (n == 4 && ty[0] == 'v' && ty[1] == 'o' && ty[2] == 'i' && ty[3] == 'd') { out_str(o, "void"); return; }
+    /* C built-in types used directly in C-style selfhost code (e.g.
+     * `int rc = system(...)`). Emit the bare name -- prepending `struct`
+     * would produce the invalid `struct int`, tripping gcc's "two or more
+     * data types" / "expected '{' before 'int'". */
+    if (n == 3 && ty[0] == 'i' && ty[1] == 'n' && ty[2] == 't') { out_str(o, "int"); return; }
+    if (n == 5 && ty[0] == 's' && ty[1] == 'h' && ty[2] == 'o' && ty[3] == 'r' && ty[4] == 't') { out_str(o, "short"); return; }
     /* A payload-less enum lowers to a plain C enum: emit the bare name. A
      * payload enum (or struct) needs the 'struct' keyword. */
     if (cx != 0 && cectx_is_simple(cx, ty) != 0) {
@@ -553,6 +559,12 @@ void emit_c_stmt(CEmitCtx* cx, Out* o, ast::Stmt* s, u64 ind) {
                      * nested ifs -- a wildcard arm (`_`) has vr == 0. */
                     if (vr == 0) { break; }
                     if (b >= vr->npayloads) { break; }
+                    /* A binding named `_` is a discard placeholder (e.g.
+                     * `EnumConstruct(en, vn, _, _)`): extract nothing and emit
+                     * no declaration. Emitting one would declare `_` several
+                     * times with different types, tripping gcc's "conflicting
+                     * types for '_'". The body never references `_`. */
+                    if (streq_eq(arm->bindings[b], "_") != 0) { b = b + 1; continue; }
                     out_str(o, "        ");
                     out_ctype(cx, o, vr->payload_tys[b]);
                     out_str(o, " ");

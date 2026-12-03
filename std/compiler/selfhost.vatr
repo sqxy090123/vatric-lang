@@ -3344,6 +3344,12 @@ void out_ctype_base(CEmitCtx* cx, Out* o, byte* ty, u64 n) {
     if (n == 4 && ty[0] == 'v' && ty[1] == 'o' && ty[2] == 'i' && ty[3] == 'd') { out_str(o, "void"); return; }
     
 
+
+
+    if (n == 3 && ty[0] == 'i' && ty[1] == 'n' && ty[2] == 't') { out_str(o, "int"); return; }
+    if (n == 5 && ty[0] == 's' && ty[1] == 'h' && ty[2] == 'o' && ty[3] == 'r' && ty[4] == 't') { out_str(o, "short"); return; }
+    
+
     if (cx != 0 && cectx_is_simple(cx, ty) != 0) {
         u64 i = 0;
         while (i < n) { out_ch(o, ty[i]); i = i + 1; }
@@ -3731,6 +3737,12 @@ void emit_c_stmt(CEmitCtx* cx, Out* o, Stmt* s, u64 ind) {
 
                     if (vr == 0) { break; }
                     if (b >= vr->npayloads) { break; }
+                    
+
+
+
+
+                    if (streq_eq(arm->bindings[b], "_") != 0) { b = b + 1; continue; }
                     out_str(o, "        ");
                     out_ctype(cx, o, vr->payload_tys[b]);
                     out_str(o, " ");
