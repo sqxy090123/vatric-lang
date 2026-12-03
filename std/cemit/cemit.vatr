@@ -144,12 +144,15 @@ u8 digit_char_i(i64 d) {
 void out_ctype(CEmitCtx* cx, Out* o, byte* ty) {
     u64 n = 0;
     while (ty[n] != 0) { n = n + 1; }
-    if (n > 0 && ty[n - 1] == '*') {
-        out_ctype_base(cx, o, ty, n - 1);
-        out_ch(o, '*');
-        return;
-    }
-    out_ctype_base(cx, o, ty, n);
+    /* Strip ALL trailing '*'s so out_ctype_base sees the bare base type name
+     * (it matches primitives like i64 only without stars), then re-append the
+     * pointer levels. */
+    u64 stars = 0;
+    while (n > stars && ty[n - 1 - stars] == '*') { stars = stars + 1; }
+    u64 base_len = n - stars;
+    out_ctype_base(cx, o, ty, base_len);
+    u64 k = 0;
+    while (k < stars) { out_ch(o, '*'); k = k + 1; }
 }
 
 /* Emit the C type for a non-pointer type name of length n. */
@@ -521,7 +524,11 @@ void emit_c_stmt(CEmitCtx* cx, Out* o, ast::Stmt* s, u64 ind) {
                 out_str(o, ": {\n");
                 /* extract payloads into the arm's bindings */
                 u64 b = 0;
-                while (b < arm->nbindings && vr != 0 && b < vr->npayloads) {
+                while (b < arm->nbindings) {
+                    /* Vatric's `&&` does not short-circuit, so guard `vr` with
+                     * nested ifs -- a wildcard arm (`_`) has vr == 0. */
+                    if (vr == 0) { break; }
+                    if (b >= vr->npayloads) { break; }
                     out_str(o, "        ");
                     out_ctype(cx, o, vr->payload_tys[b]);
                     out_str(o, " ");
@@ -604,6 +611,33 @@ void emit_c_program(Out* o, ast::Program* prog) {
             f = f + 1;
         }
         out_str(o, "};\n");
+        i = i + 1;
+    }
+    out_str(o, "\n");
+    /* Forward declarations: C needs a prototype before a call site. The parser
+     * functions are mutually recursive (parse_expr <-> parse_binary <->
+     * parse_primary) and reference helper caps defined later, so emit every
+     * function signature first. */
+    i = 0;
+    while (i < prog->nfuncs) {
+        ast::FuncDecl* fd = prog->funcs[i];
+        if (streq_eq(fd->name, "main") != 0) {
+            out_str(o, "int main(void);\n");
+        } else {
+            out_ctype(&cx, o, fd->ret);
+            out_str(o, " ");
+            out_str(o, fd->name);
+            out_str(o, "(");
+            u64 pi = 0;
+            while (pi < fd->nparams) {
+                if (pi > 0) { out_str(o, ", "); }
+                out_ctype(&cx, o, fd->params[pi].ty);
+                out_str(o, " ");
+                out_str(o, fd->params[pi].name);
+                pi = pi + 1;
+            }
+            out_str(o, ");\n");
+        }
         i = i + 1;
     }
     out_str(o, "\n");

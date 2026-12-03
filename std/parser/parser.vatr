@@ -465,6 +465,7 @@ ast::Stmt* parse_stmt(Parser* p) {
         if (p->pos + 1 < p->toks->length) { n = p->toks->data[p->pos + 1].kind; }
         if (n == lx::TokenKind::ARROW || n == lx::TokenKind::DOT) {
             ast::Expr* base = parse_primary(p); /* parses `base->field` / `base.field` */
+            if (p->failed != 0 || base == 0) { return 0; }
             if (p->failed != 0) { return 0; }
             p_expect(p, lx::TokenKind::EQUAL, "expected '=' in member assignment");
             ast::Expr* value = parse_expr(p);
@@ -533,9 +534,11 @@ ast::Stmt* parse_stmt(Parser* p) {
         lx::TokenKind k1 = lx::TokenKind::EOF;
         lx::TokenKind k2 = lx::TokenKind::EOF;
         lx::TokenKind k3 = lx::TokenKind::EOF;
+        lx::TokenKind k4 = lx::TokenKind::EOF;
         if (p->pos + 1 < p->toks->length) { k1 = p->toks->data[p->pos + 1].kind; }
         if (p->pos + 2 < p->toks->length) { k2 = p->toks->data[p->pos + 2].kind; }
         if (p->pos + 3 < p->toks->length) { k3 = p->toks->data[p->pos + 3].kind; }
+        if (p->pos + 4 < p->toks->length) { k4 = p->toks->data[p->pos + 4].kind; }
         u8 is_typed_decl = 0;
         u8 has_init = 0;
         if (k1 == lx::TokenKind::IDENT && k2 == lx::TokenKind::EQUAL) {
@@ -543,6 +546,15 @@ ast::Stmt* parse_stmt(Parser* p) {
         }
         if (k1 == lx::TokenKind::STAR && k2 == lx::TokenKind::IDENT &&
             k3 == lx::TokenKind::EQUAL) { is_typed_decl = 1; has_init = 1; }
+        /* double-star form: `Type** name = ...` or `Type** name;` */
+        if (k1 == lx::TokenKind::STAR && k2 == lx::TokenKind::STAR &&
+            k3 == lx::TokenKind::IDENT && k4 == lx::TokenKind::EQUAL) {
+            is_typed_decl = 1; has_init = 1;
+        }
+        if (k1 == lx::TokenKind::STAR && k2 == lx::TokenKind::STAR &&
+            k3 == lx::TokenKind::IDENT && k4 == lx::TokenKind::SEMI) {
+            is_typed_decl = 1; has_init = 0;
+        }
         /* no-initializer form: `Type name;` or `Type* name;` */
         if (k1 == lx::TokenKind::IDENT && k2 == lx::TokenKind::SEMI) { is_typed_decl = 1; has_init = 0; }
         if (k1 == lx::TokenKind::STAR && k2 == lx::TokenKind::IDENT &&
@@ -551,6 +563,7 @@ ast::Stmt* parse_stmt(Parser* p) {
             lx::Token ty = p_advance(p); /* type IDENT */
             u8 ty_ptr = 0;
             if (p_check(p, lx::TokenKind::STAR) != 0) { p_advance(p); ty_ptr = 1; }
+            if (p_check(p, lx::TokenKind::STAR) != 0) { p_advance(p); ty_ptr = 2; }
             lx::Token name = p_expect(p, lx::TokenKind::IDENT, "expected variable name");
             ast::Expr* init = 0;
             if (has_init != 0) {
@@ -580,7 +593,7 @@ ast::Stmt* parse_stmt(Parser* p) {
 
     /* expression statement, or an index store `expr[index] = value;` */
     ast::Expr* e = parse_expr(p);
-    if (p->failed != 0) { return 0; }
+    if (p->failed != 0 || e == 0) { return 0; }
     if (p_check(p, lx::TokenKind::EQUAL) != 0) {
         /* only `base[index] = value` is supported as a general store here */
         p_advance(p); /* '=' */
@@ -688,6 +701,7 @@ ast::FuncDecl* parse_cfunc(Parser* p) {
     p_advance(p); /* return-type IDENT */
     u8 ret_ptr = 0;
     if (p_check(p, lx::TokenKind::STAR) != 0) { p_advance(p); ret_ptr = 1; }
+    if (p_check(p, lx::TokenKind::STAR) != 0) { p_advance(p); ret_ptr = 2; }
     lx::Token name = p_expect(p, lx::TokenKind::IDENT, "expected function name");
     if (p->failed != 0) { return 0; }
     byte* ret_ty = ast::make_type_name(p->a, ret.value, ret_ptr);
@@ -814,14 +828,22 @@ ast::Program* parse_program(Parser* p) {
                 lx::TokenKind k1 = lx::TokenKind::EOF;
                 lx::TokenKind k2 = lx::TokenKind::EOF;
                 lx::TokenKind k3 = lx::TokenKind::EOF;
+                lx::TokenKind k4 = lx::TokenKind::EOF;
                 if (p->pos + 1 < p->toks->length) { k1 = p->toks->data[p->pos + 1].kind; }
                 if (p->pos + 2 < p->toks->length) { k2 = p->toks->data[p->pos + 2].kind; }
                 if (p->pos + 3 < p->toks->length) { k3 = p->toks->data[p->pos + 3].kind; }
+                if (p->pos + 4 < p->toks->length) { k4 = p->toks->data[p->pos + 4].kind; }
                 u8 is_cfunc = 0;
                 if (k0 == lx::TokenKind::IDENT && k1 == lx::TokenKind::IDENT &&
                     k2 == lx::TokenKind::LPAREN) { is_cfunc = 1; }
                 if (k0 == lx::TokenKind::IDENT && k1 == lx::TokenKind::STAR &&
                     k2 == lx::TokenKind::IDENT && k3 == lx::TokenKind::LPAREN) {
+                    is_cfunc = 1;
+                }
+                /* double-pointer return: `Type** name ( params ) { ... }` */
+                if (k0 == lx::TokenKind::IDENT && k1 == lx::TokenKind::STAR &&
+                    k2 == lx::TokenKind::STAR && k3 == lx::TokenKind::IDENT &&
+                    k4 == lx::TokenKind::LPAREN) {
                     is_cfunc = 1;
                 }
                 if (is_cfunc != 0) {

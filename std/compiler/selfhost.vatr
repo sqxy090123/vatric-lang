@@ -735,11 +735,13 @@ byte* make_type_name(Arena* a, byte* ident, u8 is_ptr) {
     u64 n = 0;
     while (ident[n] != 0) { n = n + 1; }
     u64 total = n + 1;
-    if (is_ptr != 0) { total = n + 2; }
+    if (is_ptr == 1) { total = n + 2; }
+    if (is_ptr == 2) { total = n + 3; }
     byte* s = arena_alloc(a, total);
     u64 i = 0;
     while (i < n) { s[i] = ident[i]; i = i + 1; }
-    if (is_ptr != 0) { s[i] = '*'; i = i + 1; }
+    u8 k = 0;
+    while (k < is_ptr) { s[i] = '*'; i = i + 1; k = k + 1; }
     s[i] = 0;
     return s;
 }
@@ -1335,6 +1337,7 @@ Stmt* parse_stmt(Parser* p) {
         if (p->pos + 1 < p->toks->length) { n = p->toks->data[p->pos + 1].kind; }
         if (n == TokenKind::ARROW || n == TokenKind::DOT) {
             Expr* base = parse_primary(p); 
+            if (p->failed != 0 || base == 0) { return 0; }
             if (p->failed != 0) { return 0; }
             p_expect(p, TokenKind::EQUAL, "expected '=' in member assignment");
             Expr* value = parse_expr(p);
@@ -1403,9 +1406,11 @@ Stmt* parse_stmt(Parser* p) {
         TokenKind k1 = TokenKind::EOF;
         TokenKind k2 = TokenKind::EOF;
         TokenKind k3 = TokenKind::EOF;
+        TokenKind k4 = TokenKind::EOF;
         if (p->pos + 1 < p->toks->length) { k1 = p->toks->data[p->pos + 1].kind; }
         if (p->pos + 2 < p->toks->length) { k2 = p->toks->data[p->pos + 2].kind; }
         if (p->pos + 3 < p->toks->length) { k3 = p->toks->data[p->pos + 3].kind; }
+        if (p->pos + 4 < p->toks->length) { k4 = p->toks->data[p->pos + 4].kind; }
         u8 is_typed_decl = 0;
         u8 has_init = 0;
         if (k1 == TokenKind::IDENT && k2 == TokenKind::EQUAL) {
@@ -1414,6 +1419,15 @@ Stmt* parse_stmt(Parser* p) {
         if (k1 == TokenKind::STAR && k2 == TokenKind::IDENT &&
             k3 == TokenKind::EQUAL) { is_typed_decl = 1; has_init = 1; }
         
+        if (k1 == TokenKind::STAR && k2 == TokenKind::STAR &&
+            k3 == TokenKind::IDENT && k4 == TokenKind::EQUAL) {
+            is_typed_decl = 1; has_init = 1;
+        }
+        if (k1 == TokenKind::STAR && k2 == TokenKind::STAR &&
+            k3 == TokenKind::IDENT && k4 == TokenKind::SEMI) {
+            is_typed_decl = 1; has_init = 0;
+        }
+        
         if (k1 == TokenKind::IDENT && k2 == TokenKind::SEMI) { is_typed_decl = 1; has_init = 0; }
         if (k1 == TokenKind::STAR && k2 == TokenKind::IDENT &&
             k3 == TokenKind::SEMI) { is_typed_decl = 1; has_init = 0; }
@@ -1421,6 +1435,7 @@ Stmt* parse_stmt(Parser* p) {
             Token ty = p_advance(p); 
             u8 ty_ptr = 0;
             if (p_check(p, TokenKind::STAR) != 0) { p_advance(p); ty_ptr = 1; }
+            if (p_check(p, TokenKind::STAR) != 0) { p_advance(p); ty_ptr = 2; }
             Token name = p_expect(p, TokenKind::IDENT, "expected variable name");
             Expr* init = 0;
             if (has_init != 0) {
@@ -1450,7 +1465,7 @@ Stmt* parse_stmt(Parser* p) {
 
     
     Expr* e = parse_expr(p);
-    if (p->failed != 0) { return 0; }
+    if (p->failed != 0 || e == 0) { return 0; }
     if (p_check(p, TokenKind::EQUAL) != 0) {
         
         p_advance(p); 
@@ -1558,6 +1573,7 @@ FuncDecl* parse_cfunc(Parser* p) {
     p_advance(p); 
     u8 ret_ptr = 0;
     if (p_check(p, TokenKind::STAR) != 0) { p_advance(p); ret_ptr = 1; }
+    if (p_check(p, TokenKind::STAR) != 0) { p_advance(p); ret_ptr = 2; }
     Token name = p_expect(p, TokenKind::IDENT, "expected function name");
     if (p->failed != 0) { return 0; }
     byte* ret_ty = make_type_name(p->a, ret.value, ret_ptr);
@@ -1684,14 +1700,22 @@ Program* parse_program(Parser* p) {
                 TokenKind k1 = TokenKind::EOF;
                 TokenKind k2 = TokenKind::EOF;
                 TokenKind k3 = TokenKind::EOF;
+                TokenKind k4 = TokenKind::EOF;
                 if (p->pos + 1 < p->toks->length) { k1 = p->toks->data[p->pos + 1].kind; }
                 if (p->pos + 2 < p->toks->length) { k2 = p->toks->data[p->pos + 2].kind; }
                 if (p->pos + 3 < p->toks->length) { k3 = p->toks->data[p->pos + 3].kind; }
+                if (p->pos + 4 < p->toks->length) { k4 = p->toks->data[p->pos + 4].kind; }
                 u8 is_cfunc = 0;
                 if (k0 == TokenKind::IDENT && k1 == TokenKind::IDENT &&
                     k2 == TokenKind::LPAREN) { is_cfunc = 1; }
                 if (k0 == TokenKind::IDENT && k1 == TokenKind::STAR &&
                     k2 == TokenKind::IDENT && k3 == TokenKind::LPAREN) {
+                    is_cfunc = 1;
+                }
+                
+                if (k0 == TokenKind::IDENT && k1 == TokenKind::STAR &&
+                    k2 == TokenKind::STAR && k3 == TokenKind::IDENT &&
+                    k4 == TokenKind::LPAREN) {
                     is_cfunc = 1;
                 }
                 if (is_cfunc != 0) {
@@ -3243,12 +3267,15 @@ u8 digit_char_i(i64 d) {
 void out_ctype(CEmitCtx* cx, Out* o, byte* ty) {
     u64 n = 0;
     while (ty[n] != 0) { n = n + 1; }
-    if (n > 0 && ty[n - 1] == '*') {
-        out_ctype_base(cx, o, ty, n - 1);
-        out_ch(o, '*');
-        return;
-    }
-    out_ctype_base(cx, o, ty, n);
+    
+
+
+    u64 stars = 0;
+    while (n > stars && ty[n - 1 - stars] == '*') { stars = stars + 1; }
+    u64 base_len = n - stars;
+    out_ctype_base(cx, o, ty, base_len);
+    u64 k = 0;
+    while (k < stars) { out_ch(o, '*'); k = k + 1; }
 }
 
 
@@ -3620,7 +3647,11 @@ void emit_c_stmt(CEmitCtx* cx, Out* o, Stmt* s, u64 ind) {
                 out_str(o, ": {\n");
                 
                 u64 b = 0;
-                while (b < arm->nbindings && vr != 0 && b < vr->npayloads) {
+                while (b < arm->nbindings) {
+                    
+
+                    if (vr == 0) { break; }
+                    if (b >= vr->npayloads) { break; }
                     out_str(o, "        ");
                     out_ctype(cx, o, vr->payload_tys[b]);
                     out_str(o, " ");
@@ -3703,6 +3734,33 @@ void emit_c_program(Out* o, Program* prog) {
             f = f + 1;
         }
         out_str(o, "};\n");
+        i = i + 1;
+    }
+    out_str(o, "\n");
+    
+
+
+
+    i = 0;
+    while (i < prog->nfuncs) {
+        FuncDecl* fd = prog->funcs[i];
+        if (streq_eq(fd->name, "main") != 0) {
+            out_str(o, "int main(void);\n");
+        } else {
+            out_ctype(&cx, o, fd->ret);
+            out_str(o, " ");
+            out_str(o, fd->name);
+            out_str(o, "(");
+            u64 pi = 0;
+            while (pi < fd->nparams) {
+                if (pi > 0) { out_str(o, ", "); }
+                out_ctype(&cx, o, fd->params[pi].ty);
+                out_str(o, " ");
+                out_str(o, fd->params[pi].name);
+                pi = pi + 1;
+            }
+            out_str(o, ");\n");
+        }
         i = i + 1;
     }
     out_str(o, "\n");
