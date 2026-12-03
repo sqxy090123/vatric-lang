@@ -1555,7 +1555,8 @@ FuncDecl* parse_func_tail(Parser* p, byte* name, byte* ret) {
         while (true) {
             Token ty = p_expect(p, TokenKind::IDENT, "expected parameter type");
             u8 ty_ptr = 0;
-            while (p_check(p, TokenKind::STAR) != 0) { p_advance(p); ty_ptr = 1; }
+            if (p_check(p, TokenKind::STAR) != 0) { p_advance(p); ty_ptr = 1; }
+            if (p_check(p, TokenKind::STAR) != 0) { p_advance(p); ty_ptr = 2; }
             Token pn = p_expect(p, TokenKind::IDENT, "expected parameter name");
             if (p->failed != 0) { return 0; }
             params[nparams].name = pn.value;
@@ -1639,7 +1640,8 @@ StructDef* parse_struct(Parser* p) {
         
         Token fty = p_expect(p, TokenKind::IDENT, "expected field type");
         u8 fty_ptr = 0;
-        while (p_check(p, TokenKind::STAR) != 0) { p_advance(p); fty_ptr = 1; }
+        if (p_check(p, TokenKind::STAR) != 0) { p_advance(p); fty_ptr = 1; }
+        if (p_check(p, TokenKind::STAR) != 0) { p_advance(p); fty_ptr = 2; }
         Token fname = p_expect(p, TokenKind::IDENT, "expected field name");
         p_expect(p, TokenKind::SEMI, "expected ';' after field");
         if (p->failed != 0) { return 0; }
@@ -1674,7 +1676,8 @@ EnumDef* parse_enum(Parser* p) {
             while (p_check(p, TokenKind::RPAREN) == 0) {
                 Token pty = p_expect(p, TokenKind::IDENT, "expected payload type");
                 u8 pty_ptr = 0;
-                while (p_check(p, TokenKind::STAR) != 0) { p_advance(p); pty_ptr = 1; }
+                if (p_check(p, TokenKind::STAR) != 0) { p_advance(p); pty_ptr = 1; }
+                if (p_check(p, TokenKind::STAR) != 0) { p_advance(p); pty_ptr = 2; }
                 if (np < call_arg_cap()) {
                     ptys[np] = make_type_name(p->a, pty.value, pty_ptr);
                     np = np + 1;

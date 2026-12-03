@@ -667,7 +667,8 @@ ast::FuncDecl* parse_func_tail(Parser* p, byte* name, byte* ret) {
         while (true) {
             lx::Token ty = p_expect(p, lx::TokenKind::IDENT, "expected parameter type");
             u8 ty_ptr = 0;
-            while (p_check(p, lx::TokenKind::STAR) != 0) { p_advance(p); ty_ptr = 1; }
+            if (p_check(p, lx::TokenKind::STAR) != 0) { p_advance(p); ty_ptr = 1; }
+            if (p_check(p, lx::TokenKind::STAR) != 0) { p_advance(p); ty_ptr = 2; }
             lx::Token pn = p_expect(p, lx::TokenKind::IDENT, "expected parameter name");
             if (p->failed != 0) { return 0; }
             params[nparams].name = pn.value;
@@ -751,7 +752,8 @@ ast::StructDef* parse_struct(Parser* p) {
         /* type: IDENT optionally followed by '*'s (pointer type; MatchArm** etc.) */
         lx::Token fty = p_expect(p, lx::TokenKind::IDENT, "expected field type");
         u8 fty_ptr = 0;
-        while (p_check(p, lx::TokenKind::STAR) != 0) { p_advance(p); fty_ptr = 1; }
+        if (p_check(p, lx::TokenKind::STAR) != 0) { p_advance(p); fty_ptr = 1; }
+        if (p_check(p, lx::TokenKind::STAR) != 0) { p_advance(p); fty_ptr = 2; }
         lx::Token fname = p_expect(p, lx::TokenKind::IDENT, "expected field name");
         p_expect(p, lx::TokenKind::SEMI, "expected ';' after field");
         if (p->failed != 0) { return 0; }
@@ -786,7 +788,8 @@ ast::EnumDef* parse_enum(Parser* p) {
             while (p_check(p, lx::TokenKind::RPAREN) == 0) {
                 lx::Token pty = p_expect(p, lx::TokenKind::IDENT, "expected payload type");
                 u8 pty_ptr = 0;
-                while (p_check(p, lx::TokenKind::STAR) != 0) { p_advance(p); pty_ptr = 1; }
+                if (p_check(p, lx::TokenKind::STAR) != 0) { p_advance(p); pty_ptr = 1; }
+                if (p_check(p, lx::TokenKind::STAR) != 0) { p_advance(p); pty_ptr = 2; }
                 if (np < call_arg_cap()) {
                     ptys[np] = ast::make_type_name(p->a, pty.value, pty_ptr);
                     np = np + 1;
