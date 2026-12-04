@@ -3976,6 +3976,28 @@ void emit_c_func(CEmitCtx* cx, Out* o, FuncDecl* fd) {
 void emit_c_program(Out* o, Program* prog) {
     out_str(o, "#include <stdint.h>\n");
     out_str(o, "#include <stdlib.h>\n\n");
+    
+
+
+
+
+    out_str(o, "extern void* fopen(const char*, const char*);\n");
+    out_str(o, "extern int fclose(void*);\n");
+    out_str(o, "extern unsigned long fread(void*, unsigned long, unsigned long, void*);\n");
+    out_str(o, "extern unsigned long fwrite(const void*, unsigned long, unsigned long, void*);\n");
+    out_str(o, "extern char* getenv(const char*);\n");
+    
+
+
+    out_str(o, "extern long write(int, const void*, unsigned long);\n\n");
+    
+
+    out_str(o, "void __vatr_print(const char* s) {\n");
+    out_str(o, "    if (s == 0) { return; }\n");
+    out_str(o, "    unsigned long n = 0;\n");
+    out_str(o, "    while (s[n] != 0) { n = n + 1; }\n");
+    out_str(o, "    if (n > 0) { write(1, s, n); }\n");
+    out_str(o, "}\n\n");
     CEmitCtx cx;
     cx.enums = prog->enums;
     cx.nenums = prog->nenums;

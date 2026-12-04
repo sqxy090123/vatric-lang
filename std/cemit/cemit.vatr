@@ -707,6 +707,28 @@ void emit_c_func(CEmitCtx* cx, Out* o, ast::FuncDecl* fd) {
 void emit_c_program(Out* o, ast::Program* prog) {
     out_str(o, "#include <stdint.h>\n");
     out_str(o, "#include <stdlib.h>\n\n");
+    /* Vatric's libc surface (fopen/fread/fwrite/fclose/getenv) is declared as
+     * `extern` in Vatric source, but the C-Target never includes <stdio.h> --
+     * its `EOF` macro collides with Vatric's own `EOF` token kind. Without a
+     * declaration gcc assumes these return `int`, truncating FILE* pointers on
+     * 64-bit and segfaulting at the call site. Emit explicit prototypes. */
+    out_str(o, "extern void* fopen(const char*, const char*);\n");
+    out_str(o, "extern int fclose(void*);\n");
+    out_str(o, "extern unsigned long fread(void*, unsigned long, unsigned long, void*);\n");
+    out_str(o, "extern unsigned long fwrite(const void*, unsigned long, unsigned long, void*);\n");
+    out_str(o, "extern char* getenv(const char*);\n");
+    /* write(2) backs __vatr_print: <stdio.h> can't be included (its EOF macro
+     * collides with Vatric's EOF token kind), so stdout/fputs are unavailable.
+     * A raw write(1, ...) to fd 1 needs no header. */
+    out_str(o, "extern long write(int, const void*, unsigned long);\n\n");
+    /* The Vatric runtime's print primitive, provided inline so a compiled
+     * program is self-contained (no external libvatr needed to link). */
+    out_str(o, "void __vatr_print(const char* s) {\n");
+    out_str(o, "    if (s == 0) { return; }\n");
+    out_str(o, "    unsigned long n = 0;\n");
+    out_str(o, "    while (s[n] != 0) { n = n + 1; }\n");
+    out_str(o, "    if (n > 0) { write(1, s, n); }\n");
+    out_str(o, "}\n\n");
     CEmitCtx cx;
     cx.enums = prog->enums;
     cx.nenums = prog->nenums;
