@@ -68,6 +68,7 @@ struct StructDef {
     byte* name;
     FieldDef* fields;
     u64 nfields;
+    i64 alignment;
 }
 
 /* A function parameter: `type name`. */
@@ -247,7 +248,7 @@ Stmt* new_index_store(mem::Arena* a, Expr* base, Expr* index, Expr* value) {
 
 /* Struct-definition helpers. */
 u64 fielddef_sz() { return 16; }   /* FieldDef = byte* + byte* */
-u64 structdef_sz() { return 32; }  /* StructDef = byte* + FieldDef* + u64 */
+u64 structdef_sz() { return 40; }  /* StructDef = byte* + FieldDef* + u64 + u64(align) */
 
 FieldDef* new_field_array(mem::Arena* a, u64 cap) {
     return mem::arena_alloc(a, cap * fielddef_sz());
@@ -270,11 +271,12 @@ byte* make_type_name(mem::Arena* a, byte* ident, u8 is_ptr) {
     return s;
 }
 
-StructDef* new_struct_def(mem::Arena* a, byte* name, FieldDef* fields, u64 nfields) {
+StructDef* new_struct_def(mem::Arena* a, byte* name, FieldDef* fields, u64 nfields, i64 alignment) {
     StructDef* sd = mem::arena_alloc(a, structdef_sz());
     sd->name = name;
     sd->fields = fields;
     sd->nfields = nfields;
+    sd->alignment = alignment;
     return sd;
 }
 

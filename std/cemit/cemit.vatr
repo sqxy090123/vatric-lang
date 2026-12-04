@@ -795,7 +795,16 @@ void emit_c_program(Out* o, ast::Program* prog) {
     i = 0;
     while (i < prog->nstructs) {
         ast::StructDef* sd = prog->structs[i];
-        out_str(o, "struct ");
+        /* A struct with an explicit `layout(align=N)` gets a GCC/Clang aligned
+         * attribute so its fields land at the requested alignment. align==0
+         * means "default alignment" (no attribute). */
+        if (sd->alignment != 0) {
+            out_str(o, "struct __attribute__((aligned(");
+            out_i64(o, sd->alignment);
+            out_str(o, "))) ");
+        } else {
+            out_str(o, "struct ");
+        }
         out_str(o, sd->name);
         out_str(o, " {\n");
         u64 f = 0;

@@ -109,6 +109,24 @@ i64 streq(byte* a, byte* b) {
     return 1;
 }
 
+/* Contextual-keyword helpers for the `layout(align=N)` struct modifier.
+ * `layout` and `align` are deliberately NOT in is_keyword (so user code can
+ * still use them as variable names), but the struct parser needs to recognize
+ * them as modifiers. A token matches if its text equals the keyword AND it is
+ * an identifier OR a keyword -- the latter because during bootstrap the OLD
+ * compiler may lex `align` as kw_align. */
+u8 lex_tok_is_layout(Token t) {
+    if (t.kind != TokenKind::IDENT && t.kind != TokenKind::KEYWORD) { return 0; }
+    if (streq(t.value, "layout") != 0) { return 1; }
+    return 0;
+}
+
+u8 lex_tok_is_align(Token t) {
+    if (t.kind != TokenKind::IDENT && t.kind != TokenKind::KEYWORD) { return 0; }
+    if (streq(t.value, "align") != 0) { return 1; }
+    return 0;
+}
+
 /* Is `w` a Vatric keyword? */
 i64 is_keyword(byte* w) {
     if (streq(w, "public") != 0) { return 1; }

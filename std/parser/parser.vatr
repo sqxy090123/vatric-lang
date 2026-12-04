@@ -813,6 +813,28 @@ ast::StructDef* parse_struct(Parser* p) {
     if (p->failed != 0) { return 0; }
     p_advance(p); /* 'struct' */
     lx::Token name = p_expect(p, lx::TokenKind::IDENT, "expected struct name");
+    /* Optional `layout(align=N)` modifier. `layout` and `align` are CONTEXTUAL
+     * keywords: they are only meaningful here (right after the struct name /
+     * inside layout(...)); they are NOT in the global is_keyword table, so user
+     * code can still use `layout`/`align` as variable names elsewhere.
+     * NOTE: during bootstrap the OLD compiler may lex `align` as a KEYWORD
+     * (kw_align), so accept either IDENT or KEYWORD whose text is `align`. */
+    i64 salign = 0;
+    if (lx::lex_tok_is_layout(p_peek(p)) != 0) {
+        p_advance(p); /* 'layout' */
+        p_expect(p, lx::TokenKind::LPAREN, "expected '(' after 'layout'");
+        /* inside: `align = N` (more keys could be added later) */
+        if (lx::lex_tok_is_align(p_peek(p)) != 0) {
+            p_advance(p); /* 'align' */
+            p_expect(p, lx::TokenKind::EQUAL, "expected '=' after 'align'");
+            lx::Token av = p_expect(p, lx::TokenKind::NUMBER, "expected alignment value");
+            salign = parse_int(av.value);
+        } else {
+            p_error(p, "expected 'align' in layout(...)", p_peek(p));
+            return 0;
+        }
+        p_expect(p, lx::TokenKind::RPAREN, "expected ')' after layout(...)");
+    }
     p_expect(p, lx::TokenKind::LBRACE, "expected '{' to open struct body");
     if (p->failed != 0) { return 0; }
     ast::FieldDef* fields = ast::new_field_array(p->a, field_cap());
@@ -835,7 +857,7 @@ ast::StructDef* parse_struct(Parser* p) {
     }
     p_expect(p, lx::TokenKind::RBRACE, "expected '}' to close struct body");
     if (p->failed != 0) { return 0; }
-    return ast::new_struct_def(p->a, name.value, fields, nfields);
+    return ast::new_struct_def(p->a, name.value, fields, nfields, salign);
 }
 
 /* enum Name { Variant(ty, ...), ... } -- each variant has a name and an

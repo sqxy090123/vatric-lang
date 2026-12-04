@@ -214,6 +214,24 @@ i64 streq(byte* a, byte* b) {
 }
 
 
+
+
+
+
+
+u8 lex_tok_is_layout(Token t) {
+    if (t.kind != TokenKind::IDENT && t.kind != TokenKind::KEYWORD) { return 0; }
+    if (streq(t.value, "layout") != 0) { return 1; }
+    return 0;
+}
+
+u8 lex_tok_is_align(Token t) {
+    if (t.kind != TokenKind::IDENT && t.kind != TokenKind::KEYWORD) { return 0; }
+    if (streq(t.value, "align") != 0) { return 1; }
+    return 0;
+}
+
+
 i64 is_keyword(byte* w) {
     if (streq(w, "public") != 0) { return 1; }
     if (streq(w, "private") != 0) { return 1; }
@@ -610,6 +628,7 @@ struct StructDef {
     byte* name;
     FieldDef* fields;
     u64 nfields;
+    i64 alignment;
 }
 
 
@@ -789,7 +808,7 @@ Stmt* new_index_store(Arena* a, Expr* base, Expr* index, Expr* value) {
 
 
 u64 fielddef_sz() { return 16; }   
-u64 structdef_sz() { return 32; }  
+u64 structdef_sz() { return 40; }  
 
 FieldDef* new_field_array(Arena* a, u64 cap) {
     return arena_alloc(a, cap * fielddef_sz());
@@ -812,11 +831,12 @@ byte* make_type_name(Arena* a, byte* ident, u8 is_ptr) {
     return s;
 }
 
-StructDef* new_struct_def(Arena* a, byte* name, FieldDef* fields, u64 nfields) {
+StructDef* new_struct_def(Arena* a, byte* name, FieldDef* fields, u64 nfields, i64 alignment) {
     StructDef* sd = arena_alloc(a, structdef_sz());
     sd->name = name;
     sd->fields = fields;
     sd->nfields = nfields;
+    sd->alignment = alignment;
     return sd;
 }
 
@@ -1751,6 +1771,28 @@ StructDef* parse_struct(Parser* p) {
     if (p->failed != 0) { return 0; }
     p_advance(p); 
     Token name = p_expect(p, TokenKind::IDENT, "expected struct name");
+    
+
+
+
+
+
+    i64 salign = 0;
+    if (lex_tok_is_layout(p_peek(p)) != 0) {
+        p_advance(p); 
+        p_expect(p, TokenKind::LPAREN, "expected '(' after 'layout'");
+        
+        if (lex_tok_is_align(p_peek(p)) != 0) {
+            p_advance(p); 
+            p_expect(p, TokenKind::EQUAL, "expected '=' after 'align'");
+            Token av = p_expect(p, TokenKind::NUMBER, "expected alignment value");
+            salign = parse_int(av.value);
+        } else {
+            p_error(p, "expected 'align' in layout(...)", p_peek(p));
+            return 0;
+        }
+        p_expect(p, TokenKind::RPAREN, "expected ')' after layout(...)");
+    }
     p_expect(p, TokenKind::LBRACE, "expected '{' to open struct body");
     if (p->failed != 0) { return 0; }
     FieldDef* fields = new_field_array(p->a, field_cap());
@@ -1773,7 +1815,7 @@ StructDef* parse_struct(Parser* p) {
     }
     p_expect(p, TokenKind::RBRACE, "expected '}' to close struct body");
     if (p->failed != 0) { return 0; }
-    return new_struct_def(p->a, name.value, fields, nfields);
+    return new_struct_def(p->a, name.value, fields, nfields, salign);
 }
 
 
@@ -4127,7 +4169,16 @@ void emit_c_program(Out* o, Program* prog) {
     i = 0;
     while (i < prog->nstructs) {
         StructDef* sd = prog->structs[i];
-        out_str(o, "struct ");
+        
+
+
+        if (sd->alignment != 0) {
+            out_str(o, "struct __attribute__((aligned(");
+            out_i64(o, sd->alignment);
+            out_str(o, "))) ");
+        } else {
+            out_str(o, "struct ");
+        }
         out_str(o, sd->name);
         out_str(o, " {\n");
         u64 f = 0;
