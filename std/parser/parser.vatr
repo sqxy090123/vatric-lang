@@ -174,20 +174,22 @@ i64 parse_int(byte* s) {
 /* Precedence of a binary operator; higher binds tighter. Mirrors the token-level
  * tok_prec scale (1..7) so AST-level and token-level precedence agree. */
 i64 prec_of(ast::BinOp op) {
+    /* Mirrors tok_prec so AST-level and token-level precedence agree. */
     if (op == ast::BinOp::OP_OR) { return 1; }
     if (op == ast::BinOp::OP_AND) { return 2; }
     if (op == ast::BinOp::OP_EQ) { return 3; }
     if (op == ast::BinOp::OP_NE) { return 3; }
-    if (op == ast::BinOp::OP_LT) { return 4; }
-    if (op == ast::BinOp::OP_LE) { return 4; }
-    if (op == ast::BinOp::OP_GT) { return 4; }
-    if (op == ast::BinOp::OP_GE) { return 4; }
-    if (op == ast::BinOp::OP_SHL) { return 5; }
-    if (op == ast::BinOp::OP_SHR) { return 5; }
-    if (op == ast::BinOp::OP_ADD) { return 6; }
-    if (op == ast::BinOp::OP_SUB) { return 6; }
-    if (op == ast::BinOp::OP_MUL) { return 7; }
-    if (op == ast::BinOp::OP_DIV) { return 7; }
+    if (op == ast::BinOp::OP_BITAND) { return 4; }
+    if (op == ast::BinOp::OP_LT) { return 5; }
+    if (op == ast::BinOp::OP_LE) { return 5; }
+    if (op == ast::BinOp::OP_GT) { return 5; }
+    if (op == ast::BinOp::OP_GE) { return 5; }
+    if (op == ast::BinOp::OP_SHL) { return 6; }
+    if (op == ast::BinOp::OP_SHR) { return 6; }
+    if (op == ast::BinOp::OP_ADD) { return 7; }
+    if (op == ast::BinOp::OP_SUB) { return 7; }
+    if (op == ast::BinOp::OP_MUL) { return 8; }
+    if (op == ast::BinOp::OP_DIV) { return 8; }
     return 0;
 }
 
@@ -324,23 +326,23 @@ ast::Expr* parse_primary(Parser* p) {
 /* Precedence of a token that can be a binary operator; 0 if it is not one.
  * Higher binds tighter: * / > + - > comparisons > equality. */
 i64 tok_prec(lx::TokenKind k) {
-    if (k == lx::TokenKind::ANDAND) { return 1; }
+    /* C precedence, matching `*` > `+` > `>>` > `>` > `&` > `==` > `&&` > `||`.
+     * BITAND (4) sits strictly between equality (3) and relational (5). */
     if (k == lx::TokenKind::OROR) { return 1; }
-    /* Shift (5) sits strictly below additive (6) and strictly above relational
-     * (4), matching C precedence (`*` > `+` > `>>` > `<`). Multiplicative was
-     * raised to 7 to keep additive/shift/relational distinct. */
-    if (k == lx::TokenKind::STAR) { return 7; }
-    if (k == lx::TokenKind::SLASH) { return 7; }
-    if (k == lx::TokenKind::PLUS) { return 6; }
-    if (k == lx::TokenKind::MINUS) { return 6; }
-    if (k == lx::TokenKind::SHL) { return 5; }
-    if (k == lx::TokenKind::SHR) { return 5; }
-    if (k == lx::TokenKind::LT) { return 4; }
-    if (k == lx::TokenKind::LE) { return 4; }
-    if (k == lx::TokenKind::GT) { return 4; }
-    if (k == lx::TokenKind::GE) { return 4; }
+    if (k == lx::TokenKind::ANDAND) { return 2; }
     if (k == lx::TokenKind::EQEQ) { return 3; }
     if (k == lx::TokenKind::NEQ) { return 3; }
+    if (k == lx::TokenKind::AMP) { return 4; }
+    if (k == lx::TokenKind::LT) { return 5; }
+    if (k == lx::TokenKind::LE) { return 5; }
+    if (k == lx::TokenKind::GT) { return 5; }
+    if (k == lx::TokenKind::GE) { return 5; }
+    if (k == lx::TokenKind::SHL) { return 6; }
+    if (k == lx::TokenKind::SHR) { return 6; }
+    if (k == lx::TokenKind::PLUS) { return 7; }
+    if (k == lx::TokenKind::MINUS) { return 7; }
+    if (k == lx::TokenKind::STAR) { return 8; }
+    if (k == lx::TokenKind::SLASH) { return 8; }
     return 0;
 }
 
@@ -356,6 +358,7 @@ ast::BinOp tok_binop(lx::TokenKind k) {
     if (k == lx::TokenKind::GE) { return ast::BinOp::OP_GE; }
     if (k == lx::TokenKind::SHL) { return ast::BinOp::OP_SHL; }
     if (k == lx::TokenKind::SHR) { return ast::BinOp::OP_SHR; }
+    if (k == lx::TokenKind::AMP) { return ast::BinOp::OP_BITAND; }
     if (k == lx::TokenKind::EQEQ) { return ast::BinOp::OP_EQ; }
     if (k == lx::TokenKind::ANDAND) { return ast::BinOp::OP_AND; }
     if (k == lx::TokenKind::OROR) { return ast::BinOp::OP_OR; }
@@ -689,7 +692,7 @@ u64 param_cap() { return 16; }
 u64 call_arg_cap() { return 16; }
 u64 field_cap() { return 128; }   /* max fields per struct / variants per enum (must exceed TokenKind's 33 members) */
 u64 param_sz() { return 16; }   /* ast::Param = byte* + byte* */
-u64 body_cap() { return 64; }
+u64 body_cap() { return 1024; }   /* max statements per function body (must fit low8/low8_i's ~256 if-branches) */
 u64 ptr_sz() { return 8; }      /* one ast::Stmt* slot */
 u64 funcdecl_sz() { return 48; }/* ast::FuncDecl = 5 words */
 u64 program_sz() { return 48; } /* ast::Program = funcs+nfuncs+structs+nstructs+enums+nenums */

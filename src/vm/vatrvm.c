@@ -242,6 +242,7 @@ static const char *op_name(uint8_t op) {
     case VBC_OP_IGE: return "IGE";
     case VBC_OP_SHL: return "SHL";
     case VBC_OP_SHR: return "SHR";
+    case VBC_OP_BITAND: return "BITAND";
     case VBC_OP_ULT: return "ULT";
     case VBC_OP_ULE: return "ULE";
     case VBC_OP_UGT: return "UGT";
@@ -556,6 +557,7 @@ int vatr_vm_run(const VatrVm *vm, int trace, int64_t *ret, VatrError *err) {
          * truncates to 64 bits. */
         case VBC_OP_SHL: { uint64_t a, b; POP2(a, b); PUSH((int64_t)a << (b & 63)); pc += 1; break; }
         case VBC_OP_SHR: { uint64_t a, b; POP2(a, b); PUSH((int64_t)a >> (b & 63)); pc += 1; break; }
+        case VBC_OP_BITAND: { uint64_t a, b; POP2(a, b); PUSH(a & b); pc += 1; break; }
         case VBC_OP_ULT: { uint64_t a, b; POP2(a, b); PUSH(a < b); pc += 1; break; }
         case VBC_OP_ULE: { uint64_t a, b; POP2(a, b); PUSH(a <= b); pc += 1; break; }
         case VBC_OP_UGT: { uint64_t a, b; POP2(a, b); PUSH(a > b); pc += 1; break; }
