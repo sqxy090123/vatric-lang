@@ -216,7 +216,7 @@ void run_stmt(byte* buf, byte* label, byte* src) {
     mem::Arena a = mem::arena_new();
     lx::VecToken toks;
     u64 cap = 8;
-    toks.data = malloc(cap * 24);
+    toks.data = malloc(cap * lx::token_sz());
     toks.length = 0;
     toks.capacity = cap;
 
@@ -250,7 +250,7 @@ void run_func(byte* buf, byte* label, byte* src) {
     mem::Arena a = mem::arena_new();
     lx::VecToken toks;
     u64 cap = 64;
-    toks.data = malloc(cap * 24);
+    toks.data = malloc(cap * lx::token_sz());
     toks.length = 0;
     toks.capacity = cap;
 

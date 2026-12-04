@@ -32,6 +32,12 @@ struct Arena {
 }
 
 
+
+
+
+u64 blockmeta_sz() { return 24; }
+
+
 Arena arena_new() {
     Arena a;
     a.blocks = malloc(0);
@@ -68,7 +74,7 @@ byte* arena_alloc(Arena* a, u64 n) {
     if (a->count == a->cap) {
         u64 nc = 4;
         if (a->cap != 0) { nc = a->cap * 2; }
-        u64 sz = nc * 24;
+        u64 sz = nc * blockmeta_sz();
         BlockMeta* nb = malloc(sz);
         u64 i = 0;
         while (i < a->count) {
@@ -132,6 +138,12 @@ struct Token {
     byte* value;
     u64 line;
 }
+
+
+
+
+
+u64 token_sz() { return 24; }
 
 
 struct VecToken {
@@ -259,7 +271,7 @@ void vt_push(VecToken* v, Token t) {
         u64 nc = v->capacity;
         if (nc == 0) { nc = 8; }
         while (nc < needed) { nc = nc * 2; }
-        u64 sz = nc * 24;   
+        u64 sz = nc * token_sz();   
         Token* nd = malloc(sz);
         u64 i = 0;
         while (i < v->length) {
@@ -1038,7 +1050,11 @@ void p_error(Parser* p, byte* msg, Token t) {
     p->failed = 1;
     p->err = msg;
     p->err_line = t.line;
-    p->err_found = t.value;
+    
+
+
+    if (t.value == 0) { p->err_found = ""; }
+    else { p->err_found = t.value; }
 }
 
 
@@ -1109,10 +1125,19 @@ i64 hex_digit_val(u8 c) {
 
 
 
-i64 parse_int(byte* s) {
+
+
+
+
+
+
+
+
+i64 parse_int_checked(Parser* p, byte* s) {
     i64 result = 0;
     u64 i = 0;
     
+
     if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) {
         i = 2;
         while (s[i] != 0) {
@@ -1123,7 +1148,34 @@ i64 parse_int(byte* s) {
     }
     
     while (s[i] != 0) {
-        result = result * 10 + digit_val(s[i]);
+        i64 d = digit_val(s[i]);
+        if (result > (9223372036854775807 - d) / 10) {
+            p_error(p, "integer literal overflows i64", p_peek(p));
+            return 9223372036854775807;
+        }
+        result = result * 10 + d;
+        i = i + 1;
+    }
+    return result;
+}
+
+
+
+i64 parse_int(byte* s) {
+    i64 result = 0;
+    u64 i = 0;
+    if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) {
+        i = 2;
+        while (s[i] != 0) {
+            result = result * 16 + hex_digit_val(s[i]);
+            i = i + 1;
+        }
+        return result;
+    }
+    while (s[i] != 0) {
+        i64 d = digit_val(s[i]);
+        if (result > (9223372036854775807 - d) / 10) { return 9223372036854775807; }
+        result = result * 10 + d;
         i = i + 1;
     }
     return result;
@@ -1200,7 +1252,7 @@ Expr* parse_primary(Parser* p) {
                     } else {
             if (t.kind == TokenKind::NUMBER) {
                 p_advance(p);
-                e = new_int_lit(p->a, parse_int(t.value));
+                e = new_int_lit(p->a, parse_int_checked(p, t.value));
             } else {
             if (t.kind == TokenKind::STRING) {
                 p_advance(p);
@@ -1699,6 +1751,14 @@ FuncDecl* parse_func_tail(Parser* p, byte* name, byte* ret) {
             if (p_check(p, TokenKind::STAR) != 0) { p_advance(p); ty_ptr = 2; }
             Token pn = p_expect(p, TokenKind::IDENT, "expected parameter name");
             if (p->failed != 0) { return 0; }
+            
+
+
+
+            if (nparams >= param_cap()) {
+                p_error(p, "too many parameters (max 16)", pn);
+                return 0;
+            }
             params[nparams].name = pn.value;
             params[nparams].ty = make_type_name(p->a, ty.value, ty_ptr);
             nparams = nparams + 1;
@@ -1714,6 +1774,12 @@ FuncDecl* parse_func_tail(Parser* p, byte* name, byte* ret) {
     u64 nbody = 0;
     while (p_check(p, TokenKind::RBRACE) == 0 &&
            p_check(p, TokenKind::EOF) == 0) {
+        
+
+        if (nbody >= body_cap()) {
+            p_error(p, "function body too large", p_peek(p));
+            break;
+        }
         Stmt* s = parse_stmt(p);
         if (p->failed != 0) {
             p_synchronize(p);
@@ -1786,7 +1852,7 @@ StructDef* parse_struct(Parser* p) {
             p_advance(p); 
             p_expect(p, TokenKind::EQUAL, "expected '=' after 'align'");
             Token av = p_expect(p, TokenKind::NUMBER, "expected alignment value");
-            salign = parse_int(av.value);
+            salign = parse_int_checked(p, av.value);
         } else {
             p_error(p, "expected 'align' in layout(...)", p_peek(p));
             return 0;
@@ -2789,9 +2855,15 @@ void emit_stmt(VecU8* c, Ctx* ctx, Stmt* s) {
 
              u64 top = c->len;
              u64 d = ctx->loop_depth;
-             ctx->loop_top[d] = top;
-             ctx->brk_n[d] = 0;
-             ctx->cont_n[d] = 0;
+             
+
+
+
+             if (d < loop_max()) {
+                 ctx->loop_top[d] = top;
+                 ctx->brk_n[d] = 0;
+                 ctx->cont_n[d] = 0;
+             }
              ctx->loop_depth = d + 1;
             emit_expr(c, ctx, cond);
             emit_u8(c, op_jz());
@@ -2804,39 +2876,49 @@ void emit_stmt(VecU8* c, Ctx* ctx, Stmt* s) {
             u64 end = c->len;
             patch_le32(c, jz_pos, end);          
             patch_le32(c, jmp_pos, top);         
-            
-            u64 bi = 0;
-            while (bi < ctx->brk_n[d]) {
-                patch_le32(c, ctx->brk_sites[d * brk_max() + bi], end);
-                bi = bi + 1;
-            }
-            u64 ci = 0;
-            while (ci < ctx->cont_n[d]) {
-                patch_le32(c, ctx->cont_sites[d * brk_max() + ci], top);
-                ci = ci + 1;
-            }
-            ctx->loop_depth = d;
+             
+
+
+             if (d < loop_max()) {
+                 u64 bi = 0;
+                 while (bi < ctx->brk_n[d]) {
+                     patch_le32(c, ctx->brk_sites[d * brk_max() + bi], end);
+                     bi = bi + 1;
+                 }
+                 u64 ci = 0;
+                 while (ci < ctx->cont_n[d]) {
+                     patch_le32(c, ctx->cont_sites[d * brk_max() + ci], top);
+                     ci = ci + 1;
+                 }
+             }
+             ctx->loop_depth = d;
         }
         Stmt::BreakStmt => {
             
             if (ctx->loop_depth > 0) {
                 u64 d = ctx->loop_depth - 1;
-                emit_u8(c, op_jmp());
-                u64 pos = c->len;   
-                emit_u32(c, 0);
-                ctx->brk_sites[d * brk_max() + ctx->brk_n[d]] = pos;
-                ctx->brk_n[d] = ctx->brk_n[d] + 1;
+                
+
+                if (d < loop_max() && ctx->brk_n[d] < brk_max()) {
+                    emit_u8(c, op_jmp());
+                    u64 pos = c->len;   
+                    emit_u32(c, 0);
+                    ctx->brk_sites[d * brk_max() + ctx->brk_n[d]] = pos;
+                    ctx->brk_n[d] = ctx->brk_n[d] + 1;
+                }
             }
         }
         Stmt::ContinueStmt => {
             
             if (ctx->loop_depth > 0) {
                 u64 d = ctx->loop_depth - 1;
-                emit_u8(c, op_jmp());
-                u64 pos = c->len;   
-                emit_u32(c, 0);
-                ctx->cont_sites[d * brk_max() + ctx->cont_n[d]] = pos;
-                ctx->cont_n[d] = ctx->cont_n[d] + 1;
+                if (d < loop_max() && ctx->cont_n[d] < brk_max()) {
+                    emit_u8(c, op_jmp());
+                    u64 pos = c->len;   
+                    emit_u32(c, 0);
+                    ctx->cont_sites[d * brk_max() + ctx->cont_n[d]] = pos;
+                    ctx->cont_n[d] = ctx->cont_n[d] + 1;
+                }
             }
         }
         _ => { }
@@ -4539,7 +4621,7 @@ i32 main() {
     Arena a = arena_new();
     VecToken toks;
     u64 tcap = 64;
-    toks.data = malloc(tcap * 24);
+    toks.data = malloc(tcap * token_sz());
     toks.length = 0;
     toks.capacity = tcap;
     lex(src, srclen, &a, &toks);

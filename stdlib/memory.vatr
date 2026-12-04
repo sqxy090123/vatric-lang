@@ -22,6 +22,12 @@ struct Arena {
     u64 cap;
 }
 
+/* Byte stride of one BlockMeta descriptor: byte* data + u64 length +
+ * u64 capacity = 8 + 8 + 8 = 24. Single source of truth for the descriptor
+ * array's element size -- replacing the hardcoded `* 24` so a layout change
+ * here propagates without touching every growth site. */
+u64 blockmeta_sz() { return 24; }
+
 /* Create an empty arena. No heap is reserved until the first `arena_alloc`. */
 Arena arena_new() {
     Arena a;
@@ -59,7 +65,7 @@ byte* arena_alloc(Arena* a, u64 n) {
     if (a->count == a->cap) {
         u64 nc = 4;
         if (a->cap != 0) { nc = a->cap * 2; }
-        u64 sz = nc * 24;
+        u64 sz = nc * blockmeta_sz();
         BlockMeta* nb = malloc(sz);
         u64 i = 0;
         while (i < a->count) {

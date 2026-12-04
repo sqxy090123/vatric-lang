@@ -126,3 +126,18 @@ future interactions.
   - CURRENT STABLE: 87 functions, 0 gcc errors (p->failed reset REVERTED to keep
     build clean). To continue: re-add p->failed reset, then fix struct Ctx/VecPatch
     emission + type errors so all ~130 functions compile.
+
+[Project Knowledge Summary]
+- Date: 2026-12-04
+- Context: 阶段二架构设计侦查 — 评估 Vatric 能否实现函数指针 Dispatch Table
+- Category: Environment Configuration
+- Instructions:
+  - Vatric 当前【不支持函数指针】。`fn(i32)->i32` 被 lexer 拆成普通 token
+    (ident"fn" lparen ident"i32" rparen arrow ident"i32")，无 FuncType 类型。
+  - 实测三种语法全部失败: ①`fn()->i32 f=five;` → "expected semi, found identifier";
+    ②`i32 (*op)(i32,i32)=add;` → "left side not assignable" + "callee is not a
+    plain function name"; ③struct 含 fn 字段 → "expected identifier, found lparen".
+  - 调用只支持【直接函数名】(callee is not a plain function name)。
+  - 因此【经典函数指针 Dispatch Table 无法实现】。注册表/分派必须用 Vatric 现有
+    原语模拟: enum tag + match(无 or-pattern) + struct 数组(数据驱动表)。
+  - 这是阶段二"快速注册通道"设计的核心约束，未来任何 vtable/回调/后端注册都受此限。

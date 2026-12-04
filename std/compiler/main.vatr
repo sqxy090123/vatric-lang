@@ -162,7 +162,7 @@ i32 main() {
     mem::Arena a = mem::arena_new();
     lx::VecToken toks;
     u64 tcap = 64;
-    toks.data = malloc(tcap * 24);
+    toks.data = malloc(tcap * lx::token_sz());
     toks.length = 0;
     toks.capacity = tcap;
     lx::lex(src, srclen, &a, &toks);

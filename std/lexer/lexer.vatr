@@ -29,6 +29,12 @@ struct Token {
     u64 line;
 }
 
+/* Byte stride of one Token: TokenKind(tag, 4, padded to 8) + byte* value +
+ * u64 line = 8 + 8 + 8 = 24. Single source of truth for VecToken's element
+ * size -- replaces the hardcoded `* 24` at every growth/allocation site so a
+ * Token layout change propagates without touching each site. */
+u64 token_sz() { return 24; }
+
 /* Handwritten dynamic array of Token (no generics in Vatric). */
 struct VecToken {
     Token* data;
@@ -155,7 +161,7 @@ void vt_push(VecToken* v, Token t) {
         u64 nc = v->capacity;
         if (nc == 0) { nc = 8; }
         while (nc < needed) { nc = nc * 2; }
-        u64 sz = nc * 24;   /* Token = tag(4,pad) + byte* + u64 = 24 bytes */
+        u64 sz = nc * token_sz();   /* Token stride via token_sz() */
         Token* nd = malloc(sz);
         u64 i = 0;
         while (i < v->length) {

@@ -830,9 +830,15 @@ void emit_stmt(VecU8* c, Ctx* ctx, ast::Stmt* s) {
              * where to jump (break -> end, continue -> cond/top). */
              u64 top = c->len;
              u64 d = ctx->loop_depth;
-             ctx->loop_top[d] = top;
-             ctx->brk_n[d] = 0;
-             ctx->cont_n[d] = 0;
+             /* Guard the fixed-size loop stack: only push a frame if there is
+              * room (loop_max() frames). Beyond that we emit the loop body but
+              * break/continue inside it simply won't be patched (degrades to a
+              * wrong jump, never an out-of-bounds write). */
+             if (d < loop_max()) {
+                 ctx->loop_top[d] = top;
+                 ctx->brk_n[d] = 0;
+                 ctx->cont_n[d] = 0;
+             }
              ctx->loop_depth = d + 1;
             emit_expr(c, ctx, cond);
             emit_u8(c, op_jz());
@@ -845,39 +851,49 @@ void emit_stmt(VecU8* c, Ctx* ctx, ast::Stmt* s) {
             u64 end = c->len;
             patch_le32(c, jz_pos, end);          /* cond false -> end */
             patch_le32(c, jmp_pos, top);         /* loop back -> cond */
-            /* Patch break sites -> end, continue sites -> top (cond). */
-            u64 bi = 0;
-            while (bi < ctx->brk_n[d]) {
-                patch_le32(c, ctx->brk_sites[d * brk_max() + bi], end);
-                bi = bi + 1;
-            }
-            u64 ci = 0;
-            while (ci < ctx->cont_n[d]) {
-                patch_le32(c, ctx->cont_sites[d * brk_max() + ci], top);
-                ci = ci + 1;
-            }
-            ctx->loop_depth = d;
+             /* Patch break sites -> end, continue sites -> top (cond). Only if
+              * the frame was actually pushed (d < loop_max()); otherwise the
+              * brk_n/cont_n entries were never initialized. */
+             if (d < loop_max()) {
+                 u64 bi = 0;
+                 while (bi < ctx->brk_n[d]) {
+                     patch_le32(c, ctx->brk_sites[d * brk_max() + bi], end);
+                     bi = bi + 1;
+                 }
+                 u64 ci = 0;
+                 while (ci < ctx->cont_n[d]) {
+                     patch_le32(c, ctx->cont_sites[d * brk_max() + ci], top);
+                     ci = ci + 1;
+                 }
+             }
+             ctx->loop_depth = d;
         }
         ast::Stmt::BreakStmt => {
             /* JMP end-of-loop (patched when the enclosing while finishes). */
             if (ctx->loop_depth > 0) {
                 u64 d = ctx->loop_depth - 1;
-                emit_u8(c, op_jmp());
-                u64 pos = c->len;   /* operand position (after the opcode) */
-                emit_u32(c, 0);
-                ctx->brk_sites[d * brk_max() + ctx->brk_n[d]] = pos;
-                ctx->brk_n[d] = ctx->brk_n[d] + 1;
+                /* Only record the break site if the frame was pushed AND the
+                 * per-loop break-site array has room (brk_max() sites). */
+                if (d < loop_max() && ctx->brk_n[d] < brk_max()) {
+                    emit_u8(c, op_jmp());
+                    u64 pos = c->len;   /* operand position (after the opcode) */
+                    emit_u32(c, 0);
+                    ctx->brk_sites[d * brk_max() + ctx->brk_n[d]] = pos;
+                    ctx->brk_n[d] = ctx->brk_n[d] + 1;
+                }
             }
         }
         ast::Stmt::ContinueStmt => {
             /* JMP loop condition (top); patched when the while finishes. */
             if (ctx->loop_depth > 0) {
                 u64 d = ctx->loop_depth - 1;
-                emit_u8(c, op_jmp());
-                u64 pos = c->len;   /* operand position (after the opcode) */
-                emit_u32(c, 0);
-                ctx->cont_sites[d * brk_max() + ctx->cont_n[d]] = pos;
-                ctx->cont_n[d] = ctx->cont_n[d] + 1;
+                if (d < loop_max() && ctx->cont_n[d] < brk_max()) {
+                    emit_u8(c, op_jmp());
+                    u64 pos = c->len;   /* operand position (after the opcode) */
+                    emit_u32(c, 0);
+                    ctx->cont_sites[d * brk_max() + ctx->cont_n[d]] = pos;
+                    ctx->cont_n[d] = ctx->cont_n[d] + 1;
+                }
             }
         }
         _ => { }

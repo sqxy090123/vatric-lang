@@ -80,7 +80,11 @@ void p_error(Parser* p, byte* msg, lx::Token t) {
     p->failed = 1;
     p->err = msg;
     p->err_line = t.line;
-    p->err_found = t.value;
+    /* Defensive: t.value is always non-null (p_peek returns "" at EOF and every
+     * make_token passes a string), but guard anyway so the error path can never
+     * propagate a null into the reporter. */
+    if (t.value == 0) { p->err_found = ""; }
+    else { p->err_found = t.value; }
 }
 
 /* expect(kind, what): consume `kind` or record "expected <what>". */
@@ -150,11 +154,20 @@ i64 hex_digit_val(u8 c) {
 }
 
 /* Parse an integer lexeme into an i64. Handles decimal (default) and
- * hexadecimal (`0x` / `0X` prefix, matching the lexer's scan_digit). */
-i64 parse_int(byte* s) {
+ * hexadecimal (`0x` / `0X` prefix, matching the lexer's scan_digit).
+ *
+ * Overflow policy is asymmetric, deliberately:
+ *   - HEX literals wrap around (two's complement). The codebase uses hex
+ *     sentinels like `0xFFFFFFFFFFFFFFFF` (= -1, "not found") that RELY on
+ *     wraparound, so erroring there would break legitimate code.
+ *   - DECIMAL literals are overflow-checked: a decimal that exceeds i64 max is
+ *     almost certainly an unintentional typo, so record a parse error (via
+ *     p_error) rather than silently wrapping. */
+i64 parse_int_checked(Parser* p, byte* s) {
     i64 result = 0;
     u64 i = 0;
-    /* Hexadecimal: `0x` / `0X` prefix, then hex digits. */
+    /* Hexadecimal: `0x` / `0X` prefix. Wraps on overflow (intentional bit
+     * patterns / sentinels are legal). */
     if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) {
         i = 2;
         while (s[i] != 0) {
@@ -163,9 +176,36 @@ i64 parse_int(byte* s) {
         }
         return result;
     }
-    /* Decimal. */
+    /* Decimal. Overflow-checked -- a wrapped decimal is a bug, not a sentinel. */
     while (s[i] != 0) {
-        result = result * 10 + digit_val(s[i]);
+        i64 d = digit_val(s[i]);
+        if (result > (9223372036854775807 - d) / 10) {
+            p_error(p, "integer literal overflows i64", p_peek(p));
+            return 9223372036854775807;
+        }
+        result = result * 10 + d;
+        i = i + 1;
+    }
+    return result;
+}
+
+/* Backward-compatible pure form (no error reporting). Same asymmetric policy:
+ * hex wraps, decimal saturates. For callers with no parser context. */
+i64 parse_int(byte* s) {
+    i64 result = 0;
+    u64 i = 0;
+    if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) {
+        i = 2;
+        while (s[i] != 0) {
+            result = result * 16 + hex_digit_val(s[i]);
+            i = i + 1;
+        }
+        return result;
+    }
+    while (s[i] != 0) {
+        i64 d = digit_val(s[i]);
+        if (result > (9223372036854775807 - d) / 10) { return 9223372036854775807; }
+        result = result * 10 + d;
         i = i + 1;
     }
     return result;
@@ -242,7 +282,7 @@ ast::Expr* parse_primary(Parser* p) {
                     } else {
             if (t.kind == lx::TokenKind::NUMBER) {
                 p_advance(p);
-                e = ast::new_int_lit(p->a, parse_int(t.value));
+                e = ast::new_int_lit(p->a, parse_int_checked(p, t.value));
             } else {
             if (t.kind == lx::TokenKind::STRING) {
                 p_advance(p);
@@ -741,6 +781,14 @@ ast::FuncDecl* parse_func_tail(Parser* p, byte* name, byte* ret) {
             if (p_check(p, lx::TokenKind::STAR) != 0) { p_advance(p); ty_ptr = 2; }
             lx::Token pn = p_expect(p, lx::TokenKind::IDENT, "expected parameter name");
             if (p->failed != 0) { return 0; }
+            /* Bounds guard: params is allocated with param_cap() entries, and
+             * nparams is emitted as a single byte downstream. Reject a function
+             * with more parameters than the array holds (also covers the >255
+             * truncation case, since param_cap() < 255). */
+            if (nparams >= param_cap()) {
+                p_error(p, "too many parameters (max 16)", pn);
+                return 0;
+            }
             params[nparams].name = pn.value;
             params[nparams].ty = ast::make_type_name(p->a, ty.value, ty_ptr);
             nparams = nparams + 1;
@@ -756,6 +804,12 @@ ast::FuncDecl* parse_func_tail(Parser* p, byte* name, byte* ret) {
     u64 nbody = 0;
     while (p_check(p, lx::TokenKind::RBRACE) == 0 &&
            p_check(p, lx::TokenKind::EOF) == 0) {
+        /* Bounds guard: body is allocated with body_cap() slots. Skip excess
+         * statements (still parsed for error recovery) rather than overflowing. */
+        if (nbody >= body_cap()) {
+            p_error(p, "function body too large", p_peek(p));
+            break;
+        }
         ast::Stmt* s = parse_stmt(p);
         if (p->failed != 0) {
             p_synchronize(p);
@@ -828,7 +882,7 @@ ast::StructDef* parse_struct(Parser* p) {
             p_advance(p); /* 'align' */
             p_expect(p, lx::TokenKind::EQUAL, "expected '=' after 'align'");
             lx::Token av = p_expect(p, lx::TokenKind::NUMBER, "expected alignment value");
-            salign = parse_int(av.value);
+            salign = parse_int_checked(p, av.value);
         } else {
             p_error(p, "expected 'align' in layout(...)", p_peek(p));
             return 0;
