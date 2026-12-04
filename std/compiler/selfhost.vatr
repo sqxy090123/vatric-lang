@@ -382,6 +382,7 @@ void lex(byte* src, u64 len, Arena* a, VecToken* toks) {
                         u8 e = src[pos];
                         if (e == 'n') { ch = '\n'; }
                         else if (e == 't') { ch = '\t'; }
+                        else if (e == 'r') { ch = '\r'; }
                         else { ch = e; }
                         pos = pos + 1;
                     }
