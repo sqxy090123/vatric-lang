@@ -31,6 +31,9 @@ enum Expr {
     Call(byte*, Expr**, u64),
     AddrOf(Expr*),
     Deref(Expr*),
+    Neg(Expr*),
+    BitNot(Expr*),
+    LogNot(Expr*),
     Member(Expr*, byte*, u8),
     Index(Expr*, Expr*),
     EnumConstruct(byte*, byte*, Expr**, u64)
@@ -181,6 +184,25 @@ Expr* new_addr_of(mem::Arena* a, Expr* inner) {
 Expr* new_deref(mem::Arena* a, Expr* inner) {
     Expr* e = mem::arena_alloc(a, node_sz());
     *e = Expr::Deref(inner);
+    return e;
+}
+
+/* Unary operators: arithmetic negate, bitwise complement, logical not. */
+Expr* new_neg(mem::Arena* a, Expr* inner) {
+    Expr* e = mem::arena_alloc(a, node_sz());
+    *e = Expr::Neg(inner);
+    return e;
+}
+
+Expr* new_bitnot(mem::Arena* a, Expr* inner) {
+    Expr* e = mem::arena_alloc(a, node_sz());
+    *e = Expr::BitNot(inner);
+    return e;
+}
+
+Expr* new_lognot(mem::Arena* a, Expr* inner) {
+    Expr* e = mem::arena_alloc(a, node_sz());
+    *e = Expr::LogNot(inner);
     return e;
 }
 

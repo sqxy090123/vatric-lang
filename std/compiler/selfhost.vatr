@@ -123,7 +123,7 @@ enum TokenKind {
     PLUS, MINUS, STAR, SLASH, SEMI, EQUAL,
     EQEQ, NEQ, LT, LE, GT, GE, SHL, SHR,
     COMMA, AMP, ARROW, LBRACKET, RBRACKET, DOT, COLON, SCOPE,
-    ANDAND, OROR, EOF
+    ANDAND, OROR, TILDE, BANG, EOF
 }
 
 
@@ -179,6 +179,7 @@ TokenKind punct_kind(u8 c) {
     if (c == ']') { return TokenKind::RBRACKET; }
     if (c == '.') { return TokenKind::DOT; }
     if (c == ':') { return TokenKind::COLON; }
+    if (c == '~') { return TokenKind::TILDE; }
     return TokenKind::EOF;
 }
 
@@ -511,10 +512,10 @@ void lex(byte* src, u64 len, Arena* a, VecToken* toks) {
                                                 pos = pos + 1;
                                             }
                                         } else {
-                                            if (c == '!') {
-                                                
-                                                pos = pos + 1;
-                                            } else {
+                                                if (c == '!') {
+                                                    vt_push(toks, make_token(TokenKind::BANG, "!", line));
+                                                    pos = pos + 1;
+                                                } else {
                                                 TokenKind pk = punct_kind(c);
                                                 if (pk != TokenKind::EOF) {
                                                     vt_push(toks, make_token(pk, punct_text(c), line));
@@ -572,6 +573,9 @@ enum Expr {
     Call(byte*, Expr**, u64),
     AddrOf(Expr*),
     Deref(Expr*),
+    Neg(Expr*),
+    BitNot(Expr*),
+    LogNot(Expr*),
     Member(Expr*, byte*, u8),
     Index(Expr*, Expr*),
     EnumConstruct(byte*, byte*, Expr**, u64)
@@ -722,6 +726,25 @@ Expr* new_addr_of(Arena* a, Expr* inner) {
 Expr* new_deref(Arena* a, Expr* inner) {
     Expr* e = arena_alloc(a, node_sz());
     *e = Expr::Deref(inner);
+    return e;
+}
+
+
+Expr* new_neg(Arena* a, Expr* inner) {
+    Expr* e = arena_alloc(a, node_sz());
+    *e = Expr::Neg(inner);
+    return e;
+}
+
+Expr* new_bitnot(Arena* a, Expr* inner) {
+    Expr* e = arena_alloc(a, node_sz());
+    *e = Expr::BitNot(inner);
+    return e;
+}
+
+Expr* new_lognot(Arena* a, Expr* inner) {
+    Expr* e = arena_alloc(a, node_sz());
+    *e = Expr::LogNot(inner);
     return e;
 }
 
@@ -1137,6 +1160,24 @@ Expr* parse_primary(Parser* p) {
             if (p->failed != 0) { return 0; }
             e = new_deref(p->a, operand);
         } else {
+            if (t.kind == TokenKind::MINUS) {
+                p_advance(p);
+                Expr* operand = parse_primary(p);
+                if (p->failed != 0) { return 0; }
+                e = new_neg(p->a, operand);
+            } else {
+                if (t.kind == TokenKind::TILDE) {
+                    p_advance(p);
+                    Expr* operand = parse_primary(p);
+                    if (p->failed != 0) { return 0; }
+                    e = new_bitnot(p->a, operand);
+                } else {
+                    if (t.kind == TokenKind::BANG) {
+                        p_advance(p);
+                        Expr* operand = parse_primary(p);
+                        if (p->failed != 0) { return 0; }
+                        e = new_lognot(p->a, operand);
+                    } else {
             if (t.kind == TokenKind::NUMBER) {
                 p_advance(p);
                 e = new_int_lit(p->a, parse_int(t.value));
@@ -1207,6 +1248,9 @@ Expr* parse_primary(Parser* p) {
                     }
                 }
             }
+        }
+        }
+        }
         }
     }
     if (p->failed != 0) { return 0; }
@@ -1951,6 +1995,9 @@ u8 op_retv()     { return 0x28; }
 u8 op_addr()     { return 0x29; }   
 u8 op_deref()    { return 0x2A; }   
 u8 op_storef()   { return 0x2B; }   
+u8 op_neg()      { return 0x33; }   
+u8 op_bitnot()   { return 0x34; }   
+u8 op_lognot()   { return 0x35; }   
 
 u8 bc_type_i64() { return 1; }   
 u8 bc_type_void() { return 0; }  
@@ -2482,6 +2529,21 @@ void emit_expr(VecU8* c, Ctx* ctx, Expr* e) {
             emit_expr(c, ctx, inner);
             emit_u8(c, op_deref());
             emit_u8(c, ptr_size());
+        }
+        Expr::Neg(inner) => {
+            
+            emit_expr(c, ctx, inner);
+            emit_u8(c, op_neg());
+        }
+        Expr::BitNot(inner) => {
+            
+            emit_expr(c, ctx, inner);
+            emit_u8(c, op_bitnot());
+        }
+        Expr::LogNot(inner) => {
+            
+            emit_expr(c, ctx, inner);
+            emit_u8(c, op_lognot());
         }
         _ => { }
     }
@@ -3610,6 +3672,20 @@ u64 cectx_variant_tag(CEmitCtx* cx, byte* variant_name) {
 }
 
 
+
+
+u8 cexpr_is_unary(Expr* e) {
+    if (e == 0) { return 0; }
+    match (*e) {
+        Expr::Neg(_) => { return 1; }
+        Expr::BitNot(_) => { return 1; }
+        Expr::LogNot(_) => { return 1; }
+        _ => { return 0; }
+    }
+    return 0;
+}
+
+
 void emit_c_expr(CEmitCtx* cx, Out* o, Expr* e) {
     if (e == 0) { return; }
     match (*e) {
@@ -3704,6 +3780,38 @@ void emit_c_expr(CEmitCtx* cx, Out* o, Expr* e) {
         Expr::Deref(inner) => {
             out_str(o, "*");
             emit_c_expr(cx, o, inner);
+        }
+        Expr::Neg(inner) => {
+            
+
+            out_str(o, "-");
+            if (cexpr_is_unary(inner) != 0) {
+                out_str(o, "(");
+                emit_c_expr(cx, o, inner);
+                out_str(o, ")");
+            } else {
+                emit_c_expr(cx, o, inner);
+            }
+        }
+        Expr::BitNot(inner) => {
+            out_str(o, "~");
+            if (cexpr_is_unary(inner) != 0) {
+                out_str(o, "(");
+                emit_c_expr(cx, o, inner);
+                out_str(o, ")");
+            } else {
+                emit_c_expr(cx, o, inner);
+            }
+        }
+        Expr::LogNot(inner) => {
+            out_str(o, "!");
+            if (cexpr_is_unary(inner) != 0) {
+                out_str(o, "(");
+                emit_c_expr(cx, o, inner);
+                out_str(o, ")");
+            } else {
+                emit_c_expr(cx, o, inner);
+            }
         }
         Expr::Member(base, field, is_dot) => {
             emit_c_expr(cx, o, base);

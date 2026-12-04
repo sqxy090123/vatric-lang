@@ -19,7 +19,7 @@ enum TokenKind {
     PLUS, MINUS, STAR, SLASH, SEMI, EQUAL,
     EQEQ, NEQ, LT, LE, GT, GE, SHL, SHR,
     COMMA, AMP, ARROW, LBRACKET, RBRACKET, DOT, COLON, SCOPE,
-    ANDAND, OROR, EOF
+    ANDAND, OROR, TILDE, BANG, EOF
 }
 
 /* A token: `kind` holds a TokenKind, `value` is the lexeme text. */
@@ -75,6 +75,7 @@ TokenKind punct_kind(u8 c) {
     if (c == ']') { return TokenKind::RBRACKET; }
     if (c == '.') { return TokenKind::DOT; }
     if (c == ':') { return TokenKind::COLON; }
+    if (c == '~') { return TokenKind::TILDE; }
     return TokenKind::EOF;
 }
 
@@ -407,10 +408,10 @@ void lex(byte* src, u64 len, mem::Arena* a, VecToken* toks) {
                                                 pos = pos + 1;
                                             }
                                         } else {
-                                            if (c == '!') {
-                                                /* bare '!' is not a valid single token here */
-                                                pos = pos + 1;
-                                            } else {
+                                                if (c == '!') {
+                                                    vt_push(toks, make_token(TokenKind::BANG, "!", line));
+                                                    pos = pos + 1;
+                                                } else {
                                                 TokenKind pk = punct_kind(c);
                                                 if (pk != TokenKind::EOF) {
                                                     vt_push(toks, make_token(pk, punct_text(c), line));

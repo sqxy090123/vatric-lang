@@ -339,6 +339,20 @@ u64 cectx_variant_tag(CEmitCtx* cx, byte* variant_name) {
     return 0;
 }
 
+/* Is `e` one of the prefix unary expressions (-, ~, !)? Used to decide
+ * whether a unary operator's operand needs parens: `-(-x)` must not emit
+ * as `--x` (C pre-decrement), so nested unaries get wrapped. */
+u8 cexpr_is_unary(ast::Expr* e) {
+    if (e == 0) { return 0; }
+    match (*e) {
+        ast::Expr::Neg(_) => { return 1; }
+        ast::Expr::BitNot(_) => { return 1; }
+        ast::Expr::LogNot(_) => { return 1; }
+        _ => { return 0; }
+    }
+    return 0;
+}
+
 /* Emit a C expression from an AST Expr node (subset: no structs/pointers yet). */
 void emit_c_expr(CEmitCtx* cx, Out* o, ast::Expr* e) {
     if (e == 0) { return; }
@@ -434,6 +448,38 @@ void emit_c_expr(CEmitCtx* cx, Out* o, ast::Expr* e) {
         ast::Expr::Deref(inner) => {
             out_str(o, "*");
             emit_c_expr(cx, o, inner);
+        }
+        ast::Expr::Neg(inner) => {
+            /* `-(-x)` must not emit as `--x` (C pre-decrement). Wrap the
+             * operand in parens when it is itself a unary expression. */
+            out_str(o, "-");
+            if (cexpr_is_unary(inner) != 0) {
+                out_str(o, "(");
+                emit_c_expr(cx, o, inner);
+                out_str(o, ")");
+            } else {
+                emit_c_expr(cx, o, inner);
+            }
+        }
+        ast::Expr::BitNot(inner) => {
+            out_str(o, "~");
+            if (cexpr_is_unary(inner) != 0) {
+                out_str(o, "(");
+                emit_c_expr(cx, o, inner);
+                out_str(o, ")");
+            } else {
+                emit_c_expr(cx, o, inner);
+            }
+        }
+        ast::Expr::LogNot(inner) => {
+            out_str(o, "!");
+            if (cexpr_is_unary(inner) != 0) {
+                out_str(o, "(");
+                emit_c_expr(cx, o, inner);
+                out_str(o, ")");
+            } else {
+                emit_c_expr(cx, o, inner);
+            }
         }
         ast::Expr::Member(base, field, is_dot) => {
             emit_c_expr(cx, o, base);

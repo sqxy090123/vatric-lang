@@ -222,6 +222,24 @@ ast::Expr* parse_primary(Parser* p) {
             if (p->failed != 0) { return 0; }
             e = ast::new_deref(p->a, operand);
         } else {
+            if (t.kind == lx::TokenKind::MINUS) {
+                p_advance(p);
+                ast::Expr* operand = parse_primary(p);
+                if (p->failed != 0) { return 0; }
+                e = ast::new_neg(p->a, operand);
+            } else {
+                if (t.kind == lx::TokenKind::TILDE) {
+                    p_advance(p);
+                    ast::Expr* operand = parse_primary(p);
+                    if (p->failed != 0) { return 0; }
+                    e = ast::new_bitnot(p->a, operand);
+                } else {
+                    if (t.kind == lx::TokenKind::BANG) {
+                        p_advance(p);
+                        ast::Expr* operand = parse_primary(p);
+                        if (p->failed != 0) { return 0; }
+                        e = ast::new_lognot(p->a, operand);
+                    } else {
             if (t.kind == lx::TokenKind::NUMBER) {
                 p_advance(p);
                 e = ast::new_int_lit(p->a, parse_int(t.value));
@@ -292,6 +310,9 @@ ast::Expr* parse_primary(Parser* p) {
                     }
                 }
             }
+        }
+        }
+        }
         }
     }
     if (p->failed != 0) { return 0; }

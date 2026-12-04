@@ -78,6 +78,9 @@ u8 op_retv()     { return 0x28; }
 u8 op_addr()     { return 0x29; }   /* ADDR   u8 slot: -> &locals[slot]        */
 u8 op_deref()    { return 0x2A; }   /* DEREF  u8 size: ptr -> value            */
 u8 op_storef()   { return 0x2B; }   /* STOREF u8 size: ptr,val -> (store)      */
+u8 op_neg()      { return 0x33; }   /* NEG    -          a -> -a               */
+u8 op_bitnot()   { return 0x34; }   /* BITNOT -          a -> ~a               */
+u8 op_lognot()   { return 0x35; }   /* LOGNOT -          a -> (a==0 ? 1 : 0)   */
 
 u8 bc_type_i64() { return 1; }   /* VBC_T_I64 */
 u8 bc_type_void() { return 0; }  /* VBC_T_VOID */
@@ -609,6 +612,21 @@ void emit_expr(VecU8* c, Ctx* ctx, ast::Expr* e) {
             emit_expr(c, ctx, inner);
             emit_u8(c, op_deref());
             emit_u8(c, ptr_size());
+        }
+        ast::Expr::Neg(inner) => {
+            /* `-x`: evaluate x, then negate (two's complement). */
+            emit_expr(c, ctx, inner);
+            emit_u8(c, op_neg());
+        }
+        ast::Expr::BitNot(inner) => {
+            /* `~x`: evaluate x, then bitwise complement. */
+            emit_expr(c, ctx, inner);
+            emit_u8(c, op_bitnot());
+        }
+        ast::Expr::LogNot(inner) => {
+            /* `!x`: evaluate x, then logical not (nonzero -> 0, zero -> 1). */
+            emit_expr(c, ctx, inner);
+            emit_u8(c, op_lognot());
         }
         _ => { }
     }
