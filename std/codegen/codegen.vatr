@@ -659,8 +659,22 @@ void emit_stmt(VecU8* c, Ctx* ctx, ast::Stmt* s) {
         }
         ast::Stmt::MemberAssign(base, field, is_dot, value) => {
             /* `base->field = value` (VM: both . and -> treated as pointer
-             * member access -- base + offset then STOREF). */
-            emit_expr(c, ctx, base);
+             * member access -- base + offset then STOREF). When the base is
+             * itself an index (`fields[i].field = value`), emit the element
+             * ADDRESS (base + idx*stride, no deref) so the field offset lands
+             * on the right member of that element. */
+            match (*base) {
+                ast::Expr::Index(ib, idx) => {
+                    u64 stride = stride_of_expr(ctx, ib);
+                    emit_expr(c, ctx, ib);
+                    emit_expr(c, ctx, idx);
+                    emit_u8(c, op_push_u64());
+                    emit_u64(c, stride);
+                    emit_u8(c, op_mul());
+                    emit_u8(c, op_add());
+                }
+                _ => { emit_expr(c, ctx, base); }
+            }
             emit_u8(c, op_push_u64());
             emit_u64(c, field_offset(ctx, field));
             emit_u8(c, op_add());

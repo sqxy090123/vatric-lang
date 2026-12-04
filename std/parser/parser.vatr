@@ -665,7 +665,10 @@ ast::Stmt* parse_stmt(Parser* p) {
     ast::Expr* e = parse_expr(p);
     if (p->failed != 0 || e == 0) { return 0; }
     if (p_check(p, lx::TokenKind::EQUAL) != 0) {
-        /* only `base[index] = value` is supported as a general store here */
+        /* General store: `base[index] = value` (IndexStore) or
+         * `base[index].field = value` (MemberAssign whose base is the Index).
+         * The latter fills a struct element in an arena array, e.g.
+         * `fields[nfields].name = ...`. */
         p_advance(p); /* '=' */
         ast::Expr* value = parse_expr(p);
         if (p->failed != 0) { return 0; }
@@ -674,6 +677,9 @@ ast::Stmt* parse_stmt(Parser* p) {
         match (*e) {
             ast::Expr::Index(base, idx) => {
                 return ast::new_index_store(p->a, base, idx, value);
+            }
+            ast::Expr::Member(ibase, ifield, idot) => {
+                return ast::new_member_assign(p->a, ibase, ifield, idot, value);
             }
             _ => { }
         }

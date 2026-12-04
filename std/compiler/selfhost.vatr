@@ -1580,6 +1580,9 @@ Stmt* parse_stmt(Parser* p) {
     if (p->failed != 0 || e == 0) { return 0; }
     if (p_check(p, TokenKind::EQUAL) != 0) {
         
+
+
+
         p_advance(p); 
         Expr* value = parse_expr(p);
         if (p->failed != 0) { return 0; }
@@ -1588,6 +1591,9 @@ Stmt* parse_stmt(Parser* p) {
         match (*e) {
             Expr::Index(base, idx) => {
                 return new_index_store(p->a, base, idx, value);
+            }
+            Expr::Member(ibase, ifield, idot) => {
+                return new_member_assign(p->a, ibase, ifield, idot, value);
             }
             _ => { }
         }
@@ -2526,7 +2532,21 @@ void emit_stmt(VecU8* c, Ctx* ctx, Stmt* s) {
         Stmt::MemberAssign(base, field, is_dot, value) => {
             
 
-            emit_expr(c, ctx, base);
+
+
+
+            match (*base) {
+                Expr::Index(ib, idx) => {
+                    u64 stride = stride_of_expr(ctx, ib);
+                    emit_expr(c, ctx, ib);
+                    emit_expr(c, ctx, idx);
+                    emit_u8(c, op_push_u64());
+                    emit_u64(c, stride);
+                    emit_u8(c, op_mul());
+                    emit_u8(c, op_add());
+                }
+                _ => { emit_expr(c, ctx, base); }
+            }
             emit_u8(c, op_push_u64());
             emit_u64(c, field_offset(ctx, field));
             emit_u8(c, op_add());
