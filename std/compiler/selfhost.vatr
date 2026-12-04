@@ -2198,7 +2198,12 @@ void ctx_init(Ctx* ctx) {
 }
 
 
-void register_struct_size(Ctx* ctx, byte* name, u64 nfields) {
+
+
+
+
+
+void register_struct_size(Ctx* ctx, byte* name, FieldDef* fields, u64 nfields) {
     if (ctx->nsizes == ctx->s_cap) {
         u64 nc = ctx->s_cap * 2;
         byte** nn = malloc(nc * 8);
@@ -2211,8 +2216,14 @@ void register_struct_size(Ctx* ctx, byte* name, u64 nfields) {
         ctx->ssizes = ns;
         ctx->s_cap = nc;
     }
+    u64 total = 0;
+    u64 i = 0;
+    while (i < nfields) {
+        total = total + field_slot_size(ctx, fields[i].ty);
+        i = i + 1;
+    }
     ctx->snames[ctx->nsizes] = name;
-    ctx->ssizes[ctx->nsizes] = nfields * 8;
+    ctx->ssizes[ctx->nsizes] = total;
     ctx->nsizes = ctx->nsizes + 1;
 }
 
@@ -2232,6 +2243,18 @@ u64 size_of_type(Ctx* ctx, byte* ty) {
         i = i + 1;
     }
     return 8;
+}
+
+
+
+
+
+
+
+u64 field_slot_size(Ctx* ctx, byte* ty) {
+    u64 sz = size_of_type(ctx, ty);
+    if (sz < 8) { return 8; }
+    return sz;
 }
 
 
@@ -2300,6 +2323,7 @@ u64 func_lookup(Ctx* ctx, byte* name) {
 
 void register_struct(Ctx* ctx, byte* sname, FieldDef* fields, u64 nfields) {
     u64 i = 0;
+    u64 off = 0;
     while (i < nfields) {
         if (ctx->nfield_offsets == ctx->field_off_cap) {
             u64 nc = ctx->field_off_cap * 2;
@@ -2318,9 +2342,10 @@ void register_struct(Ctx* ctx, byte* sname, FieldDef* fields, u64 nfields) {
             ctx->field_off_cap = nc;
         }
         ctx->field_names[ctx->nfield_offsets] = fields[i].name;
-        ctx->field_offsets[ctx->nfield_offsets] = i * 8;
+        ctx->field_offsets[ctx->nfield_offsets] = off;
         ctx->field_types[ctx->nfield_offsets] = fields[i].ty;
         ctx->nfield_offsets = ctx->nfield_offsets + 1;
+        off = off + field_slot_size(ctx, fields[i].ty);
         i = i + 1;
     }
 }
@@ -2383,7 +2408,22 @@ u64 ctx_declare(Ctx* ctx, byte* name, byte* ty) {
     ctx->names[ctx->nlocals] = name;
     ctx->types[ctx->nlocals] = ty;
     u64 slot = ctx->nlocals;
-    ctx->nlocals = ctx->nlocals + 1;
+    
+
+
+
+    u64 nslots = size_of_type(ctx, ty) / 8;
+    if (nslots < 1) { nslots = 1; }
+    
+
+
+    u64 ri = slot + 1;
+    while (ri < slot + nslots) {
+        ctx->names[ri] = "";
+        ctx->types[ri] = ty;
+        ri = ri + 1;
+    }
+    ctx->nlocals = ctx->nlocals + nslots;
     if (ctx->nlocals > ctx->max_locals) { ctx->max_locals = ctx->nlocals; }
     return slot;
 }
@@ -2478,6 +2518,45 @@ u64 stride_of_expr(Ctx* ctx, Expr* base) {
     }
 }
 
+
+
+
+
+
+
+
+
+void emit_lvalue_addr(VecU8* c, Ctx* ctx, Expr* e) {
+    if (e == 0) { return; }
+    match (*e) {
+        Expr::Var(name) => {
+            
+            u64 slot = ctx_lookup(ctx, name);
+            emit_u8(c, op_addr());
+            emit_slot(c, slot);
+        }
+        Expr::Member(b, field, is_dot) => {
+            
+
+            emit_lvalue_addr(c, ctx, b);
+            emit_u8(c, op_push_u64());
+            emit_u64(c, field_offset(ctx, field));
+            emit_u8(c, op_add());
+        }
+        Expr::Index(base, idx) => {
+            
+            u64 stride = stride_of_expr(ctx, base);
+            emit_expr(c, ctx, base);
+            emit_expr(c, ctx, idx);
+            emit_u8(c, op_push_u64());
+            emit_u64(c, stride);
+            emit_u8(c, op_mul());
+            emit_u8(c, op_add());
+        }
+        _ => { emit_expr(c, ctx, e); }
+    }
+}
+
 void emit_expr(VecU8* c, Ctx* ctx, Expr* e) {
     if (e == 0) { return; }
     match (*e) {
@@ -2525,7 +2604,16 @@ void emit_expr(VecU8* c, Ctx* ctx, Expr* e) {
         }
         Expr::Member(base, field, is_dot) => {
             
-            emit_expr(c, ctx, base);
+
+
+
+
+
+            if (is_dot != 0) {
+                emit_lvalue_addr(c, ctx, base);
+            } else {
+                emit_expr(c, ctx, base);
+            }
             emit_u8(c, op_push_u64());
             emit_u64(c, field_offset(ctx, field));
             emit_u8(c, op_add());
@@ -2640,17 +2728,11 @@ void emit_stmt(VecU8* c, Ctx* ctx, Stmt* s) {
 
 
 
-            match (*base) {
-                Expr::Index(ib, idx) => {
-                    u64 stride = stride_of_expr(ctx, ib);
-                    emit_expr(c, ctx, ib);
-                    emit_expr(c, ctx, idx);
-                    emit_u8(c, op_push_u64());
-                    emit_u64(c, stride);
-                    emit_u8(c, op_mul());
-                    emit_u8(c, op_add());
-                }
-                _ => { emit_expr(c, ctx, base); }
+
+            if (is_dot != 0) {
+                emit_lvalue_addr(c, ctx, base);
+            } else {
+                emit_expr(c, ctx, base);
             }
             emit_u8(c, op_push_u64());
             emit_u64(c, field_offset(ctx, field));
@@ -3303,11 +3385,24 @@ void compile_program(Program* prog, VecU8* code, VecFunc* funcs) {
 
     Ctx sctx;
     ctx_init(&sctx);
+    
+
+
+
+
+
     u64 si = 0;
     while (si < prog->nstructs) {
         StructDef* sd = prog->structs[si];
+        register_struct_size(&sctx, sd->name, sd->fields, sd->nfields);
+        si = si + 1;
+    }
+    
+
+    si = 0;
+    while (si < prog->nstructs) {
+        StructDef* sd = prog->structs[si];
         register_struct(&sctx, sd->name, sd->fields, sd->nfields);
-        register_struct_size(&sctx, sd->name, sd->nfields);
         si = si + 1;
     }
 
