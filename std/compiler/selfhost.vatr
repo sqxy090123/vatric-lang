@@ -298,7 +298,33 @@ u64 scan_alnum(byte* src, u64 len, u64 pos) {
     return pos;
 }
 
+
+u8 is_hexdigit(u8 c) {
+    if (is_digit(c) != 0) { return 1; }
+    if (c >= 'a' && c <= 'f') { return 1; }
+    if (c >= 'A' && c <= 'F') { return 1; }
+    return 0;
+}
+
+
+
+
+
 u64 scan_digit(byte* src, u64 len, u64 pos) {
+    
+    if (pos + 1 < len && src[pos] == '0' &&
+        (src[pos + 1] == 'x' || src[pos + 1] == 'X')) {
+        pos = pos + 2;
+        while (pos < len) {
+            if (is_hexdigit(src[pos]) != 0) {
+                pos = pos + 1;
+            } else {
+                break;
+            }
+        }
+        return pos;
+    }
+    
     while (pos < len) {
         u8 c = src[pos];
         if (is_digit(c) != 0) {
@@ -1009,9 +1035,49 @@ i64 digit_val(u8 c) {
 }
 
 
+
+
+i64 hex_digit_val(u8 c) {
+    if (c == '0') { return 0; }
+    if (c == '1') { return 1; }
+    if (c == '2') { return 2; }
+    if (c == '3') { return 3; }
+    if (c == '4') { return 4; }
+    if (c == '5') { return 5; }
+    if (c == '6') { return 6; }
+    if (c == '7') { return 7; }
+    if (c == '8') { return 8; }
+    if (c == '9') { return 9; }
+    if (c == 'a') { return 10; }
+    if (c == 'b') { return 11; }
+    if (c == 'c') { return 12; }
+    if (c == 'd') { return 13; }
+    if (c == 'e') { return 14; }
+    if (c == 'f') { return 15; }
+    if (c == 'A') { return 10; }
+    if (c == 'B') { return 11; }
+    if (c == 'C') { return 12; }
+    if (c == 'D') { return 13; }
+    if (c == 'E') { return 14; }
+    if (c == 'F') { return 15; }
+    return 0;
+}
+
+
+
 i64 parse_int(byte* s) {
     i64 result = 0;
     u64 i = 0;
+    
+    if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) {
+        i = 2;
+        while (s[i] != 0) {
+            result = result * 16 + hex_digit_val(s[i]);
+            i = i + 1;
+        }
+        return result;
+    }
+    
     while (s[i] != 0) {
         result = result * 10 + digit_val(s[i]);
         i = i + 1;

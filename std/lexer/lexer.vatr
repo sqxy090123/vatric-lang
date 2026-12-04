@@ -194,7 +194,33 @@ u64 scan_alnum(byte* src, u64 len, u64 pos) {
     return pos;
 }
 
+/* Is `c` a hexadecimal digit (0-9, a-f, A-F)? */
+u8 is_hexdigit(u8 c) {
+    if (is_digit(c) != 0) { return 1; }
+    if (c >= 'a' && c <= 'f') { return 1; }
+    if (c >= 'A' && c <= 'F') { return 1; }
+    return 0;
+}
+
+/* Scan a numeric literal starting at `pos`. Handles decimal (default) and
+ * hexadecimal (`0x` / `0X` prefix, digits 0-9 a-f A-F). Returns the position
+ * just past the literal. For hex, the returned range includes the `0x` prefix
+ * so the token text is e.g. `0x1F`, which parse_int decodes. */
 u64 scan_digit(byte* src, u64 len, u64 pos) {
+    /* Hexadecimal: `0x` / `0X` followed by one or more hex digits. */
+    if (pos + 1 < len && src[pos] == '0' &&
+        (src[pos + 1] == 'x' || src[pos + 1] == 'X')) {
+        pos = pos + 2;
+        while (pos < len) {
+            if (is_hexdigit(src[pos]) != 0) {
+                pos = pos + 1;
+            } else {
+                break;
+            }
+        }
+        return pos;
+    }
+    /* Decimal. */
     while (pos < len) {
         u8 c = src[pos];
         if (is_digit(c) != 0) {

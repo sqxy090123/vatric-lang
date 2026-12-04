@@ -120,10 +120,50 @@ i64 digit_val(u8 c) {
     return 0;
 }
 
-/* Parse a non-negative decimal integer lexeme into an i64. */
+/* Value of a hexadecimal digit (0-9, a-f, A-F). Written in the same
+ * literal-return style as digit_val so Vatric's return-type inference sees
+ * only integer literals (avoiding u8 arithmetic on the return value). */
+i64 hex_digit_val(u8 c) {
+    if (c == '0') { return 0; }
+    if (c == '1') { return 1; }
+    if (c == '2') { return 2; }
+    if (c == '3') { return 3; }
+    if (c == '4') { return 4; }
+    if (c == '5') { return 5; }
+    if (c == '6') { return 6; }
+    if (c == '7') { return 7; }
+    if (c == '8') { return 8; }
+    if (c == '9') { return 9; }
+    if (c == 'a') { return 10; }
+    if (c == 'b') { return 11; }
+    if (c == 'c') { return 12; }
+    if (c == 'd') { return 13; }
+    if (c == 'e') { return 14; }
+    if (c == 'f') { return 15; }
+    if (c == 'A') { return 10; }
+    if (c == 'B') { return 11; }
+    if (c == 'C') { return 12; }
+    if (c == 'D') { return 13; }
+    if (c == 'E') { return 14; }
+    if (c == 'F') { return 15; }
+    return 0;
+}
+
+/* Parse an integer lexeme into an i64. Handles decimal (default) and
+ * hexadecimal (`0x` / `0X` prefix, matching the lexer's scan_digit). */
 i64 parse_int(byte* s) {
     i64 result = 0;
     u64 i = 0;
+    /* Hexadecimal: `0x` / `0X` prefix, then hex digits. */
+    if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) {
+        i = 2;
+        while (s[i] != 0) {
+            result = result * 16 + hex_digit_val(s[i]);
+            i = i + 1;
+        }
+        return result;
+    }
+    /* Decimal. */
     while (s[i] != 0) {
         result = result * 10 + digit_val(s[i]);
         i = i + 1;
