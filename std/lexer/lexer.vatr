@@ -300,7 +300,7 @@ void lex(byte* src, u64 len, mem::Arena* a, VecToken* toks) {
                     else if (d == 3) { dch = '3'; } else if (d == 4) { dch = '4'; }
                     else if (d == 5) { dch = '5'; } else if (d == 6) { dch = '6'; }
                     else if (d == 7) { dch = '7'; } else if (d == 8) { dch = '8'; }
-                    else { dch = '9'; }
+                    else if (d == 9) { dch = '9'; }
                     tmp[tn] = dch;
                     tn = tn + 1;
                     v = v / 10;
