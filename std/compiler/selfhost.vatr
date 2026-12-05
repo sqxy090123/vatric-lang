@@ -1652,7 +1652,22 @@ Stmt* parse_array_decl(Parser* p) {
     if (elem_ptr != 0) { tystr[k] = '*'; k = k + 1; }
     tystr[k] = ';'; k = k + 1;
     tystr[k] = ' '; k = k + 1;
-    tystr[k] = size_digit_char(nsize);
+    
+
+
+
+    i64 p10 = 1;
+    u64 rem = sdigits - 1;
+    while (rem > 0) { p10 = p10 * 10; rem = rem - 1; }
+    u64 dcount = 0;
+    while (dcount < sdigits) {
+        i64 hi = nsize / p10;
+        i64 lo = nsize / (p10 * 10);
+        tystr[k] = size_digit_char(hi - lo * 10);
+        k = k + 1;
+        p10 = p10 / 10;
+        dcount = dcount + 1;
+    }
     tystr[k] = ']'; k = k + 1;
     tystr[k] = 0;
     return new_var_decl(p->a, name.value, tystr, 0);
@@ -2360,6 +2375,11 @@ struct Ctx {
     u64* variant_tags;
     u64 nvariants;
     u64 variant_cap;
+    
+
+
+    u8 has_error;
+    byte* error_msg;
 }
 
 u64 loop_max() { return 8; }
@@ -2398,6 +2418,8 @@ void ctx_init(Ctx* ctx) {
     ctx->variant_tags = malloc(field_off_cap0() * 8);
     ctx->nvariants = 0;
     ctx->variant_cap = field_off_cap0();
+    ctx->has_error = 0;
+    ctx->error_msg = 0;
 }
 
 
@@ -2432,11 +2454,81 @@ void register_struct_size(Ctx* ctx, byte* name, FieldDef* fields, u64 nfields) {
 
 
 
+
+
+
+
+
+
+u8 is_array_type(byte* ty) {
+    if (ty == 0) { return 0; }
+    if (ty[0] == '[') { return 1; }
+    return 0;
+}
+
+
+
+u64 arr_digit(u8 c) {
+    if (c == '0') { return 0; }
+    if (c == '1') { return 1; }
+    if (c == '2') { return 2; }
+    if (c == '3') { return 3; }
+    if (c == '4') { return 4; }
+    if (c == '5') { return 5; }
+    if (c == '6') { return 6; }
+    if (c == '7') { return 7; }
+    if (c == '8') { return 8; }
+    return 9;
+}
+
+
+u64 array_count(byte* ty) {
+    u64 i = 1; 
+    while (ty[i] != 0 && ty[i] != ';') { i = i + 1; }
+    if (ty[i] == ';') { i = i + 1; }
+    if (ty[i] == ' ') { i = i + 1; }
+    u64 val = 0;
+    while (ty[i] != 0 && ty[i] != ']') {
+        val = val * 10 + arr_digit(ty[i]);
+        i = i + 1;
+    }
+    return val;
+}
+
+
+
+
+
+
+u64 array_elem_size(Ctx* ctx, byte* ty) {
+    u64 i = 1;
+    u64 en = 0;
+    while (ty[i] != 0 && ty[i] != ';') { en = en + 1; i = i + 1; }
+    
+    if (en > 0 && ty[i - 1] == '*') { return 8; }
+    
+    if (en == 3 && ty[1] == 'i' && ty[2] == '6' && ty[3] == '4') { return 8; }
+    if (en == 3 && ty[1] == 'u' && ty[2] == '6' && ty[3] == '4') { return 8; }
+    if (ctx->has_error == 0) {
+        ctx->has_error = 1;
+        ctx->error_msg = "error: small-element arrays not supported yet (only 8-byte elements: i64/u64/pointer)";
+    }
+    return 0;
+}
+
+
+
+
 u64 size_of_type(Ctx* ctx, byte* ty) {
     u64 n = 0;
     while (ty[n] != 0) { n = n + 1; }
     
     if (n > 0 && ty[n - 1] == '*') { return 8; }
+    if (is_array_type(ty) != 0) {
+        u64 esz = array_elem_size(ctx, ty);
+        if (ctx->has_error != 0) { return 0; }
+        return array_count(ty) * esz;
+    }
     if (streq(ty, "byte") != 0 || streq(ty, "u8") != 0) { return 1; }
     if (streq(ty, "i64") != 0 || streq(ty, "u64") != 0) { return 8; }
     
@@ -2485,6 +2577,13 @@ u64 elem_stride(Ctx* ctx, byte* ty) {
             i = i + 1;
         }
         return 8;
+    }
+    
+
+    if (is_array_type(ty) != 0) {
+        u64 esz = array_elem_size(ctx, ty);
+        if (ctx->has_error != 0) { return 8; }
+        return esz;
     }
     return size_of_type(ctx, ty);
 }
@@ -2630,7 +2729,16 @@ u64 native_lookup(byte* name) {
 
 
 u64 ctx_declare(Ctx* ctx, byte* name, byte* ty) {
-    if (ctx->nlocals == ctx->cap) {
+    
+
+
+
+
+
+
+    u64 nslots = size_of_type(ctx, ty) / 8;
+    if (nslots < 1) { nslots = 1; }
+    while (ctx->nlocals + nslots > ctx->cap) {
         u64 nc = ctx->cap * 2;
         byte** nn = malloc(nc * 8);
         byte** nt = malloc(nc * 8);
@@ -2649,12 +2757,6 @@ u64 ctx_declare(Ctx* ctx, byte* name, byte* ty) {
     ctx->names[ctx->nlocals] = name;
     ctx->types[ctx->nlocals] = ty;
     u64 slot = ctx->nlocals;
-    
-
-
-
-    u64 nslots = size_of_type(ctx, ty) / 8;
-    if (nslots < 1) { nslots = 1; }
     
 
 
@@ -2767,6 +2869,28 @@ u64 stride_of_expr(Ctx* ctx, Expr* base) {
 
 
 
+
+
+
+
+
+void emit_index_base(VecU8* c, Ctx* ctx, Expr* base) {
+    if (base != 0) {
+        match (*base) {
+            Expr::Var(name) => {
+                u64 slot = ctx_lookup(ctx, name);
+                if (is_array_type(ctx_type_of(ctx, slot)) != 0) {
+                    emit_u8(c, op_addr());
+                    emit_slot(c, slot);
+                    return;
+                }
+            }
+            _ => { }
+        }
+    }
+    emit_expr(c, ctx, base);
+}
+
 void emit_lvalue_addr(VecU8* c, Ctx* ctx, Expr* e) {
     if (e == 0) { return; }
     match (*e) {
@@ -2787,7 +2911,7 @@ void emit_lvalue_addr(VecU8* c, Ctx* ctx, Expr* e) {
         Expr::Index(base, idx) => {
             
             u64 stride = stride_of_expr(ctx, base);
-            emit_expr(c, ctx, base);
+            emit_index_base(c, ctx, base);
             emit_expr(c, ctx, idx);
             emit_u8(c, op_push_u64());
             emit_u64(c, stride);
@@ -2865,7 +2989,7 @@ void emit_expr(VecU8* c, Ctx* ctx, Expr* e) {
             
 
             u64 stride = stride_of_expr(ctx, base);
-            emit_expr(c, ctx, base);
+            emit_index_base(c, ctx, base);
             emit_expr(c, ctx, idx);
             emit_u8(c, op_push_u64());
             emit_u64(c, stride);
@@ -2885,7 +3009,7 @@ void emit_expr(VecU8* c, Ctx* ctx, Expr* e) {
                 }
                 Expr::Index(base, idx) => {
                     u64 stride = stride_of_expr(ctx, base);
-                    emit_expr(c, ctx, base);
+                    emit_index_base(c, ctx, base);
                     emit_expr(c, ctx, idx);
                     emit_u8(c, op_push_u64());
                     emit_u64(c, stride);
@@ -3001,7 +3125,7 @@ void emit_stmt(VecU8* c, Ctx* ctx, Stmt* s) {
         Stmt::IndexStore(base, idx, value) => {
             
             u64 stride = stride_of_expr(ctx, base);
-            emit_expr(c, ctx, base);
+            emit_index_base(c, ctx, base);
             emit_expr(c, ctx, idx);
             emit_u8(c, op_push_u64());
             emit_u64(c, stride);
@@ -3645,7 +3769,12 @@ u8 low8_i(i64 v) {
 
 
 
-void compile_program(Program* prog, VecU8* code, VecFunc* funcs) {
+
+
+
+
+i32 compile_program(Program* prog, VecU8* code, VecFunc* funcs, byte** err_msg) {
+    if (err_msg != 0) { *err_msg = 0; }
     u64 nf = prog->nfuncs;
 
     
@@ -3692,6 +3821,13 @@ void compile_program(Program* prog, VecU8* code, VecFunc* funcs) {
          }
          ei = ei + 1;
      }
+
+    
+
+    if (sctx.has_error != 0) {
+        if (err_msg != 0) { *err_msg = sctx.error_msg; }
+        return 1;
+    }
 
     
     u64 i = 0;
@@ -3743,6 +3879,12 @@ void compile_program(Program* prog, VecU8* code, VecFunc* funcs) {
         u64 off = code->len;
         emit_block(code, &ctx, fd->body, fd->nbody);
         
+
+        if (ctx.has_error != 0) {
+            if (err_msg != 0) { *err_msg = ctx.error_msg; }
+            return 1;
+        }
+        
         emit_u8(code, op_push_i64());
         emit_i64(code, 0);
         emit_u8(code, op_ret());
@@ -3756,6 +3898,7 @@ void compile_program(Program* prog, VecU8* code, VecFunc* funcs) {
     }
     free(sctx.field_names);
     free(sctx.field_offsets);
+    return 0;
 }
 
 /* ==== end codegen ==== */
@@ -3788,6 +3931,11 @@ struct Out {
     byte* data;
     u64 len;
     u64 cap;
+    
+
+
+
+    u8 has_narrow_err;
 }
 
 u64 out_reserve(Out* o, u64 extra) {
@@ -4315,12 +4463,59 @@ void emit_c_match_head(CEmitCtx* cx, Out* o, Expr* e) {
 }
 
 
+
+
+
+u8 cemit_narrow_array_elem(byte* ty) {
+    u64 i = 1;
+    u64 en = 0;
+    while (ty[i] != 0 && ty[i] != ';') { en = en + 1; i = i + 1; }
+    if (en > 0 && ty[i - 1] == '*') { return 0; }
+    if (en == 3 && ty[1] == 'i' && ty[2] == '6' && ty[3] == '4') { return 0; }
+    if (en == 3 && ty[1] == 'u' && ty[2] == '6' && ty[3] == '4') { return 0; }
+    return 1;
+}
+
+
+
+
+
+
+
+
+void emit_array_vardecl(CEmitCtx* cx, Out* o, byte* name, byte* ty, Expr* init) {
+    if (cemit_narrow_array_elem(ty) != 0) {
+        o->has_narrow_err = 1;
+        return;
+    }
+    u64 i = 1; 
+    u64 elem_start = i;
+    while (ty[i] != 0 && ty[i] != ';') { i = i + 1; }
+    u64 elem_len = i - elem_start;
+    out_ctype_base(cx, o, &ty[elem_start], elem_len);
+    if (ty[i] == ';') { i = i + 1; }
+    if (ty[i] == ' ') { i = i + 1; }
+    out_str(o, " ");
+    out_str(o, name);
+    out_str(o, "[");
+    while (ty[i] != 0 && ty[i] != ']') { out_ch(o, ty[i]); i = i + 1; }
+    out_str(o, "]");
+    if (init != 0) { out_str(o, " = "); emit_c_expr(cx, o, init); }
+    out_str(o, ";\n");
+}
+
 void emit_c_stmt(CEmitCtx* cx, Out* o, Stmt* s, u64 ind) {
     if (s == 0) { return; }
     u64 k = 0;
     while (k < ind) { out_str(o, "    "); k = k + 1; }
     match (*s) {
         Stmt::VarDecl(name, ty, init) => {
+            
+
+            if (ty[0] == '[') {
+                emit_array_vardecl(cx, o, name, ty, init);
+                cectx_vars_add(cx, name, ty);
+            } else {
             
 
             u64 tn = 0;
@@ -4349,6 +4544,7 @@ void emit_c_stmt(CEmitCtx* cx, Out* o, Stmt* s, u64 ind) {
             }
             out_str(o, ";\n");
             if (decl_ty != 0) { cectx_vars_add(cx, name, decl_ty); }
+            }
         }
         Stmt::AssignStmt(name, value) => {
             out_str(o, name);
@@ -4778,7 +4974,16 @@ i32 run_c_target(Program* prog, byte* out_path) {
     out.data = malloc(65536);
     out.len = 0;
     out.cap = 65536;
+    out.has_narrow_err = 0;
     emit_c_program(&out, prog);
+    
+
+    if (out.has_narrow_err != 0) {
+        __vatr_print("error: small-element arrays not supported yet (only 8-byte elements: i64/u64/pointer)");
+        __vatr_print("\n");
+        free(out.data);
+        return 1;
+    }
 
     void* fo = fopen(out_path, "wb");
     if (fo == 0) {
@@ -4891,7 +5096,18 @@ i32 main() {
     funcs.data = malloc(fcap * 48);
     funcs.len = 0;
     funcs.cap = fcap;
-    compile_program(prog, &code, &funcs);
+    byte* cg_err = 0;
+    i32 cg_rc = compile_program(prog, &code, &funcs, &cg_err);
+    if (cg_rc != 0) {
+        if (cg_err != 0) { __vatr_print(cg_err); __vatr_print("\n"); }
+        else { __vatr_print("vatc: codegen error\n"); }
+        arena_free(&a);
+        free(src);
+        free(toks.data);
+        free(code.data);
+        free(funcs.data);
+        return 1;
+    }
 
     
     VecU8 file;

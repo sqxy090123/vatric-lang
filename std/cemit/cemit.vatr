@@ -27,6 +27,11 @@ struct Out {
     byte* data;
     u64 len;
     u64 cap;
+    /* Fatal-error flag: set when an array with a narrow (non-8-byte) element is
+     * encountered. The C backend could emit such arrays natively, but the VM
+     * backend cannot pack them consistently, so the language rejects them on
+     * both paths. run_c_target checks this and aborts before gcc. */
+    u8 has_narrow_err;
 }
 
 u64 out_reserve(Out* o, u64 extra) {
@@ -554,6 +559,19 @@ void emit_c_match_head(CEmitCtx* cx, Out* o, ast::Expr* e) {
 }
 
 /* Emit one statement (subset). `ind` is the indentation level. */
+/* Does "[elem; N]" name a narrow (non-8-byte) element? Narrow-element arrays
+ * are rejected on the C backend too, so the language stays consistent with the
+ * VM backend (which cannot pack them). Returns 1 if the element is narrow. */
+u8 cemit_narrow_array_elem(byte* ty) {
+    u64 i = 1;
+    u64 en = 0;
+    while (ty[i] != 0 && ty[i] != ';') { en = en + 1; i = i + 1; }
+    if (en > 0 && ty[i - 1] == '*') { return 0; }
+    if (en == 3 && ty[1] == 'i' && ty[2] == '6' && ty[3] == '4') { return 0; }
+    if (en == 3 && ty[1] == 'u' && ty[2] == '6' && ty[3] == '4') { return 0; }
+    return 1;
+}
+
 /* Emit a local array declaration. The declared type is the encoded string
  * "[elem; size]" produced by the parser. Lower it to C's declarator syntax
  * `elem_ctype name[size];` -- the [size] must come after the name, so this
@@ -562,6 +580,10 @@ void emit_c_match_head(CEmitCtx* cx, Out* o, ast::Expr* e) {
  * the existing type string, avoiding a local buffer (the VM backend does not
  * yet support local array slots, so cemit must not allocate any). */
 void emit_array_vardecl(CEmitCtx* cx, Out* o, byte* name, byte* ty, ast::Expr* init) {
+    if (cemit_narrow_array_elem(ty) != 0) {
+        o->has_narrow_err = 1;
+        return;
+    }
     u64 i = 1; /* skip the leading '[' */
     u64 elem_start = i;
     while (ty[i] != 0 && ty[i] != ';') { i = i + 1; }

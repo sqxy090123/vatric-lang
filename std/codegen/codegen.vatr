@@ -209,6 +209,11 @@ struct Ctx {
     u64* variant_tags;
     u64 nvariants;
     u64 variant_cap;
+    /* Fatal-codegen error state, set by the narrow-array guard. compile_program
+     * propagates this to the driver, which prints error_msg and aborts. Used
+     * instead of calling exit() here so error reporting stays in main. */
+    u8 has_error;
+    byte* error_msg;
 }
 
 u64 loop_max() { return 8; }
@@ -247,6 +252,8 @@ void ctx_init(Ctx* ctx) {
     ctx->variant_tags = malloc(field_off_cap0() * 8);
     ctx->nvariants = 0;
     ctx->variant_cap = field_off_cap0();
+    ctx->has_error = 0;
+    ctx->error_msg = 0;
 }
 
 /* Register a struct's TOTAL byte size by summing its fields' slot sizes.
@@ -279,13 +286,83 @@ void register_struct_size(Ctx* ctx, byte* name, ast::FieldDef* fields, u64 nfiel
     ctx->nsizes = ctx->nsizes + 1;
 }
 
+/* ---- local array type strings ("[elem; N]") ----
+ * A local array's declared type is the encoded string the parser builds, e.g.
+ * "[i64; 3]". The VM lays every element on a whole 8-byte slot, so an array of
+ * 8-byte elements (i64/u64/pointer) maps onto N contiguous slots and its
+ * element stride (8) matches the C backend's native stride bit-for-bit. Arrays
+ * of narrow elements (i32/byte) would pack in C but occupy full slots in the
+ * VM, so they are rejected at compile time rather than silently mismatched. */
+
+u8 is_array_type(byte* ty) {
+    if (ty == 0) { return 0; }
+    if (ty[0] == '[') { return 1; }
+    return 0;
+}
+
+/* Decimal digit character -> its value (0-9), as u64 so array_count can
+ * accumulate without mixing i64 and u64 arithmetic. */
+u64 arr_digit(u8 c) {
+    if (c == '0') { return 0; }
+    if (c == '1') { return 1; }
+    if (c == '2') { return 2; }
+    if (c == '3') { return 3; }
+    if (c == '4') { return 4; }
+    if (c == '5') { return 5; }
+    if (c == '6') { return 6; }
+    if (c == '7') { return 7; }
+    if (c == '8') { return 8; }
+    return 9;
+}
+
+/* Element count N from "[elem; N]". */
+u64 array_count(byte* ty) {
+    u64 i = 1; /* skip '[' */
+    while (ty[i] != 0 && ty[i] != ';') { i = i + 1; }
+    if (ty[i] == ';') { i = i + 1; }
+    if (ty[i] == ' ') { i = i + 1; }
+    u64 val = 0;
+    while (ty[i] != 0 && ty[i] != ']') {
+        val = val * 10 + arr_digit(ty[i]);
+        i = i + 1;
+    }
+    return val;
+}
+
+/* Element type size for "[elem; N]". Rejects anything that is not a supported
+ * 8-byte element by setting the context's fatal error (the VM's 8-byte slots
+ * cannot pack narrow elements the way C does). Returns 8 for a valid element,
+ * 0 after setting an error. Inspects the element substring in place (no local
+ * buffer -- the parser has no `type name[size]` form to declare one). */
+u64 array_elem_size(Ctx* ctx, byte* ty) {
+    u64 i = 1;
+    u64 en = 0;
+    while (ty[i] != 0 && ty[i] != ';') { en = en + 1; i = i + 1; }
+    /* pointer element ("T*") -> 8 bytes */
+    if (en > 0 && ty[i - 1] == '*') { return 8; }
+    /* i64 / u64 -> 8 bytes */
+    if (en == 3 && ty[1] == 'i' && ty[2] == '6' && ty[3] == '4') { return 8; }
+    if (en == 3 && ty[1] == 'u' && ty[2] == '6' && ty[3] == '4') { return 8; }
+    if (ctx->has_error == 0) {
+        ctx->has_error = 1;
+        ctx->error_msg = "error: small-element arrays not supported yet (only 8-byte elements: i64/u64/pointer)";
+    }
+    return 0;
+}
+
 /* Size in bytes of a value of the given type string. Pointers are 8; byte/u8
- * are 1; i64/u64 are 8; a struct name is its registered size; unknown -> 8. */
+ * are 1; i64/u64 are 8; a struct name is its registered size; unknown -> 8.
+ * An array "[elem; N]" of 8-byte elements occupies N contiguous slots. */
 u64 size_of_type(Ctx* ctx, byte* ty) {
     u64 n = 0;
     while (ty[n] != 0) { n = n + 1; }
     /* pointer type: "T*" -> 8 bytes */
     if (n > 0 && ty[n - 1] == '*') { return 8; }
+    if (is_array_type(ty) != 0) {
+        u64 esz = array_elem_size(ctx, ty);
+        if (ctx->has_error != 0) { return 0; }
+        return array_count(ty) * esz;
+    }
     if (lx::streq(ty, "byte") != 0 || lx::streq(ty, "u8") != 0) { return 1; }
     if (lx::streq(ty, "i64") != 0 || lx::streq(ty, "u64") != 0) { return 8; }
     /* struct name? */
@@ -334,6 +411,13 @@ u64 elem_stride(Ctx* ctx, byte* ty) {
             i = i + 1;
         }
         return 8;
+    }
+    /* array "[elem; N]": indexing strides by one element (8 bytes), not the
+     * whole array's byte size that size_of_type would return. */
+    if (is_array_type(ty) != 0) {
+        u64 esz = array_elem_size(ctx, ty);
+        if (ctx->has_error != 0) { return 8; }
+        return esz;
     }
     return size_of_type(ctx, ty);
 }
@@ -479,7 +563,16 @@ u64 native_lookup(byte* name) {
  * the declared type name ("" for inferred/unknown). Tracks max_locals so the
  * function's n_locals reflects the high-water mark across all scopes. */
 u64 ctx_declare(Ctx* ctx, byte* name, byte* ty) {
-    if (ctx->nlocals == ctx->cap) {
+    /* A value struct or array occupies size/8 contiguous slots (each VM slot is
+     * 8 bytes). Reserving all of them here means the NEXT declared local gets a
+     * slot AFTER the whole aggregate, so its fields/elements (which live at
+     * base+offset) never overlap a later variable. Scalars/pointers occupy
+     * exactly 1 slot. Compute nslots first so the capacity check below reserves
+     * room for the base slot AND every reserved slot -- growing only on
+     * `nlocals == cap` would overflow the buffers for a large array/struct. */
+    u64 nslots = size_of_type(ctx, ty) / 8;
+    if (nslots < 1) { nslots = 1; }
+    while (ctx->nlocals + nslots > ctx->cap) {
         u64 nc = ctx->cap * 2;
         byte** nn = malloc(nc * 8);
         byte** nt = malloc(nc * 8);
@@ -498,12 +591,6 @@ u64 ctx_declare(Ctx* ctx, byte* name, byte* ty) {
     ctx->names[ctx->nlocals] = name;
     ctx->types[ctx->nlocals] = ty;
     u64 slot = ctx->nlocals;
-    /* A value struct occupies size/8 contiguous slots (each VM slot is 8
-     * bytes). Reserving all of them here means the NEXT declared local gets a
-     * slot AFTER the whole struct, so its fields (which live at base+offset)
-     * never overlap a later variable. Scalars/pointers occupy exactly 1 slot. */
-    u64 nslots = size_of_type(ctx, ty) / 8;
-    if (nslots < 1) { nslots = 1; }
     /* The reserved slots beyond the base hold no name. Initialize them to ""
      * so ctx_lookup's high->low streq walk (which now scans these slots)
      * never dereferences an uninitialized pointer. */
@@ -616,6 +703,28 @@ u64 stride_of_expr(Ctx* ctx, ast::Expr* base) {
  * Pointer bases (`p->a`) are handled by the caller via emit_expr (which loads
  * the pointer value = the address). Supported lvalues: Var (ADDR), Member
  * (recurse + offset), Index (base + idx*stride). */
+/* Push the ADDRESS of an index base onto the stack (no deref). For a pointer
+ * base this is its loaded value (the pointer IS the base address). For a LOCAL
+ * ARRAY base the variable's slot holds element[0], so loading it would push the
+ * wrong thing -- we must push &slot instead, which the contiguous slot layout
+ * makes the address of element[0]. */
+void emit_index_base(VecU8* c, Ctx* ctx, ast::Expr* base) {
+    if (base != 0) {
+        match (*base) {
+            ast::Expr::Var(name) => {
+                u64 slot = ctx_lookup(ctx, name);
+                if (is_array_type(ctx_type_of(ctx, slot)) != 0) {
+                    emit_u8(c, op_addr());
+                    emit_slot(c, slot);
+                    return;
+                }
+            }
+            _ => { }
+        }
+    }
+    emit_expr(c, ctx, base);
+}
+
 void emit_lvalue_addr(VecU8* c, Ctx* ctx, ast::Expr* e) {
     if (e == 0) { return; }
     match (*e) {
@@ -636,7 +745,7 @@ void emit_lvalue_addr(VecU8* c, Ctx* ctx, ast::Expr* e) {
         ast::Expr::Index(base, idx) => {
             /* address of base[idx] = base + idx*stride (no deref) */
             u64 stride = stride_of_expr(ctx, base);
-            emit_expr(c, ctx, base);
+            emit_index_base(c, ctx, base);
             emit_expr(c, ctx, idx);
             emit_u8(c, op_push_u64());
             emit_u64(c, stride);
@@ -714,7 +823,7 @@ void emit_expr(VecU8* c, Ctx* ctx, ast::Expr* e) {
             /* `base[idx]`: address = base + idx*stride, then DEREF. The stride
              * is the base's element size (type-based). */
             u64 stride = stride_of_expr(ctx, base);
-            emit_expr(c, ctx, base);
+            emit_index_base(c, ctx, base);
             emit_expr(c, ctx, idx);
             emit_u8(c, op_push_u64());
             emit_u64(c, stride);
@@ -734,7 +843,7 @@ void emit_expr(VecU8* c, Ctx* ctx, ast::Expr* e) {
                 }
                 ast::Expr::Index(base, idx) => {
                     u64 stride = stride_of_expr(ctx, base);
-                    emit_expr(c, ctx, base);
+                    emit_index_base(c, ctx, base);
                     emit_expr(c, ctx, idx);
                     emit_u8(c, op_push_u64());
                     emit_u64(c, stride);
@@ -850,7 +959,7 @@ void emit_stmt(VecU8* c, Ctx* ctx, ast::Stmt* s) {
         ast::Stmt::IndexStore(base, idx, value) => {
             /* `base[idx] = value`: address = base + idx*stride; STOREF. */
             u64 stride = stride_of_expr(ctx, base);
-            emit_expr(c, ctx, base);
+            emit_index_base(c, ctx, base);
             emit_expr(c, ctx, idx);
             emit_u8(c, op_push_u64());
             emit_u64(c, stride);
@@ -1494,7 +1603,12 @@ u8 low8_i(i64 v) {
  * All functions live in one blob, so the relative jump offsets computed by
  * patch_le32 (target - (patch_pos + 3)) stay correct regardless of how many
  * functions precede a given one. */
-void compile_program(ast::Program* prog, VecU8* code, VecFunc* funcs) {
+/* Compile every function body into the shared bytecode blob. Returns 0 on
+ * success, or 1 if a fatal codegen error was recorded (e.g. a narrow-element
+ * local array); on error *err_msg is set to a static description for the
+ * driver to print. */
+i32 compile_program(ast::Program* prog, VecU8* code, VecFunc* funcs, byte** err_msg) {
+    if (err_msg != 0) { *err_msg = 0; }
     u64 nf = prog->nfuncs;
 
     /* shared function-name table (byte**) used for CALL index resolution */
@@ -1541,6 +1655,13 @@ void compile_program(ast::Program* prog, VecU8* code, VecFunc* funcs) {
          }
          ei = ei + 1;
      }
+
+    /* A narrow-element array field in any struct is fatal (the VM cannot pack
+     * it consistently with the C backend). Bail before emitting anything. */
+    if (sctx.has_error != 0) {
+        if (err_msg != 0) { *err_msg = sctx.error_msg; }
+        return 1;
+    }
 
     /* pass 1: register names + signatures */
     u64 i = 0;
@@ -1591,6 +1712,12 @@ void compile_program(ast::Program* prog, VecU8* code, VecFunc* funcs) {
         }
         u64 off = code->len;
         emit_block(code, &ctx, fd->body, fd->nbody);
+        /* A narrow-element local array in this function is fatal. Bail before
+         * the (garbage) bytecode can be assembled. */
+        if (ctx.has_error != 0) {
+            if (err_msg != 0) { *err_msg = ctx.error_msg; }
+            return 1;
+        }
         /* fallback return so the body never runs off its end */
         emit_u8(code, op_push_i64());
         emit_i64(code, 0);
@@ -1605,4 +1732,5 @@ void compile_program(ast::Program* prog, VecU8* code, VecFunc* funcs) {
     }
     free(sctx.field_names);
     free(sctx.field_offsets);
+    return 0;
 }

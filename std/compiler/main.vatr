@@ -100,7 +100,16 @@ i32 run_c_target(ast::Program* prog, byte* out_path) {
     out.data = malloc(65536);
     out.len = 0;
     out.cap = 65536;
+    out.has_narrow_err = 0;
     ce::emit_c_program(&out, prog);
+    /* Narrow-element arrays are rejected on the C backend too, matching the VM
+     * backend, so a program either compiles for both or neither. */
+    if (out.has_narrow_err != 0) {
+        __vatr_print("error: small-element arrays not supported yet (only 8-byte elements: i64/u64/pointer)");
+        __vatr_print("\n");
+        free(out.data);
+        return 1;
+    }
 
     void* fo = fopen(out_path, "wb");
     if (fo == 0) {
@@ -213,7 +222,18 @@ i32 main() {
     funcs.data = malloc(fcap * 48);
     funcs.len = 0;
     funcs.cap = fcap;
-    cg::compile_program(prog, &code, &funcs);
+    byte* cg_err = 0;
+    i32 cg_rc = cg::compile_program(prog, &code, &funcs, &cg_err);
+    if (cg_rc != 0) {
+        if (cg_err != 0) { __vatr_print(cg_err); __vatr_print("\n"); }
+        else { __vatr_print("vatc: codegen error\n"); }
+        mem::arena_free(&a);
+        free(src);
+        free(toks.data);
+        free(code.data);
+        free(funcs.data);
+        return 1;
+    }
 
     /* 4) assemble the module image (one record per function) */
     cg::VecU8 file;
