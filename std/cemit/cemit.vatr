@@ -516,8 +516,17 @@ void emit_c_expr(CEmitCtx* cx, Out* o, ast::Expr* e) {
                 emit_c_expr(cx, o, args[i]);
                 i = i + 1;
             }
-            out_str(o, " } }");
-            }
+             out_str(o, " } }");
+             }
+         }
+        ast::Expr::EnumAsInt(inner) => {
+            /* `enum_value as i64`: emit an explicit cast to int64_t. The
+             * payload-less enum value already IS its tag at runtime, so this is
+             * a value pass-through; the cast just makes the C expression's type
+             * explicit (and keeps strict-compilation warnings quiet). */
+            out_str(o, "(int64_t)(");
+            emit_c_expr(cx, o, inner);
+            out_str(o, ")");
         }
         _ => { }
     }

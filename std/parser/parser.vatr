@@ -376,7 +376,25 @@ ast::Expr* parse_primary(Parser* p) {
                 if (p->failed != 0) { return 0; }
                 e = ast::new_index(p->a, e, idx);
             } else {
-                break;
+                if (lx::lex_tok_is_as(p_peek(p)) != 0) {
+                    /* `expr as int_type` -- enum-to-integer cast. `as` is a
+                     * contextual keyword here (postfix position), so an
+                     * identifier named `as` elsewhere is unaffected. */
+                    p_advance(p); /* 'as' */
+                    lx::Token ty = p_expect(p, lx::TokenKind::IDENT, "expected integer type after 'as'");
+                    if (p->failed != 0) { return 0; }
+                    /* Phase 1: only integer types are valid cast targets. */
+                    if (lx::streq(ty.value, "i64") == 0 &&
+                        lx::streq(ty.value, "i32") == 0 &&
+                        lx::streq(ty.value, "u64") == 0 &&
+                        lx::streq(ty.value, "u8") == 0) {
+                        p_error(p, "'as' currently supports integer types only (i64/i32/u64/u8)", ty);
+                        return 0;
+                    }
+                    e = ast::new_enum_as_int(p->a, e);
+                } else {
+                    break;
+                }
             }
         }
     }

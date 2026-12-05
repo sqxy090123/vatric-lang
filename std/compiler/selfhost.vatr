@@ -244,6 +244,17 @@ u8 lex_tok_is_align(Token t) {
 }
 
 
+
+
+
+
+u8 lex_tok_is_as(Token t) {
+    if (t.kind != TokenKind::IDENT && t.kind != TokenKind::KEYWORD) { return 0; }
+    if (streq(t.value, "as") != 0) { return 1; }
+    return 0;
+}
+
+
 i64 is_keyword(byte* w) {
     if (streq(w, "public") != 0) { return 1; }
     if (streq(w, "private") != 0) { return 1; }
@@ -608,7 +619,8 @@ enum Expr {
     LogNot(Expr*),
     Member(Expr*, byte*, u8),
     Index(Expr*, Expr*),
-    EnumConstruct(byte*, byte*, Expr**, u64)
+    EnumConstruct(byte*, byte*, Expr**, u64),
+    EnumAsInt(Expr*)
 }
 
 
@@ -801,6 +813,18 @@ Expr* new_enum_construct(Arena* a, byte* enum_name, byte* variant_name,
                          Expr** args, u64 nargs) {
     Expr* e = arena_alloc(a, node_sz());
     *e = Expr::EnumConstruct(enum_name, variant_name, args, nargs);
+    return e;
+}
+
+
+
+
+
+
+
+Expr* new_enum_as_int(Arena* a, Expr* inner) {
+    Expr* e = arena_alloc(a, node_sz());
+    *e = Expr::EnumAsInt(inner);
     return e;
 }
 
@@ -1346,7 +1370,25 @@ Expr* parse_primary(Parser* p) {
                 if (p->failed != 0) { return 0; }
                 e = new_index(p->a, e, idx);
             } else {
-                break;
+                if (lex_tok_is_as(p_peek(p)) != 0) {
+                    
+
+
+                    p_advance(p); 
+                    Token ty = p_expect(p, TokenKind::IDENT, "expected integer type after 'as'");
+                    if (p->failed != 0) { return 0; }
+                    
+                    if (streq(ty.value, "i64") == 0 &&
+                        streq(ty.value, "i32") == 0 &&
+                        streq(ty.value, "u64") == 0 &&
+                        streq(ty.value, "u8") == 0) {
+                        p_error(p, "'as' currently supports integer types only (i64/i32/u64/u8)", ty);
+                        return 0;
+                    }
+                    e = new_enum_as_int(p->a, e);
+                } else {
+                    break;
+                }
             }
         }
     }
@@ -2227,6 +2269,13 @@ struct Ctx {
     u64* ssizes;
     u64 nsizes;
     u64 s_cap;
+    
+
+
+    byte** variant_names;
+    u64* variant_tags;
+    u64 nvariants;
+    u64 variant_cap;
 }
 
 u64 loop_max() { return 8; }
@@ -2261,6 +2310,10 @@ void ctx_init(Ctx* ctx) {
     ctx->ssizes = malloc(field_off_cap0() * 8);
     ctx->nsizes = 0;
     ctx->s_cap = field_off_cap0();
+    ctx->variant_names = malloc(field_off_cap0() * 8);
+    ctx->variant_tags = malloc(field_off_cap0() * 8);
+    ctx->nvariants = 0;
+    ctx->variant_cap = field_off_cap0();
 }
 
 
@@ -2435,6 +2488,44 @@ u64 field_offset(Ctx* ctx, byte* name) {
     while (i < ctx->nfield_offsets) {
         if (streq(ctx->field_names[i], name) != 0) {
             return ctx->field_offsets[i];
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+
+
+
+void register_enum_variant(Ctx* ctx, byte* variant_name, u64 tag) {
+    if (ctx->nvariants == ctx->variant_cap) {
+        u64 nc = ctx->variant_cap * 2;
+        byte** nn = malloc(nc * 8);
+        u64* nt = malloc(nc * 8);
+        u64 j = 0;
+        while (j < ctx->nvariants) {
+            nn[j] = ctx->variant_names[j];
+            nt[j] = ctx->variant_tags[j];
+            j = j + 1;
+        }
+        free(ctx->variant_names);
+        free(ctx->variant_tags);
+        ctx->variant_names = nn;
+        ctx->variant_tags = nt;
+        ctx->variant_cap = nc;
+    }
+    ctx->variant_names[ctx->nvariants] = variant_name;
+    ctx->variant_tags[ctx->nvariants] = tag;
+    ctx->nvariants = ctx->nvariants + 1;
+}
+
+
+
+u64 variant_tag(Ctx* ctx, byte* name) {
+    u64 i = 0;
+    while (i < ctx->nvariants) {
+        if (streq(ctx->variant_names[i], name) != 0) {
+            return ctx->variant_tags[i];
         }
         i = i + 1;
     }
@@ -2740,6 +2831,22 @@ void emit_expr(VecU8* c, Ctx* ctx, Expr* e) {
             
             emit_expr(c, ctx, inner);
             emit_u8(c, op_lognot());
+        }
+        Expr::EnumConstruct(ename, vname, args, nargs) => {
+            
+
+
+
+
+            u64 tag = variant_tag(ctx, vname);
+            emit_u8(c, op_push_u64());
+            emit_u64(c, tag);
+        }
+        Expr::EnumAsInt(inner) => {
+            
+
+
+            emit_expr(c, ctx, inner);
         }
         _ => { }
     }
@@ -3489,6 +3596,20 @@ void compile_program(Program* prog, VecU8* code, VecFunc* funcs) {
     }
 
     
+
+
+     u64 ei = 0;
+     while (ei < prog->nenums) {
+         EnumDef* ed = prog->enums[ei];
+         u64 vi = 0;
+         while (vi < ed->nvariants) {
+             register_enum_variant(&sctx, ed->variants[vi].name, vi);
+             vi = vi + 1;
+         }
+         ei = ei + 1;
+     }
+
+    
     u64 i = 0;
     while (i < nf) {
         FuncDecl* fd = prog->funcs[i];
@@ -3521,6 +3642,11 @@ void compile_program(Program* prog, VecU8* code, VecFunc* funcs) {
         ctx.ssizes = sctx.ssizes;
         ctx.nsizes = sctx.nsizes;
         ctx.s_cap = sctx.s_cap;
+        
+        ctx.variant_names = sctx.variant_names;
+        ctx.variant_tags = sctx.variant_tags;
+        ctx.nvariants = sctx.nvariants;
+        ctx.variant_cap = sctx.variant_cap;
         
 
 
@@ -4067,8 +4193,17 @@ void emit_c_expr(CEmitCtx* cx, Out* o, Expr* e) {
                 emit_c_expr(cx, o, args[i]);
                 i = i + 1;
             }
-            out_str(o, " } }");
-            }
+             out_str(o, " } }");
+             }
+         }
+        Expr::EnumAsInt(inner) => {
+            
+
+
+
+            out_str(o, "(int64_t)(");
+            emit_c_expr(cx, o, inner);
+            out_str(o, ")");
         }
         _ => { }
     }

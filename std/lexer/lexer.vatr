@@ -133,6 +133,17 @@ u8 lex_tok_is_align(Token t) {
     return 0;
 }
 
+/* Contextual `as` keyword for enum-to-integer casts (`op as i64`). Deliberately
+ * NOT added to the global is_keyword table, so user code can still use `as` as
+ * an ordinary variable/function name without breaking the lexer. The parser
+ * calls this only in postfix position (after a complete expression), where `as`
+ * unambiguously begins a cast. */
+u8 lex_tok_is_as(Token t) {
+    if (t.kind != TokenKind::IDENT && t.kind != TokenKind::KEYWORD) { return 0; }
+    if (streq(t.value, "as") != 0) { return 1; }
+    return 0;
+}
+
 /* Is `w` a Vatric keyword? */
 i64 is_keyword(byte* w) {
     if (streq(w, "public") != 0) { return 1; }

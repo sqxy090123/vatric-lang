@@ -202,6 +202,13 @@ struct Ctx {
     u64* ssizes;
     u64 nsizes;
     u64 s_cap;
+    /* enum variant table -- variant name -> its declaration-order tag. Flat
+     * table (variant names assumed unique across enums, like field names), built
+     * once by compile_program so EnumConstruct can emit the tag value. */
+    byte** variant_names;
+    u64* variant_tags;
+    u64 nvariants;
+    u64 variant_cap;
 }
 
 u64 loop_max() { return 8; }
@@ -236,6 +243,10 @@ void ctx_init(Ctx* ctx) {
     ctx->ssizes = malloc(field_off_cap0() * 8);
     ctx->nsizes = 0;
     ctx->s_cap = field_off_cap0();
+    ctx->variant_names = malloc(field_off_cap0() * 8);
+    ctx->variant_tags = malloc(field_off_cap0() * 8);
+    ctx->nvariants = 0;
+    ctx->variant_cap = field_off_cap0();
 }
 
 /* Register a struct's TOTAL byte size by summing its fields' slot sizes.
@@ -410,6 +421,44 @@ u64 field_offset(Ctx* ctx, byte* name) {
     while (i < ctx->nfield_offsets) {
         if (lx::streq(ctx->field_names[i], name) != 0) {
             return ctx->field_offsets[i];
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+/* Register one enum variant with its declaration-order tag. Built once by
+ * compile_program from the enum defs so EnumConstruct can emit the tag value
+ * (the VM represents a payload-less enum value as its integer tag). */
+void register_enum_variant(Ctx* ctx, byte* variant_name, u64 tag) {
+    if (ctx->nvariants == ctx->variant_cap) {
+        u64 nc = ctx->variant_cap * 2;
+        byte** nn = malloc(nc * 8);
+        u64* nt = malloc(nc * 8);
+        u64 j = 0;
+        while (j < ctx->nvariants) {
+            nn[j] = ctx->variant_names[j];
+            nt[j] = ctx->variant_tags[j];
+            j = j + 1;
+        }
+        free(ctx->variant_names);
+        free(ctx->variant_tags);
+        ctx->variant_names = nn;
+        ctx->variant_tags = nt;
+        ctx->variant_cap = nc;
+    }
+    ctx->variant_names[ctx->nvariants] = variant_name;
+    ctx->variant_tags[ctx->nvariants] = tag;
+    ctx->nvariants = ctx->nvariants + 1;
+}
+
+/* Tag of a variant by name (0 if not found; variant names are assumed unique
+ * across enums in this subset, matching the cemit side's assumption). */
+u64 variant_tag(Ctx* ctx, byte* name) {
+    u64 i = 0;
+    while (i < ctx->nvariants) {
+        if (lx::streq(ctx->variant_names[i], name) != 0) {
+            return ctx->variant_tags[i];
         }
         i = i + 1;
     }
@@ -715,6 +764,22 @@ void emit_expr(VecU8* c, Ctx* ctx, ast::Expr* e) {
             /* `!x`: evaluate x, then logical not (nonzero -> 0, zero -> 1). */
             emit_expr(c, ctx, inner);
             emit_u8(c, op_lognot());
+        }
+        ast::Expr::EnumConstruct(ename, vname, args, nargs) => {
+            /* A payload-less enum value IS its integer tag: push the tag. The
+             * VM has no distinct enum representation -- the value lives on the
+             * stack as its declaration-order tag (a u64 word). (A payload enum
+             * cannot be a bare value here; `as i64` on one is rejected at parse
+             * time.) */
+            u64 tag = variant_tag(ctx, vname);
+            emit_u8(c, op_push_u64());
+            emit_u64(c, tag);
+        }
+        ast::Expr::EnumAsInt(inner) => {
+            /* `enum_value as i64`: pure pass-through. The underlying enum value
+             * already IS its integer tag on the VM stack, so no extra
+             * instruction is needed -- just emit the inner expression. */
+            emit_expr(c, ctx, inner);
         }
         _ => { }
     }
@@ -1463,6 +1528,20 @@ void compile_program(ast::Program* prog, VecU8* code, VecFunc* funcs) {
         si = si + 1;
     }
 
+    /* Register enum variants with their declaration-order tags, so EnumConstruct
+     * can emit the tag value (the VM represents a payload-less enum value as its
+     * integer tag). Variant names are assumed unique across enums. */
+     u64 ei = 0;
+     while (ei < prog->nenums) {
+         ast::EnumDef* ed = prog->enums[ei];
+         u64 vi = 0;
+         while (vi < ed->nvariants) {
+             register_enum_variant(&sctx, ed->variants[vi].name, vi);
+             vi = vi + 1;
+         }
+         ei = ei + 1;
+     }
+
     /* pass 1: register names + signatures */
     u64 i = 0;
     while (i < nf) {
@@ -1496,6 +1575,11 @@ void compile_program(ast::Program* prog, VecU8* code, VecFunc* funcs) {
         ctx.ssizes = sctx.ssizes;
         ctx.nsizes = sctx.nsizes;
         ctx.s_cap = sctx.s_cap;
+        /* share the enum variant table (variant name -> tag) across functions */
+        ctx.variant_names = sctx.variant_names;
+        ctx.variant_tags = sctx.variant_tags;
+        ctx.nvariants = sctx.nvariants;
+        ctx.variant_cap = sctx.variant_cap;
         /* params occupy local slots 0 .. nparams-1 (VM: base = sp - n_params).
          * They live in the function's outermost scope, pushed here so the body
          * block (a nested scope) can shadow them correctly. */

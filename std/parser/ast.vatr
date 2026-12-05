@@ -36,7 +36,8 @@ enum Expr {
     LogNot(Expr*),
     Member(Expr*, byte*, u8),
     Index(Expr*, Expr*),
-    EnumConstruct(byte*, byte*, Expr**, u64)
+    EnumConstruct(byte*, byte*, Expr**, u64),
+    EnumAsInt(Expr*)
 }
 
 /* Statements. */
@@ -229,6 +230,18 @@ Expr* new_enum_construct(mem::Arena* a, byte* enum_name, byte* variant_name,
                          Expr** args, u64 nargs) {
     Expr* e = mem::arena_alloc(a, node_sz());
     *e = Expr::EnumConstruct(enum_name, variant_name, args, nargs);
+    return e;
+}
+
+/* `expr as int_type` -- an enum-to-integer cast. The inner expression must be
+ * a payload-less enum value; the result is its declaration-order tag as an
+ * integer. Both backends treat this as a value pass-through (the enum value
+ * already IS its tag), so this node mainly marks the type transition for the
+ * type system and lets the value be used where an integer is required (e.g. an
+ * array index). */
+Expr* new_enum_as_int(mem::Arena* a, Expr* inner) {
+    Expr* e = mem::arena_alloc(a, node_sz());
+    *e = Expr::EnumAsInt(inner);
     return e;
 }
 
