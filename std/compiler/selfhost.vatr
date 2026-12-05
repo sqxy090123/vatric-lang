@@ -3169,11 +3169,14 @@ void emit_expr(VecU8* c, Ctx* ctx, Expr* e) {
             emit_u8(c, op_push_u64());
             emit_u64(c, stride);
             emit_u8(c, op_mul());
-            emit_u8(c, op_add());
-            emit_u8(c, op_deref());
-            emit_u8(c, ptr_size());
-        }
-        Expr::AddrOf(inner) => {
+             emit_u8(c, op_add());
+             emit_u8(c, op_deref());
+             
+
+
+             emit_u8(c, low8(stride));
+         }
+         Expr::AddrOf(inner) => {
             
 
             match (*inner) {
@@ -3316,11 +3319,14 @@ void emit_stmt(VecU8* c, Ctx* ctx, Stmt* s) {
             emit_u64(c, stride);
             emit_u8(c, op_mul());
             emit_u8(c, op_add());
-            emit_expr(c, ctx, value);
-            emit_u8(c, op_storef());
-            emit_u8(c, ptr_size());
-        }
-        Stmt::ReturnStmt(value) => {
+             emit_expr(c, ctx, value);
+             emit_u8(c, op_storef());
+             
+
+
+             emit_u8(c, low8(stride));
+         }
+         Stmt::ReturnStmt(value) => {
             emit_expr(c, ctx, value);
             emit_u8(c, op_ret());
         }
@@ -4931,6 +4937,11 @@ void emit_c_program(Out* o, Program* prog) {
     out_str(o, "extern unsigned long fread(void*, unsigned long, unsigned long, void*);\n");
     out_str(o, "extern unsigned long fwrite(const void*, unsigned long, unsigned long, void*);\n");
     out_str(o, "extern char* getenv(const char*);\n");
+    
+
+
+    out_str(o, "extern void* malloc(unsigned long);\n");
+    out_str(o, "extern void free(void*);\n");
     
 
 

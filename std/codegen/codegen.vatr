@@ -855,11 +855,14 @@ void emit_expr(VecU8* c, Ctx* ctx, ast::Expr* e) {
             emit_u8(c, op_push_u64());
             emit_u64(c, stride);
             emit_u8(c, op_mul());
-            emit_u8(c, op_add());
-            emit_u8(c, op_deref());
-            emit_u8(c, ptr_size());
-        }
-        ast::Expr::AddrOf(inner) => {
+             emit_u8(c, op_add());
+             emit_u8(c, op_deref());
+             /* DEREF moves ONE ELEMENT (stride), not a fixed 8: byte* reads 1
+              * byte, i64* reads 8. Using ptr_size()=8 for a byte* both corrupts
+              * the value and overflows the malloc'd block's registered bounds. */
+             emit_u8(c, low8(stride));
+         }
+         ast::Expr::AddrOf(inner) => {
             /* `&var` (address of a local slot) and `&base[idx]` (address of an
              * element) are supported. */
             match (*inner) {
@@ -1002,11 +1005,14 @@ void emit_stmt(VecU8* c, Ctx* ctx, ast::Stmt* s) {
             emit_u64(c, stride);
             emit_u8(c, op_mul());
             emit_u8(c, op_add());
-            emit_expr(c, ctx, value);
-            emit_u8(c, op_storef());
-            emit_u8(c, ptr_size());
-        }
-        ast::Stmt::ReturnStmt(value) => {
+             emit_expr(c, ctx, value);
+             emit_u8(c, op_storef());
+             /* STOREF moves ONE ELEMENT (stride), not a fixed 8: byte* writes 1
+              * byte, i64* writes 8. Hardcoding 8 made byte* stores overflow the
+              * malloc'd block's registered bounds (and write wrong-width data). */
+             emit_u8(c, low8(stride));
+         }
+         ast::Stmt::ReturnStmt(value) => {
             emit_expr(c, ctx, value);
             emit_u8(c, op_ret());
         }

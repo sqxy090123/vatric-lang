@@ -836,6 +836,11 @@ void emit_c_program(Out* o, ast::Program* prog) {
     out_str(o, "extern unsigned long fread(void*, unsigned long, unsigned long, void*);\n");
     out_str(o, "extern unsigned long fwrite(const void*, unsigned long, unsigned long, void*);\n");
     out_str(o, "extern char* getenv(const char*);\n");
+    /* malloc/free back the heap-allocation builtins. Without a prototype gcc
+     * assumes `int malloc()`, truncating the 64-bit returned pointer on a
+     * 64-bit host (fatal for large or high-address allocations). */
+    out_str(o, "extern void* malloc(unsigned long);\n");
+    out_str(o, "extern void free(void*);\n");
     /* write(2) backs __vatr_print: <stdio.h> can't be included (its EOF macro
      * collides with Vatric's EOF token kind), so stdout/fputs are unavailable.
      * A raw write(1, ...) to fd 1 needs no header. */
