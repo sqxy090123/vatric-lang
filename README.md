@@ -441,7 +441,9 @@ vatrvm    -> demo.vatbc -> exit 202   (count_primes(50)+collatz_len(27)+fib(10)+
   - **`ctx_declare` 堆溢出**：name/type 缓冲只在 `nlocals == cap`(初始 64) 时扩容，但数组/结构体一次写 `nslots` 个保留槽，超过 64 的聚合（如 100 元素数组）写越界破坏堆 → 类型指针损坏 → 数组静默退化。改为按 `nlocals + nslots` 预留容量。这是隐藏的定时炸弹（结构体也能踩）。
   - **数组 VarDecl 幽灵 store**：数组声明无初始化器，但 VarDecl 无条件发射 `store slot`，弹出一个从未 push 的值，**破坏操作数栈**——数组声明在索引变量之前时，后续局部读取全错，`table[idx]` 算出越界地址。改为仅 `init != 0` 才 store（帧建立时已清零）。
 
-**验证**：`17%5=2`、优先级（`10%3*2 + 2 + 10%3 + 100%7%3 = 7`）、负数取模（`0-7%3 = -1`，两后端一致退出 255）、哈希表模式（`t[12345%16]`）在 VM 与 C 后端一致；定点自举 INTACT；CTest 5/5。控制流侦查：`while` 已完整支持（求和 1..100=5050，两后端 exit 186）；`for` 暂未支持（见 Batch 9.2）。
+**验证**：`17%5=2`、优先级（`10%3*2 + 2 + 10%3 + 100%7%3 = 7`）、负数取模（`0-7%3 = -1`，两后端一致退出 255）、哈希表模式（`t[12345%16]`）在 VM 与 C 后端一致；定点自举 INTACT；CTest 5/5。
+
+- **`for` 循环**（Batch 9.3，糖化/desugar）：`for (init; cond; step) body` 在 parser 内糖化为 `init; while (cond) { body; step; }`，包装成 `BlockStmt`（init 与 while 作为单条语句返回，且 init 有独立作用域）。codegen/cemit 仅加一个 `BlockStmt` 透传 case（复用 `emit_block`/发射 C 块），**无任何新循环逻辑**——循环就是普通 `WhileStmt`。修复了此前 `for` 被**静默吞成畸形字节码**（30 字节空 .vatbc、exit 0）的问题，现在语法错误走 `p_error` 明确报错。**`continue` 在 for 体内被拒绝**（糖化后 continue 会绑定到 while、跳过 step），报 `'continue' inside 'for' is not supported yet`；而嵌套 while 内的 continue 仍正确绑定到内层 while。求和 1..100=5050，两后端 exit 186。
 
 ## 测试
 

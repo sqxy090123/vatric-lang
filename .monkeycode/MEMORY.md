@@ -176,3 +176,14 @@ future interactions.
     base+全部保留槽。教训:凡是"一次性预留 N 个连续槽"的分配,扩容判断必须按"已用+本次增量"
     算,不能只看"是否正好等于 cap"。这类 bug 症状是"小规模正常、超过某阈值就崩/静默错乱",
     极难排查(堆被破坏后所有后续类型判断全错)。结构体理论上也能踩到同一雷。
+  - 【for 循环 = 糖化到 while + BlockStmt 包装】commit fa04f23。`for(init;cond;step)body` 在
+    parser 内糖化为 `init; while(cond){ body; step; }`,包装成 BlockStmt(因 parse_stmt 只能返回
+    一条语句,init+while 需包装;BlockStmt 也给 init 独立作用域)。codegen/cemit 只加一个 BlockStmt
+    透传 case(codegen 复用 emit_block,cemit 发射 C 块),无任何新循环逻辑。关键坑:
+    (1) Vatric **无三元运算符 `?:`**(词法器 `?` 是非法字符)——写糖化代码时别用 `cond ? a : b`,
+        要用 if/else。同理此前 `%` 也曾缺失(现 Batch 9.1 已加)。
+    (2) **continue 在 for 体内被拒绝**(糖化后 continue 会绑定到 while、跳过 step),报
+        "'continue' inside 'for' is not supported yet"。检测函数 for_body_has_continue 递归进
+        if/block 但**不下钻嵌套 while**(嵌套循环的 continue 属于内层循环)。
+    (3) 修 for 前的静默吞:`for` 原本无 AST/分派,被静默吞成 30 字节畸形 .vatbc(exit 0,无报错)。
+        现在 for 语法错误走 p_error 明确报错。教训:新增语法要确保"不支持"时明确报错而非静默产坏码。
