@@ -687,6 +687,16 @@ void emit_c_stmt(CEmitCtx* cx, Out* o, ast::Stmt* s, u64 ind) {
             while (k < ind) { out_str(o, "    "); k = k + 1; }
             out_str(o, "}\n");
         }
+        ast::Stmt::BlockStmt(body, n) => {
+            /* A brace block (or a desugared `for`) emits as a C block, so any
+             * declaration in it (e.g. a for-loop's init) stays scoped. */
+            out_str(o, "{\n");
+            u64 i = 0;
+            while (i < n) { emit_c_stmt(cx, o, body[i], ind + 1); i = i + 1; }
+            k = 0;
+            while (k < ind) { out_str(o, "    "); k = k + 1; }
+            out_str(o, "}\n");
+        }
         ast::Stmt::BreakStmt => { out_str(o, "break;\n"); }
         ast::Stmt::ContinueStmt => { out_str(o, "continue;\n"); }
         ast::Stmt::DerefAssign(target, value) => {

@@ -638,7 +638,8 @@ enum Stmt {
     DerefAssign(Expr*, Expr*),
     MemberAssign(Expr*, byte*, u8, Expr*),
     IndexStore(Expr*, Expr*, Expr*),
-    MatchStmt(Expr*, MatchArm**, u64)
+    MatchStmt(Expr*, MatchArm**, u64),
+    BlockStmt(Stmt**, u64)
 }
 
 
@@ -979,6 +980,16 @@ Stmt* new_if(Arena* a, Expr* cond, Stmt** then_body, u64 nthen,
 Stmt* new_while(Arena* a, Expr* cond, Stmt** body, u64 nbody) {
     Stmt* s = arena_alloc(a, node_sz());
     *s = Stmt::WhileStmt(cond, body, nbody);
+    return s;
+}
+
+
+
+
+
+Stmt* new_block(Arena* a, Stmt** body, u64 n) {
+    Stmt* s = arena_alloc(a, node_sz());
+    *s = Stmt::BlockStmt(body, n);
     return s;
 }
 
@@ -1560,6 +1571,137 @@ Stmt* parse_while(Parser* p) {
 
 
 
+
+
+
+u8 for_body_has_continue(Stmt* s) {
+    if (s == 0) { return 0; }
+    match (*s) {
+        Stmt::ContinueStmt => { return 1; }
+        Stmt::IfStmt(_, tb, ntb, eb, neb) => {
+            u64 i = 0;
+            while (i < ntb) {
+                if (for_body_has_continue(tb[i]) != 0) { return 1; }
+                i = i + 1;
+            }
+            i = 0;
+            while (i < neb) {
+                if (for_body_has_continue(eb[i]) != 0) { return 1; }
+                i = i + 1;
+            }
+            return 0;
+        }
+        Stmt::BlockStmt(b, n) => {
+            u64 i = 0;
+            while (i < n) {
+                if (for_body_has_continue(b[i]) != 0) { return 1; }
+                i = i + 1;
+            }
+            return 0;
+        }
+        _ => { return 0; }
+    }
+}
+
+
+
+
+
+Stmt* parse_for_step(Parser* p) {
+    Token t = p_peek(p);
+    
+    if (t.kind == TokenKind::IDENT) {
+        TokenKind n = TokenKind::EOF;
+        if (p->pos + 1 < p->toks->length) { n = p->toks->data[p->pos + 1].kind; }
+        if (n == TokenKind::EQUAL) {
+            Token name = p_advance(p);
+            p_advance(p); 
+            Expr* value = parse_expr(p);
+            if (p->failed != 0) { return 0; }
+            return new_assign(p->a, name.value, value);
+        }
+    }
+    
+    Expr* e = parse_expr(p);
+    if (p->failed != 0) { return 0; }
+    return new_expr_stmt(p->a, e);
+}
+
+
+
+
+
+
+Stmt* parse_for(Parser* p) {
+    p_advance(p); 
+    p_expect(p, TokenKind::LPAREN, "expected '(' after 'for'");
+
+    
+    Stmt* init = 0;
+    if (p_check(p, TokenKind::SEMI) == 0) {
+        init = parse_stmt(p);
+        if (p->failed != 0) { return 0; }
+    } else {
+        p_advance(p); 
+    }
+
+    
+    Expr* cond = 0;
+    if (p_check(p, TokenKind::SEMI) == 0) {
+        cond = parse_expr(p);
+        if (p->failed != 0) { return 0; }
+    } else {
+        cond = new_int_lit(p->a, 1); 
+    }
+    p_expect(p, TokenKind::SEMI, "expected ';' after for condition");
+    if (p->failed != 0) { return 0; }
+
+    
+    Stmt* step = 0;
+    if (p_check(p, TokenKind::RPAREN) == 0) {
+        step = parse_for_step(p);
+        if (p->failed != 0) { return 0; }
+    }
+    p_expect(p, TokenKind::RPAREN, "expected ')' after for clauses");
+    if (p->failed != 0) { return 0; }
+
+    
+    u64 nbody = 0;
+    Stmt** body = parse_block(p, &nbody);
+    if (p->failed != 0) { return 0; }
+
+    
+    u64 ci = 0;
+    while (ci < nbody) {
+        if (for_body_has_continue(body[ci]) != 0) {
+            p_error(p, "'continue' inside 'for' is not supported yet; please restructure or use 'while'", p_peek(p));
+            return 0;
+        }
+        ci = ci + 1;
+    }
+
+    
+    u64 nwhile = nbody;
+    if (step != 0) { nwhile = nbody + 1; }
+    Stmt** wbody = new_stmt_array(p->a, nwhile + 1);
+    u64 wi = 0;
+    while (wi < nbody) { wbody[wi] = body[wi]; wi = wi + 1; }
+    if (step != 0) { wbody[nbody] = step; }
+
+    Stmt* wh = new_while(p->a, cond, wbody, nwhile);
+
+    
+    u64 nblk = 1;
+    if (init != 0) { nblk = 2; }
+    Stmt** blk = new_stmt_array(p->a, nblk);
+    u64 bi = 0;
+    if (init != 0) { blk[bi] = init; bi = bi + 1; }
+    blk[bi] = wh;
+    return new_block(p->a, blk, nblk);
+}
+
+
+
 Stmt* parse_match_stmt(Parser* p) {
     p_advance(p); 
     p_expect(p, TokenKind::LPAREN, "expected '(' after 'match'");
@@ -1752,6 +1894,7 @@ Stmt* parse_stmt(Parser* p) {
 
     if (p_kw(p, "if") != 0) { return parse_if(p); }
     if (p_kw(p, "while") != 0) { return parse_while(p); }
+    if (p_kw(p, "for") != 0) { return parse_for(p); }
     if (p_kw(p, "match") != 0) { return parse_match_stmt(p); }
     if (p_kw(p, "break") != 0) {
         p_advance(p);
@@ -3220,7 +3363,13 @@ void emit_stmt(VecU8* c, Ctx* ctx, Stmt* s) {
                      ci = ci + 1;
                  }
              }
-             ctx->loop_depth = d;
+              ctx->loop_depth = d;
+         }
+        Stmt::BlockStmt(body, n) => {
+            
+
+
+            emit_block(c, ctx, body, n);
         }
         Stmt::BreakStmt => {
             
@@ -4601,6 +4750,16 @@ void emit_c_stmt(CEmitCtx* cx, Out* o, Stmt* s, u64 ind) {
             out_str(o, ") {\n");
             u64 i = 0;
             while (i < nbody) { emit_c_stmt(cx, o, body[i], ind + 1); i = i + 1; }
+            k = 0;
+            while (k < ind) { out_str(o, "    "); k = k + 1; }
+            out_str(o, "}\n");
+        }
+        Stmt::BlockStmt(body, n) => {
+            
+
+            out_str(o, "{\n");
+            u64 i = 0;
+            while (i < n) { emit_c_stmt(cx, o, body[i], ind + 1); i = i + 1; }
             k = 0;
             while (k < ind) { out_str(o, "    "); k = k + 1; }
             out_str(o, "}\n");

@@ -53,7 +53,8 @@ enum Stmt {
     DerefAssign(Expr*, Expr*),
     MemberAssign(Expr*, byte*, u8, Expr*),
     IndexStore(Expr*, Expr*, Expr*),
-    MatchStmt(Expr*, MatchArm**, u64)
+    MatchStmt(Expr*, MatchArm**, u64),
+    BlockStmt(Stmt**, u64)
 }
 
 /* A struct field: `type name`. */
@@ -394,6 +395,16 @@ Stmt* new_if(mem::Arena* a, Expr* cond, Stmt** then_body, u64 nthen,
 Stmt* new_while(mem::Arena* a, Expr* cond, Stmt** body, u64 nbody) {
     Stmt* s = mem::arena_alloc(a, node_sz());
     *s = Stmt::WhileStmt(cond, body, nbody);
+    return s;
+}
+
+/* A brace block: an ordered list of statements treated as one statement (and
+ * as its own scope). Used for a `for` loop desugared to `init; while(cond){
+ * body; step; }` -- the init and the while are wrapped in a single BlockStmt
+ * so parse_stmt can return them as one value. */
+Stmt* new_block(mem::Arena* a, Stmt** body, u64 n) {
+    Stmt* s = mem::arena_alloc(a, node_sz());
+    *s = Stmt::BlockStmt(body, n);
     return s;
 }
 

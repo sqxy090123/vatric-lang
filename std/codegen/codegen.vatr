@@ -1049,7 +1049,13 @@ void emit_stmt(VecU8* c, Ctx* ctx, ast::Stmt* s) {
                      ci = ci + 1;
                  }
              }
-             ctx->loop_depth = d;
+              ctx->loop_depth = d;
+         }
+        ast::Stmt::BlockStmt(body, n) => {
+            /* A brace block (or a desugared `for`) is its own scope: emit each
+             * sub-statement inside a scope push/pop so declarations local to
+             * the block are removed on exit. */
+            emit_block(c, ctx, body, n);
         }
         ast::Stmt::BreakStmt => {
             /* JMP end-of-loop (patched when the enclosing while finishes). */

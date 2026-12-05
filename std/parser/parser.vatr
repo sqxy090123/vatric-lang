@@ -562,6 +562,137 @@ ast::Stmt* parse_while(Parser* p) {
     return ast::new_while(p->a, cond, body, nbody);
 }
 
+/* Does `s` contain a `continue` that would bind to an enclosing `for`? Only
+ * recurse through NON-loop statements (if/block): a `continue` inside a nested
+ * `while` belongs to that while, not the for, so we must not descend into
+ * loops. Used to reject continue-in-for, which the while-desugaring would
+ * silently mis-bind (it would jump to the condition, skipping the step). */
+u8 for_body_has_continue(ast::Stmt* s) {
+    if (s == 0) { return 0; }
+    match (*s) {
+        ast::Stmt::ContinueStmt => { return 1; }
+        ast::Stmt::IfStmt(_, tb, ntb, eb, neb) => {
+            u64 i = 0;
+            while (i < ntb) {
+                if (for_body_has_continue(tb[i]) != 0) { return 1; }
+                i = i + 1;
+            }
+            i = 0;
+            while (i < neb) {
+                if (for_body_has_continue(eb[i]) != 0) { return 1; }
+                i = i + 1;
+            }
+            return 0;
+        }
+        ast::Stmt::BlockStmt(b, n) => {
+            u64 i = 0;
+            while (i < n) {
+                if (for_body_has_continue(b[i]) != 0) { return 1; }
+                i = i + 1;
+            }
+            return 0;
+        }
+        _ => { return 0; }
+    }
+}
+
+/* Parse the for-loop's step clause (the third, `)`-terminated part): an
+ * assignment (`i = i + 1`) or a bare expression, with NO trailing ';' -- the
+ * closing ')' ends it. Reuses the assignment/expression shapes from parse_stmt
+ * but stops before the ';' that parse_stmt would require. */
+ast::Stmt* parse_for_step(Parser* p) {
+    lx::Token t = p_peek(p);
+    /* simple assignment: IDENT '=' expr  (no ';') */
+    if (t.kind == lx::TokenKind::IDENT) {
+        lx::TokenKind n = lx::TokenKind::EOF;
+        if (p->pos + 1 < p->toks->length) { n = p->toks->data[p->pos + 1].kind; }
+        if (n == lx::TokenKind::EQUAL) {
+            lx::Token name = p_advance(p);
+            p_advance(p); /* '=' */
+            ast::Expr* value = parse_expr(p);
+            if (p->failed != 0) { return 0; }
+            return ast::new_assign(p->a, name.value, value);
+        }
+    }
+    /* otherwise a bare expression statement */
+    ast::Expr* e = parse_expr(p);
+    if (p->failed != 0) { return 0; }
+    return ast::new_expr_stmt(p->a, e);
+}
+
+/* for (init; cond; step) body
+ * Desugared (in the parser) to:  init;  while (cond) { body; step; }
+ * Codegen/Cemit need no new loop logic -- they see a BlockStmt wrapping a
+ * VarDecl/assignment (init) and an ordinary WhileStmt. `continue` inside the
+ * body is rejected (it would bind to the desugared while and skip the step). */
+ast::Stmt* parse_for(Parser* p) {
+    p_advance(p); /* 'for' */
+    p_expect(p, lx::TokenKind::LPAREN, "expected '(' after 'for'");
+
+    /* init clause: empty ';' or a full statement (parse_stmt consumes its ';') */
+    ast::Stmt* init = 0;
+    if (p_check(p, lx::TokenKind::SEMI) == 0) {
+        init = parse_stmt(p);
+        if (p->failed != 0) { return 0; }
+    } else {
+        p_advance(p); /* consume ';' for empty init */
+    }
+
+    /* cond clause: empty (=> true) or an expression, then ';' */
+    ast::Expr* cond = 0;
+    if (p_check(p, lx::TokenKind::SEMI) == 0) {
+        cond = parse_expr(p);
+        if (p->failed != 0) { return 0; }
+    } else {
+        cond = ast::new_int_lit(p->a, 1); /* empty condition = infinite loop */
+    }
+    p_expect(p, lx::TokenKind::SEMI, "expected ';' after for condition");
+    if (p->failed != 0) { return 0; }
+
+    /* step clause: empty or an assignment/expression, ')' terminates (no ';') */
+    ast::Stmt* step = 0;
+    if (p_check(p, lx::TokenKind::RPAREN) == 0) {
+        step = parse_for_step(p);
+        if (p->failed != 0) { return 0; }
+    }
+    p_expect(p, lx::TokenKind::RPAREN, "expected ')' after for clauses");
+    if (p->failed != 0) { return 0; }
+
+    /* body */
+    u64 nbody = 0;
+    ast::Stmt** body = parse_block(p, &nbody);
+    if (p->failed != 0) { return 0; }
+
+    /* Reject 'continue' in the for body (would skip the step after desugaring). */
+    u64 ci = 0;
+    while (ci < nbody) {
+        if (for_body_has_continue(body[ci]) != 0) {
+            p_error(p, "'continue' inside 'for' is not supported yet; please restructure or use 'while'", p_peek(p));
+            return 0;
+        }
+        ci = ci + 1;
+    }
+
+    /* Build the while body = [body..., step?] */
+    u64 nwhile = nbody;
+    if (step != 0) { nwhile = nbody + 1; }
+    ast::Stmt** wbody = ast::new_stmt_array(p->a, nwhile + 1);
+    u64 wi = 0;
+    while (wi < nbody) { wbody[wi] = body[wi]; wi = wi + 1; }
+    if (step != 0) { wbody[nbody] = step; }
+
+    ast::Stmt* wh = ast::new_while(p->a, cond, wbody, nwhile);
+
+    /* Wrap init + while in a BlockStmt so parse_stmt returns one value. */
+    u64 nblk = 1;
+    if (init != 0) { nblk = 2; }
+    ast::Stmt** blk = ast::new_stmt_array(p->a, nblk);
+    u64 bi = 0;
+    if (init != 0) { blk[bi] = init; bi = bi + 1; }
+    blk[bi] = wh;
+    return ast::new_block(p->a, blk, nblk);
+}
+
 /* match (expr) { Module::Enum::Variant(b1, b2) => { body } ... }
  * The variant name is the last IDENT segment before the binding list. */
 ast::Stmt* parse_match_stmt(Parser* p) {
@@ -756,6 +887,7 @@ ast::Stmt* parse_stmt(Parser* p) {
 
     if (p_kw(p, "if") != 0) { return parse_if(p); }
     if (p_kw(p, "while") != 0) { return parse_while(p); }
+    if (p_kw(p, "for") != 0) { return parse_for(p); }
     if (p_kw(p, "match") != 0) { return parse_match_stmt(p); }
     if (p_kw(p, "break") != 0) {
         p_advance(p);
