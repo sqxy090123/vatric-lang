@@ -267,6 +267,7 @@ static const char *op_name(uint8_t op) {
     case VBC_OP_ADDR: return "ADDR";
     case VBC_OP_DEREF: return "DEREF";
     case VBC_OP_STOREF: return "STOREF";
+    case VBC_OP_BOUNDS_CHECK: return "BOUNDS_CHECK";
     case VBC_OP_CALL_NATIVE: return "CALL_NATIVE";
     case VBC_OP_NEW_ENUM: return "NEW_ENUM";
     case VBC_OP_GET_TAG: return "GET_TAG";
@@ -704,6 +705,23 @@ int vatr_vm_run(const VatrVm *vm, int trace, int64_t *ret, VatrError *err) {
             memcpy((void *)(uintptr_t)p, &v, sz);
             PUSH(v); /* the assignment expression yields the stored value */
             pc += 2;
+            break;
+        }
+        case VBC_OP_BOUNDS_CHECK: {
+            /* Fixed-size local array index guard: pop idx, read the array's
+             * compile-time size from the instruction stream, trap if idx is
+             * out of [0, size), else push idx back for the stride/ADD that
+             * follows. Gives precise diagnostics instead of a silent OOB. */
+            uint32_t bsize;
+            size_t o = pc + 1;
+            if (rd_u32(code, code_len, &o, &bsize)) VM_FAIL("truncated BOUNDS_CHECK");
+            uint64_t bidx; POP1(bidx);
+            if ((int64_t)bidx < 0 || (uint64_t)bidx >= (uint64_t)bsize) {
+                VM_FAIL("array index out of bounds (idx=%lld, size=%u)",
+                        (long long)(int64_t)bidx, (unsigned)bsize);
+            }
+            PUSH(bidx);
+            pc += 5; /* opcode (1) + u32 size (4) */
             break;
         }
         case VBC_OP_CALL_NATIVE: {

@@ -2396,6 +2396,9 @@ u8 op_storef()   { return 0x2B; }
 u8 op_neg()      { return 0x33; }   
 u8 op_bitnot()   { return 0x34; }   
 u8 op_lognot()   { return 0x35; }   
+u8 op_bounds_check() { return 0x40; } 
+
+
 
 u8 bc_type_i64() { return 1; }   
 u8 bc_type_void() { return 0; }  
@@ -3024,6 +3027,26 @@ u64 stride_of_expr(Ctx* ctx, Expr* base) {
 
 
 
+
+
+
+
+
+void emit_bounds_check(VecU8* c, Ctx* ctx, Expr* base) {
+    if (base == 0) { return; }
+    match (*base) {
+        Expr::Var(name) => {
+            u64 slot = ctx_lookup(ctx, name);
+            byte* ty = ctx_type_of(ctx, slot);
+            if (is_array_type(ty) != 0) {
+                emit_u8(c, op_bounds_check());
+                emit_u32(c, array_count(ty));
+            }
+        }
+        _ => { }
+    }
+}
+
 void emit_index_base(VecU8* c, Ctx* ctx, Expr* base) {
     if (base != 0) {
         match (*base) {
@@ -3063,6 +3086,7 @@ void emit_lvalue_addr(VecU8* c, Ctx* ctx, Expr* e) {
             u64 stride = stride_of_expr(ctx, base);
             emit_index_base(c, ctx, base);
             emit_expr(c, ctx, idx);
+            emit_bounds_check(c, ctx, base);
             emit_u8(c, op_push_u64());
             emit_u64(c, stride);
             emit_u8(c, op_mul());
@@ -3141,6 +3165,7 @@ void emit_expr(VecU8* c, Ctx* ctx, Expr* e) {
             u64 stride = stride_of_expr(ctx, base);
             emit_index_base(c, ctx, base);
             emit_expr(c, ctx, idx);
+            emit_bounds_check(c, ctx, base);
             emit_u8(c, op_push_u64());
             emit_u64(c, stride);
             emit_u8(c, op_mul());
@@ -3161,6 +3186,8 @@ void emit_expr(VecU8* c, Ctx* ctx, Expr* e) {
                     u64 stride = stride_of_expr(ctx, base);
                     emit_index_base(c, ctx, base);
                     emit_expr(c, ctx, idx);
+                    emit_bounds_check(c, ctx, base);
+            emit_bounds_check(c, ctx, base);
                     emit_u8(c, op_push_u64());
                     emit_u64(c, stride);
                     emit_u8(c, op_mul());
@@ -3284,6 +3311,7 @@ void emit_stmt(VecU8* c, Ctx* ctx, Stmt* s) {
             u64 stride = stride_of_expr(ctx, base);
             emit_index_base(c, ctx, base);
             emit_expr(c, ctx, idx);
+            emit_bounds_check(c, ctx, base);
             emit_u8(c, op_push_u64());
             emit_u64(c, stride);
             emit_u8(c, op_mul());

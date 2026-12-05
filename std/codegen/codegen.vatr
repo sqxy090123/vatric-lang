@@ -82,6 +82,9 @@ u8 op_storef()   { return 0x2B; }   /* STOREF u8 size: ptr,val -> (store)      *
 u8 op_neg()      { return 0x33; }   /* NEG    -          a -> -a               */
 u8 op_bitnot()   { return 0x34; }   /* BITNOT -          a -> ~a               */
 u8 op_lognot()   { return 0x35; }   /* LOGNOT -          a -> (a==0 ? 1 : 0)   */
+u8 op_bounds_check() { return 0x40; } /* BOUNDS_CHECK u32 size: idx -> idx, or
+                                          trap if idx<0 || idx>=size. VM-only
+                                          safety net for local arrays. */
 
 u8 bc_type_i64() { return 1; }   /* VBC_T_I64 */
 u8 bc_type_void() { return 0; }  /* VBC_T_VOID */
@@ -710,6 +713,26 @@ u64 stride_of_expr(Ctx* ctx, ast::Expr* base) {
  * ARRAY base the variable's slot holds element[0], so loading it would push the
  * wrong thing -- we must push &slot instead, which the contiguous slot layout
  * makes the address of element[0]. */
+/* Emit a bounds-check trap for an array index access, when the base is a LOCAL
+ * ARRAY (whose size is known at compile time from its "[elem; N]" type string).
+ * Emits BOUNDS_CHECK u32 size: the VM pops the index, traps if idx<0 or
+ * idx>=size, else pushes it back for the subsequent stride/ADD. Pointer bases
+ * have no compile-time size, so they get no check (matching C semantics). */
+void emit_bounds_check(VecU8* c, Ctx* ctx, ast::Expr* base) {
+    if (base == 0) { return; }
+    match (*base) {
+        ast::Expr::Var(name) => {
+            u64 slot = ctx_lookup(ctx, name);
+            byte* ty = ctx_type_of(ctx, slot);
+            if (is_array_type(ty) != 0) {
+                emit_u8(c, op_bounds_check());
+                emit_u32(c, array_count(ty));
+            }
+        }
+        _ => { }
+    }
+}
+
 void emit_index_base(VecU8* c, Ctx* ctx, ast::Expr* base) {
     if (base != 0) {
         match (*base) {
@@ -749,6 +772,7 @@ void emit_lvalue_addr(VecU8* c, Ctx* ctx, ast::Expr* e) {
             u64 stride = stride_of_expr(ctx, base);
             emit_index_base(c, ctx, base);
             emit_expr(c, ctx, idx);
+            emit_bounds_check(c, ctx, base);
             emit_u8(c, op_push_u64());
             emit_u64(c, stride);
             emit_u8(c, op_mul());
@@ -827,6 +851,7 @@ void emit_expr(VecU8* c, Ctx* ctx, ast::Expr* e) {
             u64 stride = stride_of_expr(ctx, base);
             emit_index_base(c, ctx, base);
             emit_expr(c, ctx, idx);
+            emit_bounds_check(c, ctx, base);
             emit_u8(c, op_push_u64());
             emit_u64(c, stride);
             emit_u8(c, op_mul());
@@ -847,6 +872,8 @@ void emit_expr(VecU8* c, Ctx* ctx, ast::Expr* e) {
                     u64 stride = stride_of_expr(ctx, base);
                     emit_index_base(c, ctx, base);
                     emit_expr(c, ctx, idx);
+                    emit_bounds_check(c, ctx, base);
+            emit_bounds_check(c, ctx, base);
                     emit_u8(c, op_push_u64());
                     emit_u64(c, stride);
                     emit_u8(c, op_mul());
@@ -970,6 +997,7 @@ void emit_stmt(VecU8* c, Ctx* ctx, ast::Stmt* s) {
             u64 stride = stride_of_expr(ctx, base);
             emit_index_base(c, ctx, base);
             emit_expr(c, ctx, idx);
+            emit_bounds_check(c, ctx, base);
             emit_u8(c, op_push_u64());
             emit_u64(c, stride);
             emit_u8(c, op_mul());

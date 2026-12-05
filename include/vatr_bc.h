@@ -97,6 +97,11 @@ typedef enum {
     VBC_OP_NEG = 0x33,       /* -            a        -> -a                   */
     VBC_OP_BITNOT = 0x34,    /* -            a        -> ~a                   */
     VBC_OP_LOGNOT = 0x35,    /* -            a        -> (a==0 ? 1 : 0)       */
+    VBC_OP_BOUNDS_CHECK = 0x40, /* u32 size    idx      -> idx (trap if idx<0
+                                              || idx>=size). VM-only safety
+                                              net for fixed-size local arrays;
+                                              emitted by the Vatric codegen,
+                                              never by the C emitter. */
 } VbcOp;
 
 /* Registered C natives exposed to Vatric FFI. The VM only supports these
