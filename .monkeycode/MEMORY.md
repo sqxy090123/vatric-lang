@@ -141,3 +141,22 @@ future interactions.
   - 因此【经典函数指针 Dispatch Table 无法实现】。注册表/分派必须用 Vatric 现有
     原语模拟: enum tag + match(无 or-pattern) + struct 数组(数据驱动表)。
   - 这是阶段二"快速注册通道"设计的核心约束，未来任何 vtable/回调/后端注册都受此限。
+
+[Project Knowledge Summary]
+- Date: 2026-12-05
+- Context: Batch 8.0 局部数组声明 — 考古 build/vatricc 幽灵 + cemit digit-loop bug
+- Category: Build & Troubleshooting
+- Instructions:
+  - 【幽灵二进制】build/vatricc(220KB) 是 STALE 未跟踪构建产物，来自早期更完整版本：
+    支持 [type;size] 局部数组声明(type_array)、--dump-ast/--dump-tokens CLI。
+    当前自举源码(129KB)是更精简谱系，丢失了这些。build/vatricc 未进 git(本地产物)。
+    自举定点仍成立，因 selfhost.vatr 只用公共子集。别把 build/vatricc 当当前能力基准。
+  - 【数组支持源头】早期 C 实现 commit a460949 有完整数组支持：
+    VatrTypeArrayNode(vatr_ast.h)、LBRACKET 数组声明解析(vatr_parser.c:505-511,615-621)。
+    C→Vatric 自举重写时未移植 → 当前 .vatr 无数组。可从 a460949 提取参考实现。
+  - 【cemit digit-loop bug】数组 size 的"计数循环+写入循环"若 INLINE 在 parse_stmt 里，
+    会导致 cemit 丢弃整个 parse_stmt(链接期 undefined reference)，VM 后端却正常。
+    修复：把数组解析提取到独立函数 parse_array_decl。具体 cemit 构造尚未定位(待查)。
+    因此多数字 size 暂不支持(内联 digit 写入循环触发)，单数字用 size_digit_char(nsize)。
+  - 【命名冲突】parser.vatr 新增辅助函数别叫 digit_char——cemit.vatr 已有 digit_char(u64)
+    和 digit_char_i(i64)。用 size_digit_char 之类带前缀的名字。
