@@ -644,7 +644,7 @@ ast::Stmt* parse_array_decl(Parser* p) {
     /* Build the encoded type string "[elem; size]". */
     u64 elen = 0;
     while (elem.value[elen] != 0) { elen = elen + 1; }
-    /* digit loops DISABLED for cemit bisect -- hardcoded single-digit size */
+    /* Count digits in nsize so the buffer is sized for the full number. */
     u64 sdigits = 1;
     i64 tmp = nsize;
     while (tmp >= 10) { sdigits = sdigits + 1; tmp = tmp / 10; }
@@ -658,7 +658,22 @@ ast::Stmt* parse_array_decl(Parser* p) {
     if (elem_ptr != 0) { tystr[k] = '*'; k = k + 1; }
     tystr[k] = ';'; k = k + 1;
     tystr[k] = ' '; k = k + 1;
-    tystr[k] = size_digit_char(nsize);
+    /* Write every digit of nsize, most-significant first. p10 walks the place
+     * values (10^(sdigits-1) down to 1). Each digit is extracted with the
+     * identity digit = (n/p10) - (n/(p10*10))*10, which uses only /, *, and -
+     * because Vatric has no modulo operator (% is not a recognized token). */
+    i64 p10 = 1;
+    u64 rem = sdigits - 1;
+    while (rem > 0) { p10 = p10 * 10; rem = rem - 1; }
+    u64 dcount = 0;
+    while (dcount < sdigits) {
+        i64 hi = nsize / p10;
+        i64 lo = nsize / (p10 * 10);
+        tystr[k] = size_digit_char(hi - lo * 10);
+        k = k + 1;
+        p10 = p10 / 10;
+        dcount = dcount + 1;
+    }
     tystr[k] = ']'; k = k + 1;
     tystr[k] = 0;
     return ast::new_var_decl(p->a, name.value, tystr, 0);
