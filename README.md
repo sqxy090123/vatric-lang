@@ -308,7 +308,7 @@ vatrvm --trace prog.vatbc                       # 逐指令打印 [PC: 0xXXXX] O
 - 指令：算术/比较（有符号/无符号/浮点双 opcode）、`LOAD/STORE/DUP/POP`、`JMP/JZ/JNZ`、`CALL/RET/RETV`、字面量 `PUSH_I64/PUSH_U64/PUSH_F64/PUSH_STR`、指针 `ADDR/DEREF/STOREF`、`CALL_NATIVE`、枚举 `NEW_ENUM/GET_TAG/GET_PAYLOAD`。
 - 支持：数值/字符串字面量、`let/var/const`、`if/else`、`while`、`for`（编译期转为 `if`+`JMP`）、函数调用（含递归）、整数/浮点算术与比较、**取模 `%`**、指针解引用/取址、**局部数组 `[elem; N]`（8 字节元素：i64/u64/指针）**、FFI（`puts`/`malloc`/`free`/`__vatr_print`）、带载荷枚举与模式匹配。
 - 暂不支持：struct、**窄元素数组（`i32`/`byte` 元素——VM 的 8 字节槽无法与 C 的紧凑布局一致，编译期报 `small-element arrays not supported yet`）**、`parallel_for/spawn/sync`、GPU kernel —— 编译期报 `VM backend not supported yet`。
-- 运行时安全：除 0、栈溢出、调用深度超限、非法 Opcode、越界跳转、指针越界/悬垂解引用均打印 `VM Runtime Error` 并退出，绝不触发宿主机 SEGV。
+- 运行时安全：除 0、栈溢出、调用深度超限、非法 Opcode、越界跳转、指针越界/悬垂解引用、**局部数组索引越界**均打印 `VM Runtime Error` 并退出，绝不触发宿主机 SEGV。数组越界由 `VBC_OP_BOUNDS_CHECK`(0x40) 在 VM 层精准拦截，报 `array index out of bounds (idx=X, size=Y)`（size 从编译期类型串 `[elem; N]` 得知，仅 VM 后端、仅定长局部数组；C 后端保持原生语义）。
 - 与 LLVM 后端一致性：同一程序在两个后端的退出码一致（e2e 校验）。
 - FFI 限制：VM 后端的 FFI 仅支持内建注册的 C 函数（如 `puts`、`malloc`、`free`），暂不支持动态链接库（`dlopen`/`dlsym`）。
 
@@ -444,6 +444,8 @@ vatrvm    -> demo.vatbc -> exit 202   (count_primes(50)+collatz_len(27)+fib(10)+
 **验证**：`17%5=2`、优先级（`10%3*2 + 2 + 10%3 + 100%7%3 = 7`）、负数取模（`0-7%3 = -1`，两后端一致退出 255）、哈希表模式（`t[12345%16]`）在 VM 与 C 后端一致；定点自举 INTACT；CTest 5/5。
 
 - **`for` 循环**（Batch 9.3，糖化/desugar）：`for (init; cond; step) body` 在 parser 内糖化为 `init; while (cond) { body; step; }`，包装成 `BlockStmt`（init 与 while 作为单条语句返回，且 init 有独立作用域）。codegen/cemit 仅加一个 `BlockStmt` 透传 case（复用 `emit_block`/发射 C 块），**无任何新循环逻辑**——循环就是普通 `WhileStmt`。修复了此前 `for` 被**静默吞成畸形字节码**（30 字节空 .vatbc、exit 0）的问题，现在语法错误走 `p_error` 明确报错。**`continue` 在 for 体内被拒绝**（糖化后 continue 会绑定到 while、跳过 step），报 `'continue' inside 'for' is not supported yet`；而嵌套 while 内的 continue 仍正确绑定到内层 while。求和 1..100=5050，两后端 exit 186。
+
+- **VM 越界 Trap**（Batch 10）：`VBC_OP_BOUNDS_CHECK`(0x40)。codegen 在发射 `table[idx]` 时，若 base 是**定长局部数组**（size 从类型串 `[elem; N]` 得知），在 idx 压栈后、`stride/MUL/ADD` 前插入 `BOUNDS_CHECK size`。VM 弹出 idx、读 size 立即数，`idx<0 || idx>=size` 则 `VM_FAIL("array index out of bounds (idx=X, size=Y)")` 精准报错退出，否则把 idx 压回供后续使用。指针 base 无编译期 size，不加检查（同 C）。C 后端保持原生语义不加 trap（按用户决策，VM-only 沙箱）。验收：`a[3]`/`idx=-1` 精准报 `(idx=3,size=3)`/`(idx=-1,size=3)`，正常访问不受影响，S-Box 模式（for+取模+数组）跑通。
 
 ## 测试
 

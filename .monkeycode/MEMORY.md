@@ -187,3 +187,10 @@ future interactions.
         if/block 但**不下钻嵌套 while**(嵌套循环的 continue 属于内层循环)。
     (3) 修 for 前的静默吞:`for` 原本无 AST/分派,被静默吞成 30 字节畸形 .vatbc(exit 0,无报错)。
         现在 for 语法错误走 p_error 明确报错。教训:新增语法要确保"不支持"时明确报错而非静默产坏码。
+  - 【VM 越界 Trap = 仅定长局部数组】commit caecb8b。`VBC_OP_BOUNDS_CHECK=0x40`(编码:opcode+u32 size)。
+    codegen 发射 `table[idx]` 时,若 base 是定长局部数组(size 从类型串 `[elem; N]` 的 array_count 得知),
+    在 idx 压栈后、stride/MUL/ADD 前插入 `BOUNDS_CHECK size`(emit_bounds_check,挂在全部 4 个索引点)。
+    VM 弹 idx、读 size,`idx<0||idx>=size` 则 VM_FAIL("array index out of bounds (idx=X, size=Y)"),
+    否则 idx 压回供 stride/ADD;pc+=5。指针 base 无编译期 size → 不加检查(同 C 语义)。
+    C 后端不加 trap(用户决策 VM-only 沙箱,C 保持原生)。教训:数组 size 编译期已知(类型串里),
+    沙箱检查只需挂在"base 是定长数组"的索引点;指针索引无法静态检查。
