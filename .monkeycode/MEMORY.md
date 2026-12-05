@@ -194,3 +194,12 @@ future interactions.
     否则 idx 压回供 stride/ADD;pc+=5。指针 base 无编译期 size → 不加检查(同 C 语义)。
     C 后端不加 trap(用户决策 VM-only 沙箱,C 保持原生)。教训:数组 size 编译期已知(类型串里),
     沙箱检查只需挂在"base 是定长数组"的索引点;指针索引无法静态检查。
+  - 【堆内存 = 复用 VM 内置 malloc/free natives + 修元素尺寸】commit 88f4958。VM 早已实现
+    malloc/free natives(id 2/3),native_malloc 用真实 size reg_add 注册每块,每次 DEREF/STOREF 经
+    reg_contains 校验 → 堆指针越界保护(野指针 trap)早已存在,无需 Header 元数据。
+    核心坑:IndexStore/索引读原先用硬编码 ptr_size()=8 发射 STOREF/DEREF,对 byte*(1 字节元素)
+    既写错宽度又溢出注册边界(buf[1023] 于 1024 块:1023+8=1031>1024→trap,但 buf[0]/buf[3] 小索引
+    偶然不溢出→"小索引正常、大索引崩"的迷惑症状)。改为发射元素尺寸 low8(stride)(byte*→1、i64*→8)。
+    C 后端补 malloc/free 原型(否则 gcc 隐式 int malloc() 截断 64 位指针)。
+    教训:指针索引的 store/deref 尺寸必须按 pointee 元素类型走,不能写死 8;而堆越界保护可复用
+    "分配时按真实 size 注册区域"的机制(零开销、按块精确),不必加 Header。

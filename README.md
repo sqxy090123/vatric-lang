@@ -447,6 +447,8 @@ vatrvm    -> demo.vatbc -> exit 202   (count_primes(50)+collatz_len(27)+fib(10)+
 
 - **VM 越界 Trap**（Batch 10）：`VBC_OP_BOUNDS_CHECK`(0x40)。codegen 在发射 `table[idx]` 时，若 base 是**定长局部数组**（size 从类型串 `[elem; N]` 得知），在 idx 压栈后、`stride/MUL/ADD` 前插入 `BOUNDS_CHECK size`。VM 弹出 idx、读 size 立即数，`idx<0 || idx>=size` 则 `VM_FAIL("array index out of bounds (idx=X, size=Y)")` 精准报错退出，否则把 idx 压回供后续使用。指针 base 无编译期 size，不加检查（同 C）。C 后端保持原生语义不加 trap（按用户决策，VM-only 沙箱）。验收：`a[3]`/`idx=-1` 精准报 `(idx=3,size=3)`/`(idx=-1,size=3)`，正常访问不受影响，S-Box 模式（for+取模+数组）跑通。
 
+- **堆内存分配 malloc/free**（Batch 11）：解锁 RandomX 级别的堆外大内存（栈上定长数组会爆栈）。侦查发现 **VM 早已内置 malloc/free natives（id 2/3）且带精确区域注册**——`native_malloc` 用真实 size `reg_add` 注册每块，每次 `DEREF/STOREF` 经 `reg_contains` 校验，所以堆指针的越界保护（野指针 trap 而非段错误）早已存在。核心修复：`IndexStore`/索引读原先用硬编码 `ptr_size()=8` 发射 `STOREF/DEREF`，对 `byte*`（1 字节元素）既写错宽度又溢出块的注册边界（`buf[1023]` 于 1024 块：1023+8=1031>1024→trap）。改为发射**元素尺寸**（`low8(stride)`，byte*→1、i64*→8），byte* 索引打通且区域检查变精确。C 后端补 `extern void* malloc(unsigned long);`/`extern void free(void*);` 原型（否则 gcc 隐式 `int malloc()` 截断 64 位指针）。**动态指针越界检查依赖已有的区域注册**（按块精确、零开销），不加 Header 元数据（留作未来加固）。验收：`byte* buf=malloc(1024)` 读写首尾→42、`i64* arr=malloc(800); arr[99]`→123、`malloc(10); buf[10]`→精准越界 trap（size 1）、`malloc(10MB)` 读写→24，VM/C 一致。
+
 ## 测试
 
 - `tests/test_lexer.c`、`tests/test_parser.c`、`tests/test_typecheck.c`：单元测试
