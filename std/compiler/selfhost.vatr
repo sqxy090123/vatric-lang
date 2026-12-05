@@ -1121,6 +1121,24 @@ i64 digit_val(u8 c) {
 
 
 
+
+
+byte size_digit_char(i64 d) {
+    if (d == 0) { return '0'; }
+    if (d == 1) { return '1'; }
+    if (d == 2) { return '2'; }
+    if (d == 3) { return '3'; }
+    if (d == 4) { return '4'; }
+    if (d == 5) { return '5'; }
+    if (d == 6) { return '6'; }
+    if (d == 7) { return '7'; }
+    if (d == 8) { return '8'; }
+    return '9';
+}
+
+
+
+
 i64 hex_digit_val(u8 c) {
     if (c == '0') { return 0; }
     if (c == '1') { return 1; }
@@ -1585,6 +1603,61 @@ Stmt* parse_match_stmt(Parser* p) {
     return new_match(p->a, expr, arms, nargs);
 }
 
+
+
+
+
+
+
+Stmt* parse_array_decl(Parser* p) {
+    p_advance(p); 
+    Token elem = p_expect(p, TokenKind::IDENT, "expected element type in array declaration");
+    if (p->failed != 0) { return 0; }
+    u8 elem_ptr = 0;
+    if (p_check(p, TokenKind::STAR) != 0) { p_advance(p); elem_ptr = 1; }
+    p_expect(p, TokenKind::SEMI, "expected ';' between array element type and size");
+    if (p->failed != 0) { return 0; }
+    Expr* size = parse_expr(p);
+    if (p->failed != 0 || size == 0) { return 0; }
+    p_expect(p, TokenKind::RBRACKET, "expected ']' after array size");
+    if (p->failed != 0) { return 0; }
+    Token name = p_expect(p, TokenKind::IDENT, "expected variable name after array type");
+    if (p->failed != 0) { return 0; }
+    p_expect(p, TokenKind::SEMI, "expected ';' after array declaration");
+    if (p->failed != 0) { return 0; }
+    i64 nsize = 0;
+    u8 size_ok = 0;
+    match (*size) {
+        Expr::IntLit(v) => { nsize = v; size_ok = 1; }
+        _ => { }
+    }
+    if (size_ok == 0) {
+        p_error(p, "array size must be an integer literal", name);
+        return 0;
+    }
+    
+    u64 elen = 0;
+    while (elem.value[elen] != 0) { elen = elen + 1; }
+    
+    u64 sdigits = 1;
+    i64 tmp = nsize;
+    while (tmp >= 10) { sdigits = sdigits + 1; tmp = tmp / 10; }
+    u64 total = 1 + elen + 2 + sdigits + 1 + 1; 
+    if (elem_ptr != 0) { total = total + 1; }
+    byte* tystr = arena_alloc(p->a, total);
+    u64 k = 0;
+    tystr[k] = '['; k = k + 1;
+    u64 j = 0;
+    while (j < elen) { tystr[k] = elem.value[j]; k = k + 1; j = j + 1; }
+    if (elem_ptr != 0) { tystr[k] = '*'; k = k + 1; }
+    tystr[k] = ';'; k = k + 1;
+    tystr[k] = ' '; k = k + 1;
+    tystr[k] = size_digit_char(nsize);
+    tystr[k] = ']'; k = k + 1;
+    tystr[k] = 0;
+    return new_var_decl(p->a, name.value, tystr, 0);
+}
+
 Stmt* parse_stmt(Parser* p) {
     if (p->failed != 0) { return 0; }
     Token t = p_peek(p);
@@ -1669,6 +1742,17 @@ Stmt* parse_stmt(Parser* p) {
         p_advance(p);
         p_expect(p, TokenKind::SEMI, "expected ';' after 'continue'");
         return new_continue(p->a);
+    }
+
+    
+
+
+
+
+    
+
+    if (t.kind == TokenKind::LBRACKET) {
+        return parse_array_decl(p);
     }
 
     
