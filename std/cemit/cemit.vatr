@@ -554,12 +554,42 @@ void emit_c_match_head(CEmitCtx* cx, Out* o, ast::Expr* e) {
 }
 
 /* Emit one statement (subset). `ind` is the indentation level. */
+/* Emit a local array declaration. The declared type is the encoded string
+ * "[elem; size]" produced by the parser. Lower it to C's declarator syntax
+ * `elem_ctype name[size];` -- the [size] must come after the name, so this
+ * cannot go through out_ctype (which emits only the type, before the name).
+ * The element type is emitted via out_ctype_base using a pointer+length into
+ * the existing type string, avoiding a local buffer (the VM backend does not
+ * yet support local array slots, so cemit must not allocate any). */
+void emit_array_vardecl(CEmitCtx* cx, Out* o, byte* name, byte* ty, ast::Expr* init) {
+    u64 i = 1; /* skip the leading '[' */
+    u64 elem_start = i;
+    while (ty[i] != 0 && ty[i] != ';') { i = i + 1; }
+    u64 elem_len = i - elem_start;
+    out_ctype_base(cx, o, &ty[elem_start], elem_len);
+    if (ty[i] == ';') { i = i + 1; }
+    if (ty[i] == ' ') { i = i + 1; }
+    out_str(o, " ");
+    out_str(o, name);
+    out_str(o, "[");
+    while (ty[i] != 0 && ty[i] != ']') { out_ch(o, ty[i]); i = i + 1; }
+    out_str(o, "]");
+    if (init != 0) { out_str(o, " = "); emit_c_expr(cx, o, init); }
+    out_str(o, ";\n");
+}
+
 void emit_c_stmt(CEmitCtx* cx, Out* o, ast::Stmt* s, u64 ind) {
     if (s == 0) { return; }
     u64 k = 0;
     while (k < ind) { out_str(o, "    "); k = k + 1; }
     match (*s) {
         ast::Stmt::VarDecl(name, ty, init) => {
+            /* Array declarations ("[i64; 128] t;") use C's declarator syntax
+             * `type name[size];`, handled by a dedicated emitter. */
+            if (ty[0] == '[') {
+                emit_array_vardecl(cx, o, name, ty, init);
+                cectx_vars_add(cx, name, ty);
+            } else {
             /* Emit the declared type. For `var` (empty type), infer from an
              * enum-construction initializer, else default to int64_t. */
             u64 tn = 0;
@@ -588,6 +618,7 @@ void emit_c_stmt(CEmitCtx* cx, Out* o, ast::Stmt* s, u64 ind) {
             }
             out_str(o, ";\n");
             if (decl_ty != 0) { cectx_vars_add(cx, name, decl_ty); }
+            }
         }
         ast::Stmt::AssignStmt(name, value) => {
             out_str(o, name);
