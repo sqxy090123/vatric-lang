@@ -154,9 +154,15 @@ future interactions.
   - 【数组支持源头】早期 C 实现 commit a460949 有完整数组支持：
     VatrTypeArrayNode(vatr_ast.h)、LBRACKET 数组声明解析(vatr_parser.c:505-511,615-621)。
     C→Vatric 自举重写时未移植 → 当前 .vatr 无数组。可从 a460949 提取参考实现。
-  - 【cemit digit-loop bug】数组 size 的"计数循环+写入循环"若 INLINE 在 parse_stmt 里，
-    会导致 cemit 丢弃整个 parse_stmt(链接期 undefined reference)，VM 后端却正常。
-    修复：把数组解析提取到独立函数 parse_array_decl。具体 cemit 构造尚未定位(待查)。
-    因此多数字 size 暂不支持(内联 digit 写入循环触发)，单数字用 size_digit_char(nsize)。
+  - 【cemit digit-loop bug = 根因：Vatric 无模运算符】曾以为"digit 循环触发 cemit 丢弃函数"。
+    真相：Vatric 词法器没有 '%' token(lexer.vatr 单字符分派无 '%' 分支)，BinOp 枚举(ast.vatr:18-20)
+    也没有 OP_REM。源码里任何 '%' 都产生非法 token，导致 C-Target 发射器丢弃整个函数(链接期
+    undefined reference)；VM 后端行为不同。多数字 size 的 digit 提取若用 `(n/p10)%10` 就会中招。
+    修复(commit 4d99f3d)：用 `digit = (n/p10) - (n/(p10*10))*10`(只用 / * -)替代模运算。
+    多数字 size 现已完整支持([i64; 1024] 等)。教训：Vatric 写循环取位/取余时，用除法乘法恒等式，
+    别用 %。若真需要 %，得先给词法器加 Percent token + BinOp 加 OP_REM + cemit out_binsym 加分支。
+  - 【cemit 数组发射】commit cfc6811：emit_array_vardecl 解析 "[elem; size]" 类型串，
+    发射 `elem_ctype name[size];`(size 必须在 name 后，不能走 out_ctype)。elem 类型用
+    out_ctype_base(指针+长度)直接指向原类型串，故意不分配局部缓冲(VM 后端尚不支持局部数组槽)。
   - 【命名冲突】parser.vatr 新增辅助函数别叫 digit_char——cemit.vatr 已有 digit_char(u64)
     和 digit_char_i(i64)。用 size_digit_char 之类带前缀的名字。
