@@ -306,8 +306,8 @@ vatrvm --trace prog.vatbc                       # 逐指令打印 [PC: 0xXXXX] O
 
 - 64 位栈机：值栈 65536 槽、调用深度上限 1024。
 - 指令：算术/比较（有符号/无符号/浮点双 opcode）、`LOAD/STORE/DUP/POP`、`JMP/JZ/JNZ`、`CALL/RET/RETV`、字面量 `PUSH_I64/PUSH_U64/PUSH_F64/PUSH_STR`、指针 `ADDR/DEREF/STOREF`、`CALL_NATIVE`、枚举 `NEW_ENUM/GET_TAG/GET_PAYLOAD`。
-- 支持：数值/字符串字面量、`let/var/const`、`if/else`、`while`、`for`（编译期转为 `if`+`JMP`）、函数调用（含递归）、整数/浮点算术与比较、指针解引用/取址、FFI（`puts`/`malloc`/`free`/`__vatr_print`）、带载荷枚举与模式匹配。
-- 暂不支持：struct、数组、`parallel_for/spawn/sync`、GPU kernel —— 编译期报 `VM backend not supported yet`。
+- 支持：数值/字符串字面量、`let/var/const`、`if/else`、`while`、`for`（编译期转为 `if`+`JMP`）、函数调用（含递归）、整数/浮点算术与比较、**取模 `%`**、指针解引用/取址、**局部数组 `[elem; N]`（8 字节元素：i64/u64/指针）**、FFI（`puts`/`malloc`/`free`/`__vatr_print`）、带载荷枚举与模式匹配。
+- 暂不支持：struct、**窄元素数组（`i32`/`byte` 元素——VM 的 8 字节槽无法与 C 的紧凑布局一致，编译期报 `small-element arrays not supported yet`）**、`parallel_for/spawn/sync`、GPU kernel —— 编译期报 `VM backend not supported yet`。
 - 运行时安全：除 0、栈溢出、调用深度超限、非法 Opcode、越界跳转、指针越界/悬垂解引用均打印 `VM Runtime Error` 并退出，绝不触发宿主机 SEGV。
 - 与 LLVM 后端一致性：同一程序在两个后端的退出码一致（e2e 校验）。
 - FFI 限制：VM 后端的 FFI 仅支持内建注册的 C 函数（如 `puts`、`malloc`、`free`），暂不支持动态链接库（`dlopen`/`dlsym`）。
@@ -425,6 +425,23 @@ vatrvm    -> demo.vatbc -> exit 202   (count_primes(50)+collatz_len(27)+fib(10)+
 **发现的语言语义问题**：Vatric 的 `&&` **不短路**——`if (target != 0 && streq_lit(target, "c"))` 在 VATR_TARGET 未设时以 target==0 调用 streq_lit，解引用 NULL → 段错误。已用嵌套 if 规避。这是需要重访的根本语义缺口。
 
 **剩余**：memory.vatr 在 VM 路径仍受限（struct 按值返回、整 struct 拷贝）。C-Target 路径是 Stage 1/2 自举接力的路线。
+
+### Batch 8.0 + 9.x：自举编译器的局部数组与取模（三阶段后端打通）
+
+给**自举编译器**（`std/`，纯 Vatric）补齐了两块写真实算法（哈希表、S-Box、环形缓冲）必需的基础设施，分阶段在 Parser → Cemit(C 后端) → Codegen(VM 后端) 三层逐一打通，每阶段跑定点自举守护 `scripts/test_bootstrap.sh`。
+
+- **局部数组 `[elem; N] name;`**（三阶段）：
+  - Parser（`std/parser/parser.vatr`）：`parse_array_decl` 解析 `[elem; size]`，把 size 用**除法乘法恒等式**（`digit = (n/p10) - (n/(p10*10))*10`，因当时无 `%`）编码进类型串 `"[elem; N]"`，支持多位数（`[i64; 1024]`）。
+  - Cemit（`std/cemit/cemit.vatr`）：`emit_array_vardecl` 发射 C 原生数组 `elem_ctype name[N];`（`[N]` 必须在 name 后，不能走 `out_ctype`）；索引 `a[i]` 复用已有 `Index -> base[idx]`。
+  - Codegen（`std/codegen/codegen.vatr`）：数组占 `N` 个连续 8 字节槽；索引 = `ADDR base_slot + i*8` + `STOREF/DEREF`（复用指针索引机制）。
+  - **stride 决策——限死 8 字节元素**：VM 值栈是 8 字节定长槽，`i64/u64/指针` 数组的步长与 C 原生布局比特级一致；`i32/byte` 等窄元素在 C 紧凑排列、在 VM 占整槽，会静默错配，故**两个后端一致编译期拒绝**（`small-element arrays not supported yet`），等未来加内存对齐再放行。
+  - **极限验收**：`enum Op{...}` + `[i64; 3] table` + `table[Op::SUB as i64]` 索引，VM 与 C 后端**都返回 20**；1024 元素最高索引、u64 元素、单函数多数组全通过。
+- **取模 `%`**（Batch 9.1，全层）：此前 Vatric 词法器无 `%` token、BinOp 无 `OP_REM`，源码里任何 `%` 都产生非法 token（曾迫使 digit 提取用除法恒等式绕过）。现补齐：lexer `PERCENT` → ast `OP_MOD` → parser 优先级 8（与 `*`/`/` 同级、左结合）→ cemit 发射 C 原生 `%` → codegen `op_mod()=0x0F=VBC_OP_IMOD`（C VM 早已 dispatch IMOD，`(int64_t)a % (int64_t)b` 与 C 的 `%` 比特级一致，含负数截断语义）。
+- **顺带修掉两个真实 bug**：
+  - **`ctx_declare` 堆溢出**：name/type 缓冲只在 `nlocals == cap`(初始 64) 时扩容，但数组/结构体一次写 `nslots` 个保留槽，超过 64 的聚合（如 100 元素数组）写越界破坏堆 → 类型指针损坏 → 数组静默退化。改为按 `nlocals + nslots` 预留容量。这是隐藏的定时炸弹（结构体也能踩）。
+  - **数组 VarDecl 幽灵 store**：数组声明无初始化器，但 VarDecl 无条件发射 `store slot`，弹出一个从未 push 的值，**破坏操作数栈**——数组声明在索引变量之前时，后续局部读取全错，`table[idx]` 算出越界地址。改为仅 `init != 0` 才 store（帧建立时已清零）。
+
+**验证**：`17%5=2`、优先级（`10%3*2 + 2 + 10%3 + 100%7%3 = 7`）、负数取模（`0-7%3 = -1`，两后端一致退出 255）、哈希表模式（`t[12345%16]`）在 VM 与 C 后端一致；定点自举 INTACT；CTest 5/5。控制流侦查：`while` 已完整支持（求和 1..100=5050，两后端 exit 186）；`for` 暂未支持（见 Batch 9.2）。
 
 ## 测试
 
