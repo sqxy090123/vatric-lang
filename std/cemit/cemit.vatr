@@ -204,6 +204,7 @@ void out_binsym(Out* o, ast::BinOp op) {
         ast::BinOp::OP_SUB => { out_str(o, " - "); }
         ast::BinOp::OP_MUL => { out_str(o, " * "); }
         ast::BinOp::OP_DIV => { out_str(o, " / "); }
+        ast::BinOp::OP_MOD => { out_str(o, " % "); }
         ast::BinOp::OP_EQ => { out_str(o, " == "); }
         ast::BinOp::OP_NE => { out_str(o, " != "); }
         ast::BinOp::OP_LT => { out_str(o, " < "); }

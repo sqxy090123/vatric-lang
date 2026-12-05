@@ -248,6 +248,7 @@ i64 prec_of(ast::BinOp op) {
     if (op == ast::BinOp::OP_SUB) { return 7; }
     if (op == ast::BinOp::OP_MUL) { return 8; }
     if (op == ast::BinOp::OP_DIV) { return 8; }
+    if (op == ast::BinOp::OP_MOD) { return 8; }
     return 0;
 }
 
@@ -440,6 +441,7 @@ i64 tok_prec(lx::TokenKind k) {
     if (k == lx::TokenKind::MINUS) { return 7; }
     if (k == lx::TokenKind::STAR) { return 8; }
     if (k == lx::TokenKind::SLASH) { return 8; }
+    if (k == lx::TokenKind::PERCENT) { return 8; }
     return 0;
 }
 
@@ -447,6 +449,7 @@ i64 tok_prec(lx::TokenKind k) {
 ast::BinOp tok_binop(lx::TokenKind k) {
     if (k == lx::TokenKind::STAR) { return ast::BinOp::OP_MUL; }
     if (k == lx::TokenKind::SLASH) { return ast::BinOp::OP_DIV; }
+    if (k == lx::TokenKind::PERCENT) { return ast::BinOp::OP_MOD; }
     if (k == lx::TokenKind::PLUS) { return ast::BinOp::OP_ADD; }
     if (k == lx::TokenKind::MINUS) { return ast::BinOp::OP_SUB; }
     if (k == lx::TokenKind::LT) { return ast::BinOp::OP_LT; }

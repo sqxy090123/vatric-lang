@@ -166,3 +166,13 @@ future interactions.
     out_ctype_base(指针+长度)直接指向原类型串，故意不分配局部缓冲(VM 后端尚不支持局部数组槽)。
   - 【命名冲突】parser.vatr 新增辅助函数别叫 digit_char——cemit.vatr 已有 digit_char(u64)
     和 digit_char_i(i64)。用 size_digit_char 之类带前缀的名字。
+  - 【ctx_declare 堆溢出 = 核心基建陷阱】codegen.vatr 的 ctx_declare 给每个局部变量分配
+    "槽位"(VM 的 8 字节 slot)。name/type 缓冲初始 cap=64。原扩容判断是 `if (nlocals == cap)`
+    ——只够放 1 个新 slot。但数组/结构体会一次占用 nslots 个连续槽,随后无条件写
+    names[nlocals..nlocals+nslots-1]。任何 nslots > cap 的聚合(100 元素数组、大结构体)都会
+    写越界破坏堆,进而破坏记录的 type 指针 → ctx_type_of 返回垃圾 → is_array_type 失灵 →
+    数组静默退化成"加载 element[0] 的值"而非基址(表现为索引越界 0x8)。
+    修复(commit c2cd946)：先算 nslots,再用 `while (nlocals + nslots > cap) 扩容一倍` 预留
+    base+全部保留槽。教训:凡是"一次性预留 N 个连续槽"的分配,扩容判断必须按"已用+本次增量"
+    算,不能只看"是否正好等于 cap"。这类 bug 症状是"小规模正常、超过某阈值就崩/静默错乱",
+    极难排查(堆被破坏后所有后续类型判断全错)。结构体理论上也能踩到同一雷。

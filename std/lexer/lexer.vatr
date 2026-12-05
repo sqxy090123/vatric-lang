@@ -16,7 +16,7 @@ use "../../stdlib/memory.vatr" as mem;
 enum TokenKind {
     IDENT, NUMBER, KEYWORD, STRING,
     LPAREN, RPAREN, LBRACE, RBRACE,
-    PLUS, MINUS, STAR, SLASH, SEMI, EQUAL,
+    PLUS, MINUS, STAR, SLASH, PERCENT, SEMI, EQUAL,
     EQEQ, NEQ, LT, LE, GT, GE, SHL, SHR,
     COMMA, AMP, ARROW, LBRACKET, RBRACKET, DOT, COLON, SCOPE,
     ANDAND, OROR, TILDE, BANG, EOF
@@ -73,6 +73,7 @@ TokenKind punct_kind(u8 c) {
     if (c == '-') { return TokenKind::MINUS; }
     if (c == '*') { return TokenKind::STAR; }
     if (c == '/') { return TokenKind::SLASH; }
+    if (c == '%') { return TokenKind::PERCENT; }
     if (c == ';') { return TokenKind::SEMI; }
     if (c == '=') { return TokenKind::EQUAL; }
     if (c == ',') { return TokenKind::COMMA; }
@@ -94,6 +95,7 @@ byte* punct_text(u8 c) {
     if (c == '-') { return "-"; }
     if (c == '*') { return "*"; }
     if (c == '/') { return "/"; }
+    if (c == '%') { return "%"; }
     if (c == ';') { return ";"; }
     if (c == '=') { return "="; }
     if (c == ',') { return ","; }

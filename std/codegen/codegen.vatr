@@ -60,6 +60,7 @@ u8 op_add()      { return 0x0A; }
 u8 op_sub()      { return 0x0B; }
 u8 op_mul()      { return 0x0C; }
 u8 op_idiv()     { return 0x0D; }
+u8 op_mod()      { return 0x0F; }   /* IMOD   -            a,b -> a % b signed (C-truncated) */
 u8 op_eq()       { return 0x11; }
 u8 op_ne()       { return 0x12; }
 u8 op_ilt()      { return 0x13; }
@@ -666,6 +667,7 @@ u8 binop_opcode(ast::BinOp op) {
     if (op == ast::BinOp::OP_SUB) { return op_sub(); }
     if (op == ast::BinOp::OP_MUL) { return op_mul(); }
     if (op == ast::BinOp::OP_DIV) { return op_idiv(); }
+    if (op == ast::BinOp::OP_MOD) { return op_mod(); }
     if (op == ast::BinOp::OP_EQ) { return op_eq(); }
     if (op == ast::BinOp::OP_NE) { return op_ne(); }
     if (op == ast::BinOp::OP_LT) { return op_ilt(); }
@@ -915,9 +917,16 @@ void emit_stmt(VecU8* c, Ctx* ctx, ast::Stmt* s) {
             /* Record the declared type ("" for `var`, the type name for
              * C-style declarations) so stride/type lookup can use it. */
             u64 slot = ctx_declare(ctx, name, ty);
-            emit_expr(c, ctx, init);
-            emit_u8(c, op_store());
-            emit_slot(c, slot);
+            /* Only an initializer pushes a value to store. An array (or any
+             * declaration with no `= init`) reserves its slot(s) but stores
+             * nothing -- the frame setup already zeroed them, and emitting a
+             * store here would pop a value that was never pushed, desyncing
+             * the operand stack. */
+            if (init != 0) {
+                emit_expr(c, ctx, init);
+                emit_u8(c, op_store());
+                emit_slot(c, slot);
+            }
         }
         ast::Stmt::AssignStmt(name, value) => {
             u64 slot = ctx_lookup(ctx, name);
