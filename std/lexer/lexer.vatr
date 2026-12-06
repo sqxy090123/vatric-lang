@@ -14,7 +14,7 @@ use "../../stdlib/memory.vatr" as mem;
 /* The token vocabulary. A first-class enum: usable as a struct field and
  * comparable with `==`. */
 enum TokenKind {
-    IDENT, NUMBER, KEYWORD, STRING,
+    IDENT, NUMBER, FLOAT, KEYWORD, STRING,
     LPAREN, RPAREN, LBRACE, RBRACE,
     PLUS, MINUS, STAR, SLASH, PERCENT, SEMI, EQUAL,
     EQEQ, NEQ, LT, LE, GT, GE, SHL, SHR,
@@ -390,8 +390,20 @@ void lex(byte* src, u64 len, mem::Arena* a, VecToken* toks) {
                 if (is_digit(c) != 0) {
                     u64 start = pos;
                     u64 end = scan_digit(src, len, pos);
+                    /* Float literal: a '.' FOLLOWED BY A DIGIT continues the
+                     * number (e.g. 2.5). A '.' not followed by a digit stays a
+                     * DOT (member access), so `x.field` and `1.` are unaffected.
+                     * Scientific notation is not supported yet. */
+                    u8 isflt = 0;
+                    if (end + 1 < len && src[end] == '.' && is_digit(src[end + 1]) != 0) {
+                        end = end + 1;
+                        while (end < len && is_digit(src[end]) != 0) { end = end + 1; }
+                        isflt = 1;
+                    }
                     byte* w = copy_range(a, src, start, end);
-                    vt_push(toks, make_token(TokenKind::NUMBER, w, line));
+                    TokenKind nkind = TokenKind::NUMBER;
+                    if (isflt != 0) { nkind = TokenKind::FLOAT; }
+                    vt_push(toks, make_token(nkind, w, line));
                     pos = end;
                 } else {
                     /* two-char comparison operators need a lookahead */

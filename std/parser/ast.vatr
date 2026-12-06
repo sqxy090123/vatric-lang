@@ -25,6 +25,8 @@ enum BinOp {
  * in `match` arms. */
 enum Expr {
     IntLit(i64),
+    FloatLit(byte*),   /* float literal TEXT (e.g. "0.1"); C emits it directly,
+                        * VM lowers to I2F(N)/I2F(10^F) (correctly-rounded) */
     StrLit(byte*),
     Var(byte*),
     Binary(Expr*, BinOp, Expr*),
@@ -37,7 +39,9 @@ enum Expr {
     Member(Expr*, byte*, u8),
     Index(Expr*, Expr*),
     EnumConstruct(byte*, byte*, Expr**, u64),
-    EnumAsInt(Expr*)
+    EnumAsInt(Expr*),
+    AsCast(Expr*, byte*)   /* `expr as ty` -- carries the target type; codegen
+                            * lowers f64<->i64 (F2I/I2F) or pass-through */
 }
 
 /* Statements. */
@@ -158,6 +162,15 @@ Expr* new_int_lit(mem::Arena* a, i64 value) {
     return e;
 }
 
+/* A float literal, stored as its source TEXT (e.g. "0.1"). The C backend emits
+ * the text directly (C computes the IEEE 754 bits); the VM backend lowers it to
+ * I2F(N) / I2F(10^F) via FDIV, which is correctly rounded. */
+Expr* new_float_lit(mem::Arena* a, byte* text) {
+    Expr* e = mem::arena_alloc(a, node_sz());
+    *e = Expr::FloatLit(text);
+    return e;
+}
+
 Expr* new_str_lit(mem::Arena* a, byte* value) {
     Expr* e = mem::arena_alloc(a, node_sz());
     *e = Expr::StrLit(value);
@@ -252,6 +265,15 @@ Expr* new_enum_construct(mem::Arena* a, byte* enum_name, byte* variant_name,
 Expr* new_enum_as_int(mem::Arena* a, Expr* inner) {
     Expr* e = mem::arena_alloc(a, node_sz());
     *e = Expr::EnumAsInt(inner);
+    return e;
+}
+
+/* `expr as ty` -- a general cast carrying the target type. codegen lowers
+ * f64->i64 as F2I (truncate toward zero), i64->f64 as I2F, and pass-through
+ * otherwise. */
+Expr* new_as_cast(mem::Arena* a, Expr* inner, byte* ty) {
+    Expr* e = mem::arena_alloc(a, node_sz());
+    *e = Expr::AsCast(inner, ty);
     return e;
 }
 

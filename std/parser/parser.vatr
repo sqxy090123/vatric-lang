@@ -305,6 +305,10 @@ ast::Expr* parse_primary(Parser* p) {
                 p_advance(p);
                 e = ast::new_int_lit(p->a, parse_int_checked(p, t.value));
             } else {
+            if (t.kind == lx::TokenKind::FLOAT) {
+                p_advance(p);
+                e = ast::new_float_lit(p->a, t.value);
+            } else {
             if (t.kind == lx::TokenKind::STRING) {
                 p_advance(p);
                 e = ast::new_str_lit(p->a, t.value);
@@ -369,8 +373,9 @@ ast::Expr* parse_primary(Parser* p) {
                             return 0;
                         }
                     }
-                }
-            }
+        }
+        }
+        }
         }
         }
         }
@@ -398,21 +403,22 @@ ast::Expr* parse_primary(Parser* p) {
                 e = ast::new_index(p->a, e, idx);
             } else {
                 if (lx::lex_tok_is_as(p_peek(p)) != 0) {
-                    /* `expr as int_type` -- enum-to-integer cast. `as` is a
-                     * contextual keyword here (postfix position), so an
-                     * identifier named `as` elsewhere is unaffected. */
+                    /* `expr as type` -- a cast. `as` is a contextual keyword
+                     * here (postfix position), so an identifier named `as`
+                     * elsewhere is unaffected. Supports integer targets and
+                     * f64 (float<->int conversions). */
                     p_advance(p); /* 'as' */
-                    lx::Token ty = p_expect(p, lx::TokenKind::IDENT, "expected integer type after 'as'");
+                    lx::Token ty = p_expect(p, lx::TokenKind::IDENT, "expected type after 'as'");
                     if (p->failed != 0) { return 0; }
-                    /* Phase 1: only integer types are valid cast targets. */
                     if (lx::streq(ty.value, "i64") == 0 &&
                         lx::streq(ty.value, "i32") == 0 &&
                         lx::streq(ty.value, "u64") == 0 &&
-                        lx::streq(ty.value, "u8") == 0) {
-                        p_error(p, "'as' currently supports integer types only (i64/i32/u64/u8)", ty);
+                        lx::streq(ty.value, "u8") == 0 &&
+                        lx::streq(ty.value, "f64") == 0) {
+                        p_error(p, "'as' supports i64/i32/u64/u8/f64", ty);
                         return 0;
                     }
-                    e = ast::new_enum_as_int(p->a, e);
+                    e = ast::new_as_cast(p->a, e, ty.value);
                 } else {
                     break;
                 }

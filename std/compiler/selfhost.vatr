@@ -124,7 +124,7 @@ void arena_free(Arena* a) {
 
 
 enum TokenKind {
-    IDENT, NUMBER, KEYWORD, STRING,
+    IDENT, NUMBER, FLOAT, KEYWORD, STRING,
     LPAREN, RPAREN, LBRACE, RBRACE,
     PLUS, MINUS, STAR, SLASH, PERCENT, SEMI, EQUAL,
     EQEQ, NEQ, LT, LE, GT, GE, SHL, SHR,
@@ -500,8 +500,20 @@ void lex(byte* src, u64 len, Arena* a, VecToken* toks) {
                 if (is_digit(c) != 0) {
                     u64 start = pos;
                     u64 end = scan_digit(src, len, pos);
+                    
+
+
+
+                    u8 isflt = 0;
+                    if (end + 1 < len && src[end] == '.' && is_digit(src[end + 1]) != 0) {
+                        end = end + 1;
+                        while (end < len && is_digit(src[end]) != 0) { end = end + 1; }
+                        isflt = 1;
+                    }
                     byte* w = copy_range(a, src, start, end);
-                    vt_push(toks, make_token(TokenKind::NUMBER, w, line));
+                    TokenKind nkind = TokenKind::NUMBER;
+                    if (isflt != 0) { nkind = TokenKind::FLOAT; }
+                    vt_push(toks, make_token(nkind, w, line));
                     pos = end;
                 } else {
                     
@@ -614,6 +626,8 @@ enum BinOp {
 
 enum Expr {
     IntLit(i64),
+    FloatLit(byte*),   
+
     StrLit(byte*),
     Var(byte*),
     Binary(Expr*, BinOp, Expr*),
@@ -626,7 +640,9 @@ enum Expr {
     Member(Expr*, byte*, u8),
     Index(Expr*, Expr*),
     EnumConstruct(byte*, byte*, Expr**, u64),
-    EnumAsInt(Expr*)
+    EnumAsInt(Expr*),
+    AsCast(Expr*, byte*)   
+
 }
 
 
@@ -747,6 +763,15 @@ Expr* new_int_lit(Arena* a, i64 value) {
     return e;
 }
 
+
+
+
+Expr* new_float_lit(Arena* a, byte* text) {
+    Expr* e = arena_alloc(a, node_sz());
+    *e = Expr::FloatLit(text);
+    return e;
+}
+
 Expr* new_str_lit(Arena* a, byte* value) {
     Expr* e = arena_alloc(a, node_sz());
     *e = Expr::StrLit(value);
@@ -841,6 +866,15 @@ Expr* new_enum_construct(Arena* a, byte* enum_name, byte* variant_name,
 Expr* new_enum_as_int(Arena* a, Expr* inner) {
     Expr* e = arena_alloc(a, node_sz());
     *e = Expr::EnumAsInt(inner);
+    return e;
+}
+
+
+
+
+Expr* new_as_cast(Arena* a, Expr* inner, byte* ty) {
+    Expr* e = arena_alloc(a, node_sz());
+    *e = Expr::AsCast(inner, ty);
     return e;
 }
 
@@ -1345,6 +1379,10 @@ Expr* parse_primary(Parser* p) {
                 p_advance(p);
                 e = new_int_lit(p->a, parse_int_checked(p, t.value));
             } else {
+            if (t.kind == TokenKind::FLOAT) {
+                p_advance(p);
+                e = new_float_lit(p->a, t.value);
+            } else {
             if (t.kind == TokenKind::STRING) {
                 p_advance(p);
                 e = new_str_lit(p->a, t.value);
@@ -1409,8 +1447,9 @@ Expr* parse_primary(Parser* p) {
                             return 0;
                         }
                     }
-                }
-            }
+        }
+        }
+        }
         }
         }
         }
@@ -1441,18 +1480,19 @@ Expr* parse_primary(Parser* p) {
                     
 
 
+
                     p_advance(p); 
-                    Token ty = p_expect(p, TokenKind::IDENT, "expected integer type after 'as'");
+                    Token ty = p_expect(p, TokenKind::IDENT, "expected type after 'as'");
                     if (p->failed != 0) { return 0; }
-                    
                     if (streq(ty.value, "i64") == 0 &&
                         streq(ty.value, "i32") == 0 &&
                         streq(ty.value, "u64") == 0 &&
-                        streq(ty.value, "u8") == 0) {
-                        p_error(p, "'as' currently supports integer types only (i64/i32/u64/u8)", ty);
+                        streq(ty.value, "u8") == 0 &&
+                        streq(ty.value, "f64") == 0) {
+                        p_error(p, "'as' supports i64/i32/u64/u8/f64", ty);
                         return 0;
                     }
-                    e = new_enum_as_int(p->a, e);
+                    e = new_as_cast(p->a, e, ty.value);
                 } else {
                     break;
                 }
@@ -2504,6 +2544,13 @@ u8 op_bitor()    { return 0x37; }
 u8 op_gload()    { return 0x38; }   
 u8 op_gstore()   { return 0x39; }   
 u8 op_new_enum() { return 0x2D; }   
+u8 op_fadd()     { return 0x1B; }   
+u8 op_fsub()     { return 0x1C; }   
+u8 op_fmul()     { return 0x1D; }   
+u8 op_fdiv()     { return 0x1E; }   
+u8 op_i2f()      { return 0x3A; }   
+u8 op_f2i()      { return 0x3B; }   
+u8 op_feq()      { return 0x3C; }   
 u8 op_jmp()      { return 0x23; }
 u8 op_jz()       { return 0x24; }
 u8 op_jnz()      { return 0x25; }
@@ -2664,6 +2711,7 @@ struct Ctx {
 
     byte** gnames;
     Expr** ginits;     
+    byte** gtypes;     
     u64 nglobals;
     u64 g_cap;
     
@@ -2715,6 +2763,7 @@ void ctx_init(Ctx* ctx) {
     ctx->penum_cap = field_off_cap0();
     ctx->gnames = malloc(field_off_cap0() * 8);
     ctx->ginits = malloc(field_off_cap0() * 8);
+    ctx->gtypes = malloc(field_off_cap0() * 8);
     ctx->nglobals = 0;
     ctx->g_cap = field_off_cap0();
     ctx->has_error = 0;
@@ -3084,6 +3133,46 @@ u64 variant_tag(Ctx* ctx, byte* name) {
     return 0;
 }
 
+
+
+
+u8 expr_is_float(Ctx* ctx, Expr* e) {
+    if (e == 0) { return 0; }
+    match (*e) {
+        Expr::FloatLit(_) => { return 1; }
+        Expr::Var(name) => {
+            u64 slot = ctx_lookup(ctx, name);
+            if (slot != 255) {
+                if (streq(ctx_type_of(ctx, slot), "f64") != 0) { return 1; }
+                return 0;
+            }
+            
+            u64 gi = ctx_global_index(ctx, name);
+            if (gi == 255) { return 0; }
+            if (streq(ctx->gtypes[gi], "f64") != 0) { return 1; }
+            return 0;
+        }
+        Expr::Binary(lhs, op, rhs) => {
+            
+
+
+            if (op == BinOp::OP_EQ || op == BinOp::OP_NE ||
+                op == BinOp::OP_LT || op == BinOp::OP_LE ||
+                op == BinOp::OP_GT || op == BinOp::OP_GE) {
+                return 0;
+            }
+            if (expr_is_float(ctx, lhs) != 0) { return 1; }
+            if (expr_is_float(ctx, rhs) != 0) { return 1; }
+            return 0;
+        }
+        Expr::AsCast(_, ty) => {
+            if (streq(ty, "f64") != 0) { return 1; }
+            return 0;
+        }
+        _ => { return 0; }
+    }
+}
+
 u8 op_call_native() { return 0x2C; }   
 
 
@@ -3176,21 +3265,25 @@ u64 ctx_variant_tag(Ctx* ctx, byte* name) {
 }
 
 
-void register_global(Ctx* ctx, byte* name, Expr* init) {
+void register_global(Ctx* ctx, byte* name, Expr* init, byte* ty) {
     if (ctx->nglobals == ctx->g_cap) {
         u64 nc = ctx->g_cap * 2;
         byte** nn = malloc(nc * 8);
         Expr** ni = malloc(nc * 8);
+        byte** nt = malloc(nc * 8);
         u64 j = 0;
-        while (j < ctx->nglobals) { nn[j] = ctx->gnames[j]; ni[j] = ctx->ginits[j]; j = j + 1; }
+        while (j < ctx->nglobals) { nn[j] = ctx->gnames[j]; ni[j] = ctx->ginits[j]; nt[j] = ctx->gtypes[j]; j = j + 1; }
         free(ctx->gnames);
         free(ctx->ginits);
+        free(ctx->gtypes);
         ctx->gnames = nn;
         ctx->ginits = ni;
+        ctx->gtypes = nt;
         ctx->g_cap = nc;
     }
     ctx->gnames[ctx->nglobals] = name;
     ctx->ginits[ctx->nglobals] = init;
+    ctx->gtypes[ctx->nglobals] = ty;
     ctx->nglobals = ctx->nglobals + 1;
 }
 
@@ -3267,6 +3360,22 @@ u8 binop_opcode(BinOp op) {
     if (op == BinOp::OP_BITXOR) { return op_bitxor(); }
     if (op == BinOp::OP_BITOR) { return op_bitor(); }
     return op_ige();
+}
+
+
+
+
+u8 float_binop_opcode(BinOp op) {
+    if (op == BinOp::OP_ADD) { return op_fadd(); }
+    if (op == BinOp::OP_SUB) { return op_fsub(); }
+    if (op == BinOp::OP_MUL) { return op_fmul(); }
+    if (op == BinOp::OP_DIV) { return op_fdiv(); }
+    if (op == BinOp::OP_EQ) { return op_feq(); }
+    if (op == BinOp::OP_LT) { return 0x1F; }  
+    if (op == BinOp::OP_LE) { return 0x20; }  
+    if (op == BinOp::OP_GT) { return 0x21; }  
+    if (op == BinOp::OP_GE) { return 0x22; }  
+    return 0;
 }
 
 
@@ -3369,12 +3478,69 @@ void emit_lvalue_addr(VecU8* c, Ctx* ctx, Expr* e) {
     }
 }
 
+
+
+
+i64 cg_digit_val(u8 c) {
+    if (c == '0') { return 0; }
+    if (c == '1') { return 1; }
+    if (c == '2') { return 2; }
+    if (c == '3') { return 3; }
+    if (c == '4') { return 4; }
+    if (c == '5') { return 5; }
+    if (c == '6') { return 6; }
+    if (c == '7') { return 7; }
+    if (c == '8') { return 8; }
+    if (c == '9') { return 9; }
+    return 0;
+}
+
+
+
+
+
+u8 parse_float_parts(byte* text, i64* n_out, i64* d_out) {
+    i64 n = 0;
+    i64 d = 1;
+    u64 i = 0;
+    u8 seen_dot = 0;
+    u8 any = 0;
+    while (text[i] != 0) {
+        u8 ch = text[i];
+        if (ch == '.') { seen_dot = 1; i = i + 1; continue; }
+        if (ch < '0' || ch > '9') { i = i + 1; continue; }
+        n = n * 10 + cg_digit_val(ch);
+        if (seen_dot != 0) { d = d * 10; }
+        any = 1;
+        i = i + 1;
+    }
+    if (any == 0) { return 0; }
+    *n_out = n;
+    *d_out = d;
+    return 1;
+}
+
 void emit_expr(VecU8* c, Ctx* ctx, Expr* e) {
     if (e == 0) { return; }
     match (*e) {
         Expr::IntLit(v) => {
             emit_u8(c, op_push_i64());
             emit_i64(c, v);
+        }
+        Expr::FloatLit(text) => {
+            
+
+
+            i64 n = 0;
+            i64 d = 1;
+            parse_float_parts(text, &n, &d);
+            emit_u8(c, op_push_i64());
+            emit_i64(c, n);
+            emit_u8(c, op_i2f());
+            emit_u8(c, op_push_i64());
+            emit_i64(c, d);
+            emit_u8(c, op_i2f());
+            emit_u8(c, op_fdiv());
         }
         Expr::Var(name) => {
             u64 slot = ctx_lookup(ctx, name);
@@ -3389,6 +3555,27 @@ void emit_expr(VecU8* c, Ctx* ctx, Expr* e) {
             }
         }
         Expr::Binary(lhs, op, rhs) => {
+            
+
+            u8 lf = expr_is_float(ctx, lhs);
+            u8 rf = expr_is_float(ctx, rhs);
+            if (lf != 0 || rf != 0) {
+                if (lf == 0 || rf == 0) {
+                    ctx->has_error = 1;
+                    ctx->error_msg = "error: type mismatch (i64 vs f64) -- use 'as' to convert explicitly";
+                    return;
+                }
+                u8 fop = float_binop_opcode(op);
+                if (fop == 0) {
+                    ctx->has_error = 1;
+                    ctx->error_msg = "error: operator not supported for f64 operands";
+                    return;
+                }
+                emit_expr(c, ctx, lhs);
+                emit_expr(c, ctx, rhs);
+                emit_u8(c, fop);
+                return;
+            }
             emit_expr(c, ctx, lhs);
             emit_expr(c, ctx, rhs);
             emit_u8(c, binop_opcode(op));
@@ -3548,6 +3735,29 @@ void emit_expr(VecU8* c, Ctx* ctx, Expr* e) {
 
             emit_expr(c, ctx, inner);
         }
+        Expr::AsCast(inner, ty) => {
+            
+
+
+
+
+            u8 srcf = expr_is_float(ctx, inner);
+            emit_expr(c, ctx, inner);
+            if (streq(ty, "f64") != 0) {
+                if (srcf == 0) { emit_u8(c, op_i2f()); }
+                
+            } else {
+                if (srcf != 0) {
+                    if (streq(ty, "u64") != 0) {
+                        
+                    } else {
+                        
+                        emit_u8(c, op_f2i());
+                    }
+                }
+                
+            }
+        }
         _ => { }
     }
 }
@@ -3575,10 +3785,15 @@ void emit_stmt(VecU8* c, Ctx* ctx, Stmt* s) {
             u64 slot = ctx_declare(ctx, name, ty);
             
 
-
-
-
             if (init != 0) {
+                u8 declf = 0;
+                if (streq(ty, "f64") != 0) { declf = 1; }
+                u8 initf = expr_is_float(ctx, init);
+                if (declf == 0 && initf != 0) {
+                    ctx->has_error = 1;
+                    ctx->error_msg = "error: cannot assign f64 to i64 -- use 'as i64' to convert";
+                    return;
+                }
                 emit_expr(c, ctx, init);
                 emit_u8(c, op_store());
                 emit_slot(c, slot);
@@ -4535,7 +4750,7 @@ i32 compile_program(Program* prog, VecU8* code, VecFunc* funcs, byte** err_msg) 
      u64 gi = 0;
      while (gi < prog->nglobals) {
          GlobalVar* gv = prog->globals[gi];
-         register_global(&sctx, gv->name, gv->init);
+         register_global(&sctx, gv->name, gv->init, gv->ty);
          gi = gi + 1;
      }
 
@@ -4591,6 +4806,7 @@ i32 compile_program(Program* prog, VecU8* code, VecFunc* funcs, byte** err_msg) 
         
         ctx.gnames = sctx.gnames;
         ctx.ginits = sctx.ginits;
+        ctx.gtypes = sctx.gtypes;
         ctx.nglobals = sctx.nglobals;
         ctx.g_cap = sctx.g_cap;
         
@@ -4823,6 +5039,8 @@ void out_ctype_base(CEmitCtx* cx, Out* o, byte* ty, u64 n) {
     if (n == 3 && ty[0] == 'i' && ty[1] == 'n' && ty[2] == 't') { out_str(o, "int"); return; }
     if (n == 5 && ty[0] == 's' && ty[1] == 'h' && ty[2] == 'o' && ty[3] == 'r' && ty[4] == 't') { out_str(o, "short"); return; }
     
+    if (n == 3 && ty[0] == 'f' && ty[1] == '6' && ty[2] == '4') { out_str(o, "double"); return; }
+    
 
     if (cx != 0 && cectx_is_simple(cx, ty) != 0) {
         u64 i = 0;
@@ -5011,10 +5229,46 @@ u8 cexpr_is_unary(Expr* e) {
 }
 
 
+
+u8 cexpr_is_float(CEmitCtx* cx, Expr* e) {
+    if (e == 0) { return 0; }
+    match (*e) {
+        Expr::FloatLit(_) => { return 1; }
+        Expr::Var(name) => {
+            byte* ty = cectx_var_type(cx, name);
+            if (ty == 0) { return 0; }
+            if (streq_eq(ty, "f64") != 0) { return 1; }
+            return 0;
+        }
+        Expr::Binary(lhs, op, rhs) => {
+            if (op == BinOp::OP_EQ || op == BinOp::OP_NE ||
+                op == BinOp::OP_LT || op == BinOp::OP_LE ||
+                op == BinOp::OP_GT || op == BinOp::OP_GE) {
+                return 0;
+            }
+            if (cexpr_is_float(cx, lhs) != 0) { return 1; }
+            if (cexpr_is_float(cx, rhs) != 0) { return 1; }
+            return 0;
+        }
+        Expr::AsCast(_, ty) => {
+            if (streq_eq(ty, "f64") != 0) { return 1; }
+            return 0;
+        }
+        _ => { return 0; }
+    }
+}
+
+
 void emit_c_expr(CEmitCtx* cx, Out* o, Expr* e) {
     if (e == 0) { return; }
     match (*e) {
         Expr::IntLit(v) => { out_i64(o, v); }
+        Expr::FloatLit(text) => {
+            
+
+
+            out_str(o, text);
+        }
         Expr::StrLit(sv) => {
             
 
@@ -5184,6 +5438,29 @@ void emit_c_expr(CEmitCtx* cx, Out* o, Expr* e) {
             out_str(o, "(int64_t)(");
             emit_c_expr(cx, o, inner);
             out_str(o, ")");
+        }
+        Expr::AsCast(inner, ty) => {
+            
+
+
+
+
+            if (streq(ty, "f64") != 0) {
+                out_str(o, "(double)(");
+                emit_c_expr(cx, o, inner);
+                out_str(o, ")");
+            } else {
+                u8 srcf = cexpr_is_float(cx, inner);
+                if (srcf != 0 && streq(ty, "u64") != 0) {
+                    out_str(o, "__vatr_f64bits((double)(");
+                    emit_c_expr(cx, o, inner);
+                    out_str(o, "))");
+                } else {
+                    out_str(o, "(int64_t)(");
+                    emit_c_expr(cx, o, inner);
+                    out_str(o, ")");
+                }
+            }
         }
         _ => { }
     }
@@ -5519,6 +5796,13 @@ void emit_c_program(Out* o, Program* prog) {
 
 
     out_str(o, "extern long write(int, const void*, unsigned long);\n\n");
+    
+
+    out_str(o, "static uint64_t __vatr_f64bits(double d) {\n");
+    out_str(o, "    union { double d; uint64_t b; } u;\n");
+    out_str(o, "    u.d = d;\n");
+    out_str(o, "    return u.b;\n");
+    out_str(o, "}\n\n");
     
 
     out_str(o, "void __vatr_print(const char* s) {\n");

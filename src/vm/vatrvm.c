@@ -247,6 +247,9 @@ static const char *op_name(uint8_t op) {
     case VBC_OP_IOR: return "IOR";
     case VBC_OP_GLOAD: return "GLOAD";
     case VBC_OP_GSTORE: return "GSTORE";
+    case VBC_OP_I2F: return "I2F";
+    case VBC_OP_F2I: return "F2I";
+    case VBC_OP_FEQ: return "FEQ";
     case VBC_OP_NEG: return "NEG";
     case VBC_OP_BITNOT: return "BITNOT";
     case VBC_OP_LOGNOT: return "LOGNOT";
@@ -611,6 +614,10 @@ int vatr_vm_run(const VatrVm *vm, int trace, int64_t *ret, VatrError *err) {
         case VBC_OP_FLE: { uint64_t a, b; POP2(a, b); PUSH(f2d(a) <= f2d(b)); pc += 1; break; }
         case VBC_OP_FGT: { uint64_t a, b; POP2(a, b); PUSH(f2d(a) > f2d(b)); pc += 1; break; }
         case VBC_OP_FGE: { uint64_t a, b; POP2(a, b); PUSH(f2d(a) >= f2d(b)); pc += 1; break; }
+        /* Float<->int conversions, bit-exact via f2d/d2f (memcpy, no aliasing). */
+        case VBC_OP_I2F: { uint64_t a; POP1(a); PUSH(d2f((double)(int64_t)a)); pc += 1; break; }
+        case VBC_OP_F2I: { uint64_t a; POP1(a); PUSH((uint64_t)(int64_t)f2d(a)); pc += 1; break; }
+        case VBC_OP_FEQ: { uint64_t a, b; POP2(a, b); PUSH(f2d(a) == f2d(b)); pc += 1; break; }
 
         case VBC_OP_JMP: {
             int32_t o;

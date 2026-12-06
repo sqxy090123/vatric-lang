@@ -175,6 +175,8 @@ void out_ctype_base(CEmitCtx* cx, Out* o, byte* ty, u64 n) {
      * data types" / "expected '{' before 'int'". */
     if (n == 3 && ty[0] == 'i' && ty[1] == 'n' && ty[2] == 't') { out_str(o, "int"); return; }
     if (n == 5 && ty[0] == 's' && ty[1] == 'h' && ty[2] == 'o' && ty[3] == 'r' && ty[4] == 't') { out_str(o, "short"); return; }
+    /* f64 is the IEEE 754 double primitive (not a user struct). */
+    if (n == 3 && ty[0] == 'f' && ty[1] == '6' && ty[2] == '4') { out_str(o, "double"); return; }
     /* A payload-less enum lowers to a plain C enum: emit the bare name. A
      * payload enum (or struct) needs the 'struct' keyword. */
     if (cx != 0 && cectx_is_simple(cx, ty) != 0) {
@@ -363,11 +365,47 @@ u8 cexpr_is_unary(ast::Expr* e) {
     return 0;
 }
 
+/* Is `e` an f64-typed expression? Mirrors codegen's expr_is_float, used to
+ * pick the f64->u64 bit-cast vs the f64->i64 truncating cast in AsCast. */
+u8 cexpr_is_float(CEmitCtx* cx, ast::Expr* e) {
+    if (e == 0) { return 0; }
+    match (*e) {
+        ast::Expr::FloatLit(_) => { return 1; }
+        ast::Expr::Var(name) => {
+            byte* ty = cectx_var_type(cx, name);
+            if (ty == 0) { return 0; }
+            if (streq_eq(ty, "f64") != 0) { return 1; }
+            return 0;
+        }
+        ast::Expr::Binary(lhs, op, rhs) => {
+            if (op == ast::BinOp::OP_EQ || op == ast::BinOp::OP_NE ||
+                op == ast::BinOp::OP_LT || op == ast::BinOp::OP_LE ||
+                op == ast::BinOp::OP_GT || op == ast::BinOp::OP_GE) {
+                return 0;
+            }
+            if (cexpr_is_float(cx, lhs) != 0) { return 1; }
+            if (cexpr_is_float(cx, rhs) != 0) { return 1; }
+            return 0;
+        }
+        ast::Expr::AsCast(_, ty) => {
+            if (streq_eq(ty, "f64") != 0) { return 1; }
+            return 0;
+        }
+        _ => { return 0; }
+    }
+}
+
 /* Emit a C expression from an AST Expr node (subset: no structs/pointers yet). */
 void emit_c_expr(CEmitCtx* cx, Out* o, ast::Expr* e) {
     if (e == 0) { return; }
     match (*e) {
         ast::Expr::IntLit(v) => { out_i64(o, v); }
+        ast::Expr::FloatLit(text) => {
+            /* Emit the float literal text directly as a C double literal (e.g.
+             * `0.1`); the C compiler encodes it per IEEE 754, bit-exact with
+             * the VM backend's I2F(N)/I2F(10^F)/FDIV lowering. */
+            out_str(o, text);
+        }
         ast::Expr::StrLit(sv) => {
             /* Emit the string with quotes; use ASCII 34 for the quote char so
              * the bootstrap lexer does not see a bare double-quote literal. */
@@ -537,6 +575,29 @@ void emit_c_expr(CEmitCtx* cx, Out* o, ast::Expr* e) {
             out_str(o, "(int64_t)(");
             emit_c_expr(cx, o, inner);
             out_str(o, ")");
+        }
+        ast::Expr::AsCast(inner, ty) => {
+            /* `expr as ty`: emit a C cast. f64 -> u64 = bit-cast via
+             * __vatr_f64bits (reveals the IEEE 754 pattern); f64 -> i64/i32/u8
+             * = (int64_t) (truncates toward zero); integer -> f64 = (double);
+             * f64 -> f64 is a no-op cast. C's native double arithmetic follows
+             * IEEE 754. */
+            if (lx::streq(ty, "f64") != 0) {
+                out_str(o, "(double)(");
+                emit_c_expr(cx, o, inner);
+                out_str(o, ")");
+            } else {
+                u8 srcf = cexpr_is_float(cx, inner);
+                if (srcf != 0 && lx::streq(ty, "u64") != 0) {
+                    out_str(o, "__vatr_f64bits((double)(");
+                    emit_c_expr(cx, o, inner);
+                    out_str(o, "))");
+                } else {
+                    out_str(o, "(int64_t)(");
+                    emit_c_expr(cx, o, inner);
+                    out_str(o, ")");
+                }
+            }
         }
         _ => { }
     }
@@ -872,6 +933,13 @@ void emit_c_program(Out* o, ast::Program* prog) {
      * collides with Vatric's EOF token kind), so stdout/fputs are unavailable.
      * A raw write(1, ...) to fd 1 needs no header. */
     out_str(o, "extern long write(int, const void*, unsigned long);\n\n");
+    /* Bit-cast an f64 to its 64-bit IEEE 754 pattern (union, no memcpy/string.h
+     * needed). Used by `f64 as u64` to reveal the exact bit representation. */
+    out_str(o, "static uint64_t __vatr_f64bits(double d) {\n");
+    out_str(o, "    union { double d; uint64_t b; } u;\n");
+    out_str(o, "    u.d = d;\n");
+    out_str(o, "    return u.b;\n");
+    out_str(o, "}\n\n");
     /* The Vatric runtime's print primitive, provided inline so a compiled
      * program is self-contained (no external libvatr needed to link). */
     out_str(o, "void __vatr_print(const char* s) {\n");
