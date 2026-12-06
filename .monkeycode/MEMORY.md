@@ -203,3 +203,17 @@ future interactions.
     C 后端补 malloc/free 原型(否则 gcc 隐式 int malloc() 截断 64 位指针)。
     教训:指针索引的 store/deref 尺寸必须按 pointee 元素类型走,不能写死 8;而堆越界保护可复用
     "分配时按真实 size 注册区域"的机制(零开销、按块精确),不必加 Header。
+  - 【struct 数组 = 元素尺寸解析器要认 struct 名】commit 74bf0a7。侦查 struct 三形态:基础 struct
+    局部+字段(p.x)开箱即用;struct 指针 p[1].y 步长正确(elem_stride 早已查结构体尺寸表);
+    struct 数组 [Point; 5] 断了——array_elem_size(codegen)和 cemit_narrow_array_elem(cemit)只认
+    T*/i64/u64,把 struct 名当窄元素拒绝。修:codegen array_elem_size 查结构体尺寸表(Point→16),
+    cemit 只拒绝真窄基元(byte/u8/i32)。附带:struct 数组自动获得 BOUNDS_CHECK 越界 trap。
+    教训:两套后端各有独立的"数组元素尺寸/窄元素"判定,加新元素类型(如 struct)要同时改两处。
+  - 【裸指针字段用 ->,索引/局部用 .】真实算法压测发现:struct 指针字段访问必须用箭头 cur->val
+    (is_dot=0,emit_expr 加载指针值再+偏移 DEREF);用点号 p.val(is_dot=1)会走 emit_lvalue_addr,
+    对裸指针 Var 取的是"指针变量自身的地址"而非指向的结构体→读错。但索引访问 p[i].field 用点号正确
+    (emit_lvalue_addr(Index) 算的是元素地址)。与 C 的 . / -> 约定一致。
+  - 【测自举源码改动必须重建 mother,否则假警报】反复踩坑:复用同一个 /tmp/mb(自举 mother 二进制)
+    跨多次源码改动测试,会用旧编译器编测试程序→VM 结果错(假 VM=0)。每次改 std/ 源码后测新语言特性,
+    必须 build/vatricc std/compiler/main.vatr -o /tmp/mb 重建 mother 再编译测试程序。
+    教训:链表/冒泡排序多次"VM=0 但 C 正确"全是 stale mother 假警报,重建后 VM/C 全一致。

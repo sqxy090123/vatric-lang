@@ -449,6 +449,9 @@ vatrvm    -> demo.vatbc -> exit 202   (count_primes(50)+collatz_len(27)+fib(10)+
 
 - **堆内存分配 malloc/free**（Batch 11）：解锁 RandomX 级别的堆外大内存（栈上定长数组会爆栈）。侦查发现 **VM 早已内置 malloc/free natives（id 2/3）且带精确区域注册**——`native_malloc` 用真实 size `reg_add` 注册每块，每次 `DEREF/STOREF` 经 `reg_contains` 校验，所以堆指针的越界保护（野指针 trap 而非段错误）早已存在。核心修复：`IndexStore`/索引读原先用硬编码 `ptr_size()=8` 发射 `STOREF/DEREF`，对 `byte*`（1 字节元素）既写错宽度又溢出块的注册边界（`buf[1023]` 于 1024 块：1023+8=1031>1024→trap）。改为发射**元素尺寸**（`low8(stride)`，byte*→1、i64*→8），byte* 索引打通且区域检查变精确。C 后端补 `extern void* malloc(unsigned long);`/`extern void free(void*);` 原型（否则 gcc 隐式 `int malloc()` 截断 64 位指针）。**动态指针越界检查依赖已有的区域注册**（按块精确、零开销），不加 Header 元数据（留作未来加固）。验收：`byte* buf=malloc(1024)` 读写首尾→42、`i64* arr=malloc(800); arr[99]`→123、`malloc(10); buf[10]`→精准越界 trap（size 1）、`malloc(10MB)` 读写→24，VM/C 一致。
 
+- **复合数据结构 struct 数组 + 实战验证**（Batch 12）：侦查 struct 的数组与指针三形态。① 基础 struct 局部变量 + 字段访问（`Point p; p.x`）开箱即用；③ 结构体指针 `Point* p=malloc(80); p[1].y` 步长正确（16 字节，`elem_stride` 早已查结构体尺寸表）；② **结构体数组 `[Point; 5] pts` 原先断了**——`array_elem_size`（codegen）与 `cemit_narrow_array_elem`（C 后端）只认 `T*`/i64/u64 元素，把 struct 名当「窄元素」拒绝。已修：codegen 查结构体尺寸表（Point→16），cemit 只拒绝真正的窄基元（byte/u8/i32）。**附带收获**：结构体数组自动获得越界 trap（`pts[5].x`→`idx=5,size=5`）。
+  - **实战压测（真实算法，双后端一致）**：单链表（`struct Node { i64 val; Node* next; }` 自引用、`->` 箭头字段访问、`push` 函数**返回指针**、`while(cur!=0)` 遍历求和→60）、冒泡排序（`Item* arr=malloc(80)` 结构体指针数组、嵌套 while、字段 swap，排序 5,3,8,1,4→1,3,4,5,8→校验 81），VM/C 全部一致且确定（多次运行结果相同）。**未遇阻**：返回指针、自引用 struct、指针比较 `!=0`、`->` 均可用。唯一约定：裸指针字段用 `->`，索引/局部用 `.`（与 C 一致）。
+
 ## 测试
 
 - `tests/test_lexer.c`、`tests/test_parser.c`、`tests/test_typecheck.c`：单元测试
