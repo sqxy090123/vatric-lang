@@ -467,6 +467,16 @@ Vatric 是通用系统级语言（挖矿只是目标应用之一），优先补�
 
 Vatric 的自举不仅是里程碑，更是持续的**自我优化与自我检验工具**——用 Vatric 编译 Vatric、跑大型用例，暴露生成代码的冗余与 bug。
 
+## Batch 16：f64（IEEE 754 双精度）比特级一致 + 严格类型
+
+- **词法**：新增 FLOAT token。`scan_digit` 后前瞻：`.` **后跟数字**则继续扫小数（`2.5`）；`.` 后非数字仍是 DOT（成员访问），故 `x.field` 和 `1.` 不受影响。科学计数法暂缓。
+- **AST / Parser**：`Expr::FloatLit(byte* text)` 存字面量文本（如 `"0.1"`）；parse_primary 识别 FLOAT；`as` cast 扩展到 f64，构造 `Expr::AsCast(inner, ty)`（携带目标类型），取代仅枚举的 EnumAsInt。
+- **Codegen（VM 后端）**：FloatLit 降为 `I2F(N) / I2F(10^F) / FDIV`（N=所有数字组成的整数，F=小数位数）——IEEE FDIV 是正确舍入的，故 `0.1` 产生最接近 0.1 的 double，与 C 的 `0.1` 比特一致。float 操作数发射 FADD/FSUB/FMUL/FDIV（比较用 FEQ/FLT/...）。**严格类型**：Binary 一侧 float 一侧 int → 编译报错（"type mismatch (i64 vs f64) -- use 'as'"）；`i64 x = 1.5` → 编译报错。无隐式转换。AsCast：f64→i64/i32/u8 = F2I（向零取整）；f64→u64 = **比特转型**（直通，f64 本就以其 64 位模式存储，揭示 IEEE 754 编码）；int→f64 = I2F。
+- **VM**：FADD/FSUB/FMUL/FDIV/FLT/FLE/FGT/FGE 早已存在（f2d/d2f memcpy 比特转换）；新增 I2F(0x3A)、F2I(0x3B)、FEQ(0x3C)。
+- **Cemit（C 后端）**：FloatLit 直接发射 C double 字面量（C 按 IEEE 754 编码）；f64 类型映射为 `double`；AsCast 发射 `(double)`/`(int64_t)` cast，f64→u64 用 `__vatr_f64bits` union 辅助（比特转型，无需 memcpy/string.h）。
+- **避开坑**：`byte***` 三级指针破坏 Ctx 发射（前批）；重复 `digit_val`（parser+codegen）导致 selfhost C 重定义——改名 `cg_digit_val`。Vatric 无三元、无隐式 u8→i64，故 bool 返回和数字转换用 if/else 和本地 cg_digit_val。
+- **验收（VM/C 一致，IEEE 754 比特级）**：黄金用例 `f64 c = 0.1 + 0.2; return c as i64;` → **0**（向零取整），全局和局部 `c` 均可；**比特级** `(c as u64) == 0x3FD3333333333334` → **1**（VM+C），证明 0.1+0.2 精确等于 0.30000000000000004（IEEE 754 0x3FD3333333333334）；严格类型 `i64 x = 1.5` 报错、`i64 + f64` 报错、`f64 + f64` = 4。定点自举 INTACT，CTest 5/5。
+
 ## Batch 15：match 的 payload 绑定（让 `INT(v) =>` 双端可用）
 
 - **f64 payload 报错调查**：`enum_match.vatr` 在三个编译器全挂，根因**与枚举无关**——是 **float 字面量 `2.5` 不被词法化**：`scan_digit` 遇 `.` 停止（`.` 被当作 DOT 成员访问），`2.5` → `2 . 5`。`f64` 作为**类型**是支持的（`f64 x = 5` 可编译）。补 float 字面量需 FLOAT token + 词法 + 解析 + f64 算术，是独立特性（暂缓）。

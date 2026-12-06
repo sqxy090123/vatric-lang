@@ -274,3 +274,17 @@ future interactions.
     字符串字面量本身就是 byte* 可直接传参;⑤ emit_u8/emit_i64 参数类型严格(u8/i64),u64 实参要用 low8/换函数。
     f64 payload 报错根因:float 字面量 2.5 不被词法化(scan_digit 遇 . 停止当 DOT),与枚举无关,f64 类型本身支持。
     教训:补 VM 缺失能力前先查 VM 是否已有对应 opcode(NEW_ENUM 早已存在,别重复造 malloc 轮子)。
+  - 【f64 IEEE 754 比特级一致 + 严格类型】commit 46ef557。Vatric 原先无浮点(float 字面量 2.5 不被词法化,
+    scan_digit 遇 . 停止当 DOT)。补齐:lexer(FLOAT token,. 后跟数字才扫小数,. 后非数字仍 DOT)、
+    AST(FloatLit(byte* text) 存文本)、parser(FLOAT + as cast 到 f64,构造 AsCast(inner,ty))、
+    codegen(FloatLit 降为 I2F(N)/I2F(10^F)/FDIV——IEEE FDIV 正确舍入故 0.1 比特精确;float 操作数 FADD 等;
+    严格类型 Binary 一 float 一 int 报错、i64 x = 1.5 报错;AsCast f64→i64=F2I 截断、f64→u64=比特转型直通)、
+    VM(FADD 等早已存在,新增 I2F 0x3A/F2I 0x3B/FEQ 0x3C)、cemit(FloatLit 直接发射 C double 字面量,
+    f64→double,f64→u64 用 __vatr_f64bits union 比特转型)。
+    黄金验收:f64 c = 0.1 + 0.2; c as i64 → 0(截断);(c as u64) == 0x3FD3333333333334 → 1(比特级证明
+    0.1+0.2 = 0.30000000000000004),VM+C 一致。
+    关键坑:① byte*** 三级指针 cemit 无法发射→整个 Ctx 被丢弃→自举 "undefined struct Ctx" 失败(改用
+    variant_np 只记数量,绑定为 i64);② 重复 digit_val(parser+codegen 各一份)→selfhost C 重定义
+    (codegen 改名 cg_digit_val);③ Vatric 无三元、无隐式 u8→i64,故 bool 返回和数字转换用 if/else +
+    本地 cg_digit_val(用 lx::streq 还是 streq_eq 取决于模块:cemit 用 streq_eq,codegen 用 lx::streq)。
+    教训:VM 已有 FADD/f2d/d2f 浮点基础设施,缺的只是前端(FLOAT token/FloatLit/as cast);先查 VM 已有什么。
