@@ -2503,6 +2503,7 @@ u8 op_bitxor()   { return 0x36; }
 u8 op_bitor()    { return 0x37; }   
 u8 op_gload()    { return 0x38; }   
 u8 op_gstore()   { return 0x39; }   
+u8 op_new_enum() { return 0x2D; }   
 u8 op_jmp()      { return 0x23; }
 u8 op_jz()       { return 0x24; }
 u8 op_jnz()      { return 0x25; }
@@ -2650,6 +2651,17 @@ struct Ctx {
 
 
 
+    u64* variant_np;
+    
+
+
+    byte** penum_names;
+    u64 npenum;
+    u64 penum_cap;
+    
+
+
+
     byte** gnames;
     Expr** ginits;     
     u64 nglobals;
@@ -2697,6 +2709,10 @@ void ctx_init(Ctx* ctx) {
     ctx->variant_tags = malloc(field_off_cap0() * 8);
     ctx->nvariants = 0;
     ctx->variant_cap = field_off_cap0();
+    ctx->variant_np = malloc(field_off_cap0() * 8);
+    ctx->penum_names = malloc(field_off_cap0() * 8);
+    ctx->npenum = 0;
+    ctx->penum_cap = field_off_cap0();
     ctx->gnames = malloc(field_off_cap0() * 8);
     ctx->ginits = malloc(field_off_cap0() * 8);
     ctx->nglobals = 0;
@@ -2999,6 +3015,60 @@ void register_enum_variant(Ctx* ctx, byte* variant_name, u64 tag) {
     ctx->variant_names[ctx->nvariants] = variant_name;
     ctx->variant_tags[ctx->nvariants] = tag;
     ctx->nvariants = ctx->nvariants + 1;
+}
+
+
+
+void register_enum_variant_full(Ctx* ctx, byte* variant_name, u64 tag, u64 np) {
+    if (ctx->nvariants == ctx->variant_cap) {
+        u64 nc = ctx->variant_cap * 2;
+        byte** nn = malloc(nc * 8);
+        u64* nt = malloc(nc * 8);
+        u64* nnp = malloc(nc * 8);
+        u64 j = 0;
+        while (j < ctx->nvariants) {
+            nn[j] = ctx->variant_names[j];
+            nt[j] = ctx->variant_tags[j];
+            nnp[j] = ctx->variant_np[j];
+            j = j + 1;
+        }
+        free(ctx->variant_names);
+        free(ctx->variant_tags);
+        free(ctx->variant_np);
+        ctx->variant_names = nn;
+        ctx->variant_tags = nt;
+        ctx->variant_np = nnp;
+        ctx->variant_cap = nc;
+    }
+    ctx->variant_names[ctx->nvariants] = variant_name;
+    ctx->variant_tags[ctx->nvariants] = tag;
+    ctx->variant_np[ctx->nvariants] = np;
+    ctx->nvariants = ctx->nvariants + 1;
+}
+
+
+void register_payload_enum(Ctx* ctx, byte* ename) {
+    if (ctx->npenum == ctx->penum_cap) {
+        u64 nc = ctx->penum_cap * 2;
+        byte** nn = malloc(nc * 8);
+        u64 j = 0;
+        while (j < ctx->npenum) { nn[j] = ctx->penum_names[j]; j = j + 1; }
+        free(ctx->penum_names);
+        ctx->penum_names = nn;
+        ctx->penum_cap = nc;
+    }
+    ctx->penum_names[ctx->npenum] = ename;
+    ctx->npenum = ctx->npenum + 1;
+}
+
+
+u8 ctx_is_payload_enum(Ctx* ctx, byte* tyname) {
+    u64 i = 0;
+    while (i < ctx->npenum) {
+        if (streq(ctx->penum_names[i], tyname) != 0) { return 1; }
+        i = i + 1;
+    }
+    return 0;
 }
 
 
@@ -3436,9 +3506,41 @@ void emit_expr(VecU8* c, Ctx* ctx, Expr* e) {
 
 
 
+
+
             u64 tag = variant_tag(ctx, vname);
-            emit_u8(c, op_push_u64());
-            emit_u64(c, tag);
+            u8 is_pe = ctx_is_payload_enum(ctx, ename);
+            if (is_pe == 0) {
+                
+                emit_u8(c, op_push_u64());
+                emit_u64(c, tag);
+            } else {
+                
+
+
+
+
+
+
+                u64 pi = 0;
+                while (pi < nargs) {
+                    emit_expr(c, ctx, args[pi]);
+                    pi = pi + 1;
+                }
+                emit_u8(c, op_new_enum());
+                emit_u8(c, low8(tag));
+                emit_u8(c, low8(tag / 256));
+                emit_u8(c, 8);                   
+                emit_u8(c, low8(8 + nargs * 8)); 
+                emit_u8(c, low8(nargs));         
+                u64 pj = 0;
+                while (pj < nargs) {
+                    emit_u8(c, low8(pj * 8));   
+                    emit_u8(c, 8);              
+                    pj = pj + 1;
+                }
+                
+            }
         }
         Expr::EnumAsInt(inner) => {
             
@@ -3680,6 +3782,101 @@ void emit_stmt(VecU8* c, Ctx* ctx, Stmt* s) {
             }
         }
         Stmt::MatchStmt(expr, arms, nargs) => {
+            u8 is_pe = 0;
+            match (*expr) {
+                Expr::Var(name) => {
+                    u64 slot = ctx_lookup(ctx, name);
+                    if (slot != 255) { is_pe = ctx_is_payload_enum(ctx, ctx_type_of(ctx, slot)); }
+                }
+                _ => { }
+            }
+            if (is_pe != 0) {
+                
+
+
+
+                ctx_scope_push(ctx);
+                emit_expr(c, ctx, expr);
+                u64 tmp = ctx_declare(ctx, "__matchtmp", "i64");
+                emit_u8(c, op_store());
+                emit_slot(c, tmp);
+                u64 d = ctx->loop_depth;
+                if (d < loop_max()) { ctx->brk_n[d] = 0; }
+                ctx->loop_depth = d + 1;
+                u64 ai = 0;
+                while (ai < nargs) {
+                    MatchArm* arm = arms[ai];
+                    u64 tag = ctx_variant_tag(ctx, arm->variant_name);
+                    if (tag != 255) {
+                        
+
+                        emit_u8(c, op_load());
+                        emit_slot(c, tmp);
+                        emit_u8(c, op_deref());
+                        emit_u8(c, 4);
+                        emit_u8(c, op_push_u64());
+                        emit_u64(c, tag);
+                        emit_u8(c, op_eq());
+                        emit_u8(c, op_jz());
+                        u64 jz_pos = c->len;
+                        emit_u32(c, 0);
+                        ctx_scope_push(ctx);
+                        u64 b = 0;
+                        while (b < arm->nbindings) {
+                            byte* bn = arm->bindings[b];
+                            if (streq(bn, "_") == 0) {
+                                
+
+                                u64 bslot = ctx_declare(ctx, bn, "i64");
+                                emit_u8(c, op_load());
+                                emit_slot(c, tmp);
+                                emit_u8(c, op_push_u64());
+                                emit_u64(c, 8 + b * 8);
+                                emit_u8(c, op_add());
+                                emit_u8(c, op_deref());
+                                emit_u8(c, 8);
+                                emit_u8(c, op_store());
+                                emit_slot(c, bslot);
+                            }
+                            b = b + 1;
+                        }
+                        u64 s = 0;
+                        while (s < arm->nbody) { emit_stmt(c, ctx, arm->body[s]); s = s + 1; }
+                        ctx_scope_pop(ctx);
+                        emit_u8(c, op_jmp());
+                        u64 pos = c->len;
+                        emit_u32(c, 0);
+                        if (d < loop_max() && ctx->brk_n[d] < brk_max()) {
+                            ctx->brk_sites[d * brk_max() + ctx->brk_n[d]] = pos;
+                            ctx->brk_n[d] = ctx->brk_n[d] + 1;
+                        }
+                        patch_le32(c, jz_pos, c->len);
+                    } else {
+                        ctx_scope_push(ctx);
+                        u64 s = 0;
+                        while (s < arm->nbody) { emit_stmt(c, ctx, arm->body[s]); s = s + 1; }
+                        ctx_scope_pop(ctx);
+                        emit_u8(c, op_jmp());
+                        u64 pos = c->len;
+                        emit_u32(c, 0);
+                        if (d < loop_max() && ctx->brk_n[d] < brk_max()) {
+                            ctx->brk_sites[d * brk_max() + ctx->brk_n[d]] = pos;
+                            ctx->brk_n[d] = ctx->brk_n[d] + 1;
+                        }
+                    }
+                    ai = ai + 1;
+                }
+                u64 mend = c->len;
+                if (d < loop_max()) {
+                    u64 bi = 0;
+                    while (bi < ctx->brk_n[d]) {
+                        patch_le32(c, ctx->brk_sites[d * brk_max() + bi], mend);
+                        bi = bi + 1;
+                    }
+                }
+                ctx->loop_depth = d;
+                ctx_scope_pop(ctx);
+            } else {
             
 
 
@@ -3741,6 +3938,7 @@ void emit_stmt(VecU8* c, Ctx* ctx, Stmt* s) {
                 }
             }
             ctx->loop_depth = d;
+            }
         }
         _ => { }
     }
@@ -4320,13 +4518,17 @@ i32 compile_program(Program* prog, VecU8* code, VecFunc* funcs, byte** err_msg) 
      u64 ei = 0;
      while (ei < prog->nenums) {
          EnumDef* ed = prog->enums[ei];
-         u64 vi = 0;
-         while (vi < ed->nvariants) {
-             register_enum_variant(&sctx, ed->variants[vi].name, vi);
-             vi = vi + 1;
-         }
-         ei = ei + 1;
-     }
+          u64 vi = 0;
+          u8 has_payload = 0;
+          while (vi < ed->nvariants) {
+              register_enum_variant_full(&sctx, ed->variants[vi].name, vi,
+                  ed->variants[vi].npayloads);
+              if (ed->variants[vi].npayloads > 0) { has_payload = 1; }
+              vi = vi + 1;
+          }
+          if (has_payload != 0) { register_payload_enum(&sctx, ed->name); }
+          ei = ei + 1;
+      }
 
     
 
@@ -4382,6 +4584,10 @@ i32 compile_program(Program* prog, VecU8* code, VecFunc* funcs, byte** err_msg) 
         ctx.variant_tags = sctx.variant_tags;
         ctx.nvariants = sctx.nvariants;
         ctx.variant_cap = sctx.variant_cap;
+        ctx.variant_np = sctx.variant_np;
+        ctx.penum_names = sctx.penum_names;
+        ctx.npenum = sctx.npenum;
+        ctx.penum_cap = sctx.penum_cap;
         
         ctx.gnames = sctx.gnames;
         ctx.ginits = sctx.ginits;

@@ -75,6 +75,7 @@ u8 op_bitxor()   { return 0x36; }   /* IXOR   -            a,b -> a ^ b         
 u8 op_bitor()    { return 0x37; }   /* IOR    -            a,b -> a | b           */
 u8 op_gload()    { return 0x38; }   /* GLOAD  u8 idx       -> globals[idx]        */
 u8 op_gstore()   { return 0x39; }   /* GSTORE u8 idx       val -> globals[idx]    */
+u8 op_new_enum() { return 0x2D; }   /* NEW_ENUM tag u16 uoff total n [poff psz]* */
 u8 op_jmp()      { return 0x23; }
 u8 op_jz()       { return 0x24; }
 u8 op_jnz()      { return 0x25; }
@@ -218,6 +219,17 @@ struct Ctx {
     u64* variant_tags;
     u64 nvariants;
     u64 variant_cap;
+    /* Per-variant payload COUNT (parallel to variant_names/tags), so match
+     * knows how many payloads to bind. Payload VALUES are 8 bytes on the VM
+     * regardless of type, so bindings are declared as i64 (1 slot each) and
+     * the payload TYPES are not needed here. variant_np[v] == 0 = payload-less. */
+    u64* variant_np;
+    /* Names of enum TYPES that have at least one payload variant -- their values
+     * are heap-block pointers ([tag, payload...]); payload-less enum values are
+     * bare tags. match uses this to pick block-deref vs DUP comparison. */
+    byte** penum_names;
+    u64 npenum;
+    u64 penum_cap;
     /* global variable table -- shared across the whole program; maps a global
      * name to its index in the VM's global segment (built once by
      * compile_program from the top-level var decls). Globals are accessed with
@@ -269,6 +281,10 @@ void ctx_init(Ctx* ctx) {
     ctx->variant_tags = malloc(field_off_cap0() * 8);
     ctx->nvariants = 0;
     ctx->variant_cap = field_off_cap0();
+    ctx->variant_np = malloc(field_off_cap0() * 8);
+    ctx->penum_names = malloc(field_off_cap0() * 8);
+    ctx->npenum = 0;
+    ctx->penum_cap = field_off_cap0();
     ctx->gnames = malloc(field_off_cap0() * 8);
     ctx->ginits = malloc(field_off_cap0() * 8);
     ctx->nglobals = 0;
@@ -571,6 +587,60 @@ void register_enum_variant(Ctx* ctx, byte* variant_name, u64 tag) {
     ctx->variant_names[ctx->nvariants] = variant_name;
     ctx->variant_tags[ctx->nvariants] = tag;
     ctx->nvariants = ctx->nvariants + 1;
+}
+
+/* Register a variant WITH its payload count, growing all parallel arrays
+ * together. Used by compile_program so match can bind payloads. */
+void register_enum_variant_full(Ctx* ctx, byte* variant_name, u64 tag, u64 np) {
+    if (ctx->nvariants == ctx->variant_cap) {
+        u64 nc = ctx->variant_cap * 2;
+        byte** nn = malloc(nc * 8);
+        u64* nt = malloc(nc * 8);
+        u64* nnp = malloc(nc * 8);
+        u64 j = 0;
+        while (j < ctx->nvariants) {
+            nn[j] = ctx->variant_names[j];
+            nt[j] = ctx->variant_tags[j];
+            nnp[j] = ctx->variant_np[j];
+            j = j + 1;
+        }
+        free(ctx->variant_names);
+        free(ctx->variant_tags);
+        free(ctx->variant_np);
+        ctx->variant_names = nn;
+        ctx->variant_tags = nt;
+        ctx->variant_np = nnp;
+        ctx->variant_cap = nc;
+    }
+    ctx->variant_names[ctx->nvariants] = variant_name;
+    ctx->variant_tags[ctx->nvariants] = tag;
+    ctx->variant_np[ctx->nvariants] = np;
+    ctx->nvariants = ctx->nvariants + 1;
+}
+
+/* Mark an enum TYPE as having payloads (its values are heap-block pointers). */
+void register_payload_enum(Ctx* ctx, byte* ename) {
+    if (ctx->npenum == ctx->penum_cap) {
+        u64 nc = ctx->penum_cap * 2;
+        byte** nn = malloc(nc * 8);
+        u64 j = 0;
+        while (j < ctx->npenum) { nn[j] = ctx->penum_names[j]; j = j + 1; }
+        free(ctx->penum_names);
+        ctx->penum_names = nn;
+        ctx->penum_cap = nc;
+    }
+    ctx->penum_names[ctx->npenum] = ename;
+    ctx->npenum = ctx->npenum + 1;
+}
+
+/* Is the enum TYPE `tyname` a payload enum (block-pointer representation)? */
+u8 ctx_is_payload_enum(Ctx* ctx, byte* tyname) {
+    u64 i = 0;
+    while (i < ctx->npenum) {
+        if (lx::streq(ctx->penum_names[i], tyname) != 0) { return 1; }
+        i = i + 1;
+    }
+    return 0;
 }
 
 /* Tag of a variant by name (0 if not found; variant names are assumed unique
@@ -1003,14 +1073,46 @@ void emit_expr(VecU8* c, Ctx* ctx, ast::Expr* e) {
             emit_u8(c, op_lognot());
         }
         ast::Expr::EnumConstruct(ename, vname, args, nargs) => {
-            /* A payload-less enum value IS its integer tag: push the tag. The
-             * VM has no distinct enum representation -- the value lives on the
-             * stack as its declaration-order tag (a u64 word). (A payload enum
-             * cannot be a bare value here; `as i64` on one is rejected at parse
-             * time.) */
+            /* A payload-less enum value IS its integer tag: push the tag. A
+             * PAYLOAD enum is a heap block [tag, payload0, payload1, ...] (8
+             * bytes each, matching the C backend's struct layout): malloc the
+             * block, store the tag at offset 0 and each payload at offset
+             * 8+i*8, and push the block POINTER as the value. The block is
+             * registered by the malloc native, so field stores pass bounds
+             * checks. */
             u64 tag = variant_tag(ctx, vname);
-            emit_u8(c, op_push_u64());
-            emit_u64(c, tag);
+            u8 is_pe = ctx_is_payload_enum(ctx, ename);
+            if (is_pe == 0) {
+                /* payload-less enum: the value IS its integer tag. */
+                emit_u8(c, op_push_u64());
+                emit_u64(c, tag);
+            } else {
+                /* Payload enum: EVERY variant (even a payload-less one like
+                 * None) is a heap-block pointer, so the representation is
+                 * uniform and match can always deref the tag. Push any
+                 * payloads, then NEW_ENUM pops them and builds the block
+                 * [tag(4) | pad | payload0 | ...] (union_offset 8, 8 bytes per
+                 * payload), pushing the block pointer. A payload-less variant
+                 * (nargs==0) still gets a block holding just its tag. */
+                u64 pi = 0;
+                while (pi < nargs) {
+                    emit_expr(c, ctx, args[pi]);
+                    pi = pi + 1;
+                }
+                emit_u8(c, op_new_enum());
+                emit_u8(c, low8(tag));
+                emit_u8(c, low8(tag / 256));
+                emit_u8(c, 8);                   /* union_offset */
+                emit_u8(c, low8(8 + nargs * 8)); /* total size */
+                emit_u8(c, low8(nargs));         /* payload count */
+                u64 pj = 0;
+                while (pj < nargs) {
+                    emit_u8(c, low8(pj * 8));   /* payload offset in union */
+                    emit_u8(c, 8);              /* payload size */
+                    pj = pj + 1;
+                }
+                /* the block pointer remains on the stack = the enum value */
+            }
         }
         ast::Expr::EnumAsInt(inner) => {
             /* `enum_value as i64`: pure pass-through. The underlying enum value
@@ -1252,7 +1354,102 @@ void emit_stmt(VecU8* c, Ctx* ctx, ast::Stmt* s) {
             }
         }
         ast::Stmt::MatchStmt(expr, arms, nargs) => {
-            /* Comparison chain (instruction-level, most general): evaluate the
+            u8 is_pe = 0;
+            match (*expr) {
+                ast::Expr::Var(name) => {
+                    u64 slot = ctx_lookup(ctx, name);
+                    if (slot != 255) { is_pe = ctx_is_payload_enum(ctx, ctx_type_of(ctx, slot)); }
+                }
+                _ => { }
+            }
+            if (is_pe != 0) {
+                /* PAYLOAD enum: the value is a heap-block pointer
+                 * ([tag, payload0, ...]). Evaluate the scrutinee into a temp
+                 * slot, then per named arm load the tag from the block, compare,
+                 * and bind each payload into a fresh scoped slot. */
+                ctx_scope_push(ctx);
+                emit_expr(c, ctx, expr);
+                u64 tmp = ctx_declare(ctx, "__matchtmp", "i64");
+                emit_u8(c, op_store());
+                emit_slot(c, tmp);
+                u64 d = ctx->loop_depth;
+                if (d < loop_max()) { ctx->brk_n[d] = 0; }
+                ctx->loop_depth = d + 1;
+                u64 ai = 0;
+                while (ai < nargs) {
+                    ast::MatchArm* arm = arms[ai];
+                    u64 tag = ctx_variant_tag(ctx, arm->variant_name);
+                    if (tag != 255) {
+                        /* load tag = [tmp] (block offset 0, 4 bytes as NEW_ENUM
+                         * stores it) */
+                        emit_u8(c, op_load());
+                        emit_slot(c, tmp);
+                        emit_u8(c, op_deref());
+                        emit_u8(c, 4);
+                        emit_u8(c, op_push_u64());
+                        emit_u64(c, tag);
+                        emit_u8(c, op_eq());
+                        emit_u8(c, op_jz());
+                        u64 jz_pos = c->len;
+                        emit_u32(c, 0);
+                        ctx_scope_push(ctx);
+                        u64 b = 0;
+                        while (b < arm->nbindings) {
+                            byte* bn = arm->bindings[b];
+                            if (lx::streq(bn, "_") == 0) {
+                                /* Payload values are 8 bytes on the VM regardless
+                                 * of type, so bind into one i64 slot. */
+                                u64 bslot = ctx_declare(ctx, bn, "i64");
+                                emit_u8(c, op_load());
+                                emit_slot(c, tmp);
+                                emit_u8(c, op_push_u64());
+                                emit_u64(c, 8 + b * 8);
+                                emit_u8(c, op_add());
+                                emit_u8(c, op_deref());
+                                emit_u8(c, 8);
+                                emit_u8(c, op_store());
+                                emit_slot(c, bslot);
+                            }
+                            b = b + 1;
+                        }
+                        u64 s = 0;
+                        while (s < arm->nbody) { emit_stmt(c, ctx, arm->body[s]); s = s + 1; }
+                        ctx_scope_pop(ctx);
+                        emit_u8(c, op_jmp());
+                        u64 pos = c->len;
+                        emit_u32(c, 0);
+                        if (d < loop_max() && ctx->brk_n[d] < brk_max()) {
+                            ctx->brk_sites[d * brk_max() + ctx->brk_n[d]] = pos;
+                            ctx->brk_n[d] = ctx->brk_n[d] + 1;
+                        }
+                        patch_le32(c, jz_pos, c->len);
+                    } else {
+                        ctx_scope_push(ctx);
+                        u64 s = 0;
+                        while (s < arm->nbody) { emit_stmt(c, ctx, arm->body[s]); s = s + 1; }
+                        ctx_scope_pop(ctx);
+                        emit_u8(c, op_jmp());
+                        u64 pos = c->len;
+                        emit_u32(c, 0);
+                        if (d < loop_max() && ctx->brk_n[d] < brk_max()) {
+                            ctx->brk_sites[d * brk_max() + ctx->brk_n[d]] = pos;
+                            ctx->brk_n[d] = ctx->brk_n[d] + 1;
+                        }
+                    }
+                    ai = ai + 1;
+                }
+                u64 mend = c->len;
+                if (d < loop_max()) {
+                    u64 bi = 0;
+                    while (bi < ctx->brk_n[d]) {
+                        patch_le32(c, ctx->brk_sites[d * brk_max() + bi], mend);
+                        bi = bi + 1;
+                    }
+                }
+                ctx->loop_depth = d;
+                ctx_scope_pop(ctx);
+            } else {
+            /* PAYLOAD-LESS comparison chain (instruction-level, most general): evaluate the
              * scrutinee ONCE (its value IS the tag for a payload-less enum),
              * then for each NAMED arm emit DUP + PUSH tag + EQ + JZ next-arm.
              * A wildcard (`_`) arm runs unconditionally (no comparison). Each
@@ -1313,6 +1510,7 @@ void emit_stmt(VecU8* c, Ctx* ctx, ast::Stmt* s) {
                 }
             }
             ctx->loop_depth = d;
+            }
         }
         _ => { }
     }
@@ -1892,13 +2090,17 @@ i32 compile_program(ast::Program* prog, VecU8* code, VecFunc* funcs, byte** err_
      u64 ei = 0;
      while (ei < prog->nenums) {
          ast::EnumDef* ed = prog->enums[ei];
-         u64 vi = 0;
-         while (vi < ed->nvariants) {
-             register_enum_variant(&sctx, ed->variants[vi].name, vi);
-             vi = vi + 1;
-         }
-         ei = ei + 1;
-     }
+          u64 vi = 0;
+          u8 has_payload = 0;
+          while (vi < ed->nvariants) {
+              register_enum_variant_full(&sctx, ed->variants[vi].name, vi,
+                  ed->variants[vi].npayloads);
+              if (ed->variants[vi].npayloads > 0) { has_payload = 1; }
+              vi = vi + 1;
+          }
+          if (has_payload != 0) { register_payload_enum(&sctx, ed->name); }
+          ei = ei + 1;
+      }
 
     /* Register global variables (name -> index in the VM's global segment), so
      * any function's Var/Assign can resolve a global via GLOAD/GSTORE. */
@@ -1954,6 +2156,10 @@ i32 compile_program(ast::Program* prog, VecU8* code, VecFunc* funcs, byte** err_
         ctx.variant_tags = sctx.variant_tags;
         ctx.nvariants = sctx.nvariants;
         ctx.variant_cap = sctx.variant_cap;
+        ctx.variant_np = sctx.variant_np;
+        ctx.penum_names = sctx.penum_names;
+        ctx.npenum = sctx.npenum;
+        ctx.penum_cap = sctx.penum_cap;
         /* share the global-variable table (name -> global-segment index) */
         ctx.gnames = sctx.gnames;
         ctx.ginits = sctx.ginits;
