@@ -234,3 +234,18 @@ future interactions.
     教训:① VM 是共享的,改 VM opcode 语义前先确认两个 codegen(std/ 自举 + src/ C 参考)都依赖什么契约;
     ② 排查栈溢出先看是否 store/循环泄漏(阈值≈VM_STACK_CAP 即每迭代泄漏 ~1 槽);
     ③ 同一份 VM 字节码被两个编译器生成,语句/表达式语义差异会以"栈泄漏 vs 栈下溢"的形式暴露。
+  - 【for-continue = 改写体为 ForContinue(step),非拒绝】commit 929f0e6。for 糖化为 while 后 step 在体末,
+    普通 continue 跳条件会跳过 step(计数 step 还会死循环)。修:新增 Stmt::ForContinue(step),parser 的
+    for_rewrite_continue(镜像 for_body_has_continue 遍历:穿 if/block 不下钻嵌套循环)把绑定到 for 的
+    ContinueStmt 就地替换为 ForContinue(step)。codegen 发射 step 再 JMP(cont_sites 回填到循环头);
+    cemit 发射 step 再 continue;。step 在字节码出现两次(continue 路径+落空路径),是代码重复非 bug。
+    教训:糖化类限制优先考虑"携带上下文的新 AST 节点 + 遍历改写",而非运行时 flag 或拒绝。
+  - 【全局变量 = 贯穿全管线的全局段】commit 1ae683b。原先 Program 只有 funcs/structs/enums,顶层 var 被静默丢弃。
+    完整改法:AST(GlobalVar+Program.globals)→Parser(顶层 Type Name = init; 用 =/; 与 C 风格函数的 ( 区分)→
+    codegen(共享全局表 名→索引;新 opcode GLOAD 0x38/GSTORE 0x39 u8 索引;Var 读/Assign 写非局部时走全局,
+    局部优先可遮蔽;全局初始化作为 main 开头 prologue)→VM(256 项 calloc 零填充全局段,独立于帧)→
+    cemit(文件顶层 enum/struct 后、函数前发射 int64_t G = init;)。
+    关键坑:① 全局初始化 prologue 必须在 off=code->len **之后**发射,否则函数 code_offset(入口 PC)指向
+    prologue 之后→prologue 成孤儿永不执行(症状:全局读到 0);② Vatric **无三元运算符**,`?:` 的 ? 是非法
+    字符(lex illegal character),写条件要用 if/else;③ Ctx 结构体里引用 ast 类型要带 ast:: 前缀(ast::Expr**);
+    ④ 改 Var/Assign 影响所有变量访问,务必回归局部/struct/循环。

@@ -453,6 +453,15 @@ vatrvm    -> demo.vatbc -> exit 202   (count_primes(50)+collatz_len(27)+fib(10)+
 - **修复语句 store 的栈泄漏**（commit `876875c`）：RandomX 的 1MB scratchpad 初始化循环（`spb[i]=...` 100 万次）在 VM 上爆栈（VM_STACK_CAP=65536，约 6.5 万次即溢出）。定位：泄漏随**迭代次数**增长、只发生在 store 循环。根因是两套赋值模型的契约错配——VM 的 `STOREF` 弹出 (addr,value) 后会**回推 value**（"赋值表达式产生被存值"，net −1），这对 **C 参考编译器**（`src/ir/vatr_bc.c` 把赋值 lowering 成表达式 `x=(b[i]=v)`，回推值被外层表达式消费）是正确的；但**自举编译器**把赋值 lowering 成**语句**（Vatric 无赋值表达式），语句 store 期望 STOREF 清空栈，却被留下一个值→每次泄漏 1 槽。少数 store 无害（泄漏值不被读、RET 取栈顶），循环里致命。修复：保留 STOREF 的 yield（不动 VM 与 C 参考表达式模型，test_e2e 不受影响），让自举的三个语句 store（IndexStore/DerefAssign/MemberAssign）在 STOREF 后补 `POP` 消费掉 yield，栈变平衡。
 - **RandomX 级挖矿终极压测**（Batch 13.2）：纯 Vatric 写的忠实挖矿执行逻辑，双后端校验和**完全一致**。① 1MB scratchpad（`byte* spb=malloc(1048576)`，byte 视图 + xorshift64 伪随机填充）；② `struct RegState { i64 r0; i64 r1; i64 r2; i64 r3; }` 寄存器组；③ 1000 次混合循环（scratchpad 64 位字读写 + `^`/`|`/`&`/`<<`/`>>`/旋转/`%`/`+`，地址用掩码 `& 131071` 保证不越界）；④ XOR 折叠校验和。VM 与 C 后端均返回 **76**，5 次运行确定，0.1 秒。标志着 Vatric 已能编写真实 RandomX 风格的内存硬挖矿内核。
 
+## Batch 14：通用语言基建补齐
+
+Vatric 是通用系统级语言（挖矿只是目标应用之一），优先补齐缺失的通用语法。
+
+- **for 循环里的 continue**（Batch 14.1，commit `929f0e6`）：9.3 曾因糖化坑禁用它——`for` 糖化为 `while` 后 step 追加在体末，普通 `continue` 跳到条件会**跳过 step**。改为**改写体**：新增 `Stmt::ForContinue(step)` 携带 step；`for_rewrite_continue`（镜像 `for_body_has_continue` 的遍历——穿过 if/block 但不下钻嵌套循环）把绑定到 for 的 `ContinueStmt` 就地替换为 `ForContinue(step)`。Codegen 发射 step 后再 JMP 到循环头（复用 cont_sites 回填）；Cemit 发射 step 后 `continue;`。step 在字节码里出现两次（continue 路径 + 落空路径），是代码重复非 bug。验收：奇数和 25、嵌套 if 里 continue 23、while-continue 回归 25，双端一致无死循环。
+- **全局变量**（Batch 14.2，commit `1ae683b`）：系统语言的命脉。原先 `Program` 只有 funcs/structs/enums，顶层 `i64 G = 42;` 被静默丢弃，引用它双后端都失败。贯穿全管线补齐：① AST 加 `GlobalVar{name,ty,init}` + `Program.globals`；② Parser 顶层识别 `Type Name = init;`（用 `=`/`;` 与 C 风格函数的 `(` 区分）；③ Codegen 共享全局表（名→全局段索引）+ 新 opcode `GLOAD(0x38)`/`GSTORE(0x39)`，Var 读/Assign 写在非局部时发射全局存取（局部优先，可遮蔽全局）；④ 全局初始化作为 **main 开头的 prologue**（在 `off=code->len` 之后发射，使入口 PC 指向它）；⑤ VM 分配 256 项零填充全局段（`calloc`，整个程序运行期存活、独立于任何帧）；⑥ Cemit 在文件顶层（enum/struct 之后、函数之前）发射 `int64_t G = init;`（C 原生静态存储）。验收：单全局 42、多全局+跨函数+无初始化（total 累加）128，局部遮蔽全局，全部既有特性回归通过。
+
+至此 Vatric 补齐了 for-continue、全局变量两大通用基建，加上既有的 struct/数组/指针/堆/位运算/控制流，已能编写任意类型的系统软件。
+
 - **复合数据结构 struct 数组 + 实战验证**（Batch 12）：侦查 struct 的数组与指针三形态。① 基础 struct 局部变量 + 字段访问（`Point p; p.x`）开箱即用；③ 结构体指针 `Point* p=malloc(80); p[1].y` 步长正确（16 字节，`elem_stride` 早已查结构体尺寸表）；② **结构体数组 `[Point; 5] pts` 原先断了**——`array_elem_size`（codegen）与 `cemit_narrow_array_elem`（C 后端）只认 `T*`/i64/u64 元素，把 struct 名当「窄元素」拒绝。已修：codegen 查结构体尺寸表（Point→16），cemit 只拒绝真正的窄基元（byte/u8/i32）。**附带收获**：结构体数组自动获得越界 trap（`pts[5].x`→`idx=5,size=5`）。
   - **实战压测（真实算法，双后端一致）**：单链表（`struct Node { i64 val; Node* next; }` 自引用、`->` 箭头字段访问、`push` 函数**返回指针**、`while(cur!=0)` 遍历求和→60）、冒泡排序（`Item* arr=malloc(80)` 结构体指针数组、嵌套 while、字段 swap，排序 5,3,8,1,4→1,3,4,5,8→校验 81），VM/C 全部一致且确定（多次运行结果相同）。**未遇阻**：返回指针、自引用 struct、指针比较 `!=0`、`->` 均可用。唯一约定：裸指针字段用 `->`，索引/局部用 `.`（与 C 一致）。
 
