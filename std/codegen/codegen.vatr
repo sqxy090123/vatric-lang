@@ -995,6 +995,11 @@ void emit_stmt(VecU8* c, Ctx* ctx, ast::Stmt* s) {
             emit_expr(c, ctx, value);
             emit_u8(c, op_storef());
             emit_u8(c, ptr_size());
+            /* STOREF yields the stored value (the VM's assignment-expression
+             * contract), but a Vatric statement-store discards it. POP it so a
+             * store-heavy loop does not leak one slot per iteration and blow
+             * VM_STACK_CAP. */
+            emit_u8(c, op_pop());
         }
         ast::Stmt::MemberAssign(base, field, is_dot, value) => {
             /* `base.field = value` (value struct, is_dot=1): the field lives at
@@ -1014,6 +1019,11 @@ void emit_stmt(VecU8* c, Ctx* ctx, ast::Stmt* s) {
             emit_expr(c, ctx, value);
             emit_u8(c, op_storef());
             emit_u8(c, ptr_size());
+            /* STOREF yields the stored value (the VM's assignment-expression
+             * contract), but a Vatric statement-store discards it. POP it so a
+             * store-heavy loop does not leak one slot per iteration and blow
+             * VM_STACK_CAP. */
+            emit_u8(c, op_pop());
         }
         ast::Stmt::IndexStore(base, idx, value) => {
             /* `base[idx] = value`: address = base + idx*stride; STOREF. */
@@ -1031,6 +1041,9 @@ void emit_stmt(VecU8* c, Ctx* ctx, ast::Stmt* s) {
               * byte, i64* writes 8. Hardcoding 8 made byte* stores overflow the
               * malloc'd block's registered bounds (and write wrong-width data). */
              emit_u8(c, low8(stride));
+             /* Consume STOREF's yielded value (see DerefAssign): a statement
+              * store discards it, and leaving it leaks a slot per iteration. */
+             emit_u8(c, op_pop());
          }
          ast::Stmt::ReturnStmt(value) => {
             emit_expr(c, ctx, value);
