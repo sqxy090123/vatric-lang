@@ -467,6 +467,14 @@ Vatric 是通用系统级语言（挖矿只是目标应用之一），优先补�
 
 Vatric 的自举不仅是里程碑，更是持续的**自我优化与自我检验工具**——用 Vatric 编译 Vatric、跑大型用例，暴露生成代码的冗余与 bug。
 
+## Batch 15：match 的 payload 绑定（让 `INT(v) =>` 双端可用）
+
+- **f64 payload 报错调查**：`enum_match.vatr` 在三个编译器全挂，根因**与枚举无关**——是 **float 字面量 `2.5` 不被词法化**：`scan_digit` 遇 `.` 停止（`.` 被当作 DOT 成员访问），`2.5` → `2 . 5`。`f64` 作为**类型**是支持的（`f64 x = 5` 可编译）。补 float 字面量需 FLOAT token + 词法 + 解析 + f64 算术，是独立特性（暂缓）。
+- **payload 枚举构造**：发现 VM 早已内置 **NEW_ENUM (0x2D)** opcode（弹出 n 个 payload、malloc 块、存 4 字节 tag 于偏移 0、各 payload 于 union_offset+i*8、压块指针），但 codegen 从未发射。现 payload 变体发射 NEW_ENUM（payload 先入栈，再 NEW_ENUM 带 tag/union_offset=8/total=8+n*8/count/各 payload offset+size），与 C 端 tagged struct 比特一致。**关键**：payload 枚举的**每个变体**（含无 payload 的 `None`）都构造为块指针，表示统一，match 才能一致解引用 tag——起初 `None`（nargs==0）被压成裸 tag，`unwrap(None)` 解引用地址 1 崩溃。
+- **match payload 绑定**：payload 枚举 scrutinee（经新增 payload-enum 名册 + `ctx_is_payload_enum` 判定）求值到临时槽，每具名分支 `LOAD tmp + DEREF 4`（NEW_ENUM 存 4 字节 tag，读 8 字节会混入 malloc 垃圾）比对 tag，命中后把各 payload 绑定到新作用域的 i64 槽（`LOAD tmp + 偏移 8+b*8 + DEREF 8 + STORE`），再执行分支体；break 仍经 brk_sites 退出。payload-less match 保留原 DUP 比较链。
+- **避开 `byte***` 三级指针**：起初用 `byte***` 存每变体 payload 类型，导致 C 后端无法发射 Ctx 结构体（Vatric/cemit 不支持三级指针，整个 Ctx 被丢弃，自举报 "undefined struct Ctx"）。VM 上 payload 值 regardless 类型都是 8 字节，故绑定为 i64、只跟踪 payload 数量（variant_np），删掉三级指针后自举恢复。
+- 验收：`enum Option { Some(i64), None }`，`unwrap(Some(42)) + unwrap(None)` → **42**（双端一致）；payload-less match、struct 数组、链表、冒泡、for-continue 全部回归通过；定点自举 INTACT（三级指针删除后恢复）。
+
 - **复合数据结构 struct 数组 + 实战验证**（Batch 12）：侦查 struct 的数组与指针三形态。① 基础 struct 局部变量 + 字段访问（`Point p; p.x`）开箱即用；③ 结构体指针 `Point* p=malloc(80); p[1].y` 步长正确（16 字节，`elem_stride` 早已查结构体尺寸表）；② **结构体数组 `[Point; 5] pts` 原先断了**——`array_elem_size`（codegen）与 `cemit_narrow_array_elem`（C 后端）只认 `T*`/i64/u64 元素，把 struct 名当「窄元素」拒绝。已修：codegen 查结构体尺寸表（Point→16），cemit 只拒绝真正的窄基元（byte/u8/i32）。**附带收获**：结构体数组自动获得越界 trap（`pts[5].x`→`idx=5,size=5`）。
   - **实战压测（真实算法，双后端一致）**：单链表（`struct Node { i64 val; Node* next; }` 自引用、`->` 箭头字段访问、`push` 函数**返回指针**、`while(cur!=0)` 遍历求和→60）、冒泡排序（`Item* arr=malloc(80)` 结构体指针数组、嵌套 while、字段 swap，排序 5,3,8,1,4→1,3,4,5,8→校验 81），VM/C 全部一致且确定（多次运行结果相同）。**未遇阻**：返回指针、自引用 struct、指针比较 `!=0`、`->` 均可用。唯一约定：裸指针字段用 `->`，索引/局部用 `.`（与 C 一致）。
 

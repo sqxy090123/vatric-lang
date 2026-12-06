@@ -263,3 +263,14 @@ future interactions.
     教训:① 自举压测(用 vatricc 编译 selfhost+大型用例)能暴露生成 C 的 bug,是有效的自我检验;
     ② 测试脚本别用管道(head/grep)捕获 exit code,管道会吞掉真实退出码造成假失败;
     ③ enum_match.vatr(f64 payload)是已知的双端都不支持的 fixture(非回归)。
+  - 【match payload 绑定 + NEW_ENUM 构造】commit 786ab8a。payload 枚举(Option{Some(i64),None})VM 端原先
+    不能构造也不解构。发现 VM 早已内置 NEW_ENUM(0x2D)opcode(弹 n 个 payload、malloc 块、存 4 字节 tag 于
+    偏移 0、payload 于 union_offset+i*8、压块指针),但 codegen 从未发射。改用 NEW_ENUM。
+    关键坑:① payload 枚举的每个变体(含无 payload 的 None)都必须构造为块指针(表示统一),否则 None 被压成
+    裸 tag、unwrap(None) 解引用地址 1 崩溃;② NEW_ENUM 存 4 字节 tag,match 读 tag 必须 DEREF 4(读 8 会把
+    malloc 垃圾高 4 字节混入比较);③ 千万别用 byte*** 三级指针存 payload 类型——cemit 无法发射三级指针,
+    整个 Ctx 结构体被丢弃,自举报 "undefined struct Ctx" 失败。VM 上 payload 值 regardless 类型都是 8 字节,
+    绑定为 i64、只跟踪 payload 数量(variant_np)即可。④ Vatric 无 C 风格强制转换 ((byte*)"x" 是语法错误),
+    字符串字面量本身就是 byte* 可直接传参;⑤ emit_u8/emit_i64 参数类型严格(u8/i64),u64 实参要用 low8/换函数。
+    f64 payload 报错根因:float 字面量 2.5 不被词法化(scan_digit 遇 . 停止当 DOT),与枚举无关,f64 类型本身支持。
+    教训:补 VM 缺失能力前先查 VM 是否已有对应 opcode(NEW_ENUM 早已存在,别重复造 malloc 轮子)。
