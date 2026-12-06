@@ -550,6 +550,13 @@ void emit_c_match_head(CEmitCtx* cx, Out* o, ast::Expr* e) {
     u8 simple = 0;
     match (*e) {
         ast::Expr::Var(name) => { simple = cectx_var_is_simple(cx, name); }
+        /* A payload-less enum construction (`Kind::A`) evaluates to its integer
+         * tag, so switch on the value directly -- emitting `.tag` would fail to
+         * compile (a payload-less enum is not a struct). A payload construction
+         * (nargs > 0) IS a tagged struct, so it keeps `.tag`. */
+        ast::Expr::EnumConstruct(_, _, _, nargs) => {
+            if (nargs == 0) { simple = 1; } else { simple = 0; }
+        }
         _ => { }
     }
     out_str(o, "switch (");

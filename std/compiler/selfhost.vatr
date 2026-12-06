@@ -4991,6 +4991,13 @@ void emit_c_match_head(CEmitCtx* cx, Out* o, Expr* e) {
     u8 simple = 0;
     match (*e) {
         Expr::Var(name) => { simple = cectx_var_is_simple(cx, name); }
+        
+
+
+
+        Expr::EnumConstruct(_, _, _, nargs) => {
+            if (nargs == 0) { simple = 1; } else { simple = 0; }
+        }
         _ => { }
     }
     out_str(o, "switch (");
