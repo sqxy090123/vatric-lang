@@ -1246,6 +1246,26 @@ ast::EnumDef* parse_enum(Parser* p) {
 }
 
 /* program: a sequence of function declarations. */
+/* Parse a top-level global variable: `Type Name = init;` or `Type Name;`
+ * (also `Type* Name`). The cursor is at the type IDENT. Mirrors the typed
+ * local VarDecl shape but produces a GlobalVar node. */
+ast::GlobalVar* parse_global_var(Parser* p) {
+    lx::Token ty = p_advance(p); /* type IDENT */
+    u8 ty_ptr = 0;
+    if (p_check(p, lx::TokenKind::STAR) != 0) { p_advance(p); ty_ptr = 1; }
+    if (p_check(p, lx::TokenKind::STAR) != 0) { p_advance(p); ty_ptr = 2; }
+    lx::Token name = p_expect(p, lx::TokenKind::IDENT, "expected global variable name");
+    ast::Expr* init = 0;
+    if (p_check(p, lx::TokenKind::EQUAL) != 0) {
+        p_advance(p); /* '=' */
+        init = parse_expr(p);
+    }
+    p_expect(p, lx::TokenKind::SEMI, "expected ';' after global variable");
+    if (p->failed != 0) { return 0; }
+    byte* tyname = ast::make_type_name(p->a, ty.value, ty_ptr);
+    return ast::new_global_var(p->a, name.value, tyname, init);
+}
+
 ast::Program* parse_program(Parser* p) {
     /* A function or struct needs at least 3 tokens, so the token count is a
      * safe upper bound on the number of declarations; size the arrays from it
@@ -1256,6 +1276,8 @@ ast::Program* parse_program(Parser* p) {
     u64 nstructs = 0;
     ast::EnumDef** enums = ast::new_enum_array(p->a, p->toks->length);
     u64 nenums = 0;
+    ast::GlobalVar** globals = ast::new_global_array(p->a, p->toks->length);
+    u64 ng = 0;
     while (p_check(p, lx::TokenKind::EOF) == 0) {
         u64 pos_before = p->pos;
         /* Reset the recoverable-error flag each iteration: p_synchronize
@@ -1312,6 +1334,30 @@ ast::Program* parse_program(Parser* p) {
                     k4 == lx::TokenKind::LPAREN) {
                     is_cfunc = 1;
                 }
+                /* Global variable: `Type Name = init;` or `Type Name;` (also
+                 * `Type* Name`). Distinguished from a C-style function (which
+                 * has '(' after the name) by '=' or ';' following the name. */
+                lx::TokenKind g2 = lx::TokenKind::EOF;
+                if (p->pos + 2 < p->toks->length) { g2 = p->toks->data[p->pos + 2].kind; }
+                u8 is_global = 0;
+                if (k0 == lx::TokenKind::IDENT && k1 == lx::TokenKind::IDENT &&
+                    (g2 == lx::TokenKind::EQUAL || g2 == lx::TokenKind::SEMI)) {
+                    is_global = 1;
+                }
+                if (k0 == lx::TokenKind::IDENT && k1 == lx::TokenKind::STAR &&
+                    k2 == lx::TokenKind::IDENT) {
+                    lx::TokenKind g3 = lx::TokenKind::EOF;
+                    if (p->pos + 3 < p->toks->length) { g3 = p->toks->data[p->pos + 3].kind; }
+                    if (g3 == lx::TokenKind::EQUAL || g3 == lx::TokenKind::SEMI) { is_global = 1; }
+                }
+                if (is_global != 0) {
+                    ast::GlobalVar* gv = parse_global_var(p);
+                    if (gv != 0) {
+                        globals[ng] = gv;
+                        ng = ng + 1;
+                        continue;
+                    }
+                }
                 if (is_cfunc != 0) {
                     ast::FuncDecl* fd = parse_cfunc(p);
                     if (fd != 0) {
@@ -1336,5 +1382,7 @@ ast::Program* parse_program(Parser* p) {
     prog->nstructs = nstructs;
     prog->enums = enums;
     prog->nenums = nenums;
+    prog->globals = globals;
+    prog->nglobals = ng;
     return prog;
 }

@@ -24,6 +24,7 @@
 
 #define VM_STACK_CAP 65536u
 #define VM_DEPTH_CAP 1024u
+#define VM_GLOBAL_CAP 256u
 
 /* A loaded, validated module ready to execute. */
 typedef struct {

@@ -918,6 +918,27 @@ void emit_c_program(Out* o, ast::Program* prog) {
         i = i + 1;
     }
     out_str(o, "\n");
+    /* Global variables at file scope: `int64_t G = init;`. C gives them static
+     * storage for the whole program run (the natural global). A global with no
+     * initializer is zero-initialized (`= 0`) to match the VM's zero-filled
+     * global segment. Emitted after the enum/struct defs (a global may use a
+     * struct type) and before the functions so every function sees them. */
+    u64 gvi = 0;
+    while (gvi < prog->nglobals) {
+        ast::GlobalVar* gv = prog->globals[gvi];
+        out_ctype(&cx, o, gv->ty);
+        out_str(o, " ");
+        out_str(o, gv->name);
+        if (gv->init != 0) {
+            out_str(o, " = ");
+            emit_c_expr(&cx, o, gv->init);
+        } else {
+            out_str(o, " = 0");
+        }
+        out_str(o, ";\n");
+        gvi = gvi + 1;
+    }
+    if (prog->nglobals > 0) { out_str(o, "\n"); }
     /* Forward declarations: C needs a prototype before a call site. The parser
      * functions are mutually recursive (parse_expr <-> parse_binary <->
      * parse_primary) and reference helper caps defined later, so emit every

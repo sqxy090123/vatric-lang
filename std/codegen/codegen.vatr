@@ -72,6 +72,8 @@ u8 op_shr()      { return 0x31; }   /* SHR    -            a,b -> a >> (b & 63) 
 u8 op_bitand()   { return 0x32; }   /* BITAND -            a,b -> a & b           */
 u8 op_bitxor()   { return 0x36; }   /* IXOR   -            a,b -> a ^ b           */
 u8 op_bitor()    { return 0x37; }   /* IOR    -            a,b -> a | b           */
+u8 op_gload()    { return 0x38; }   /* GLOAD  u8 idx       -> globals[idx]        */
+u8 op_gstore()   { return 0x39; }   /* GSTORE u8 idx       val -> globals[idx]    */
 u8 op_jmp()      { return 0x23; }
 u8 op_jz()       { return 0x24; }
 u8 op_jnz()      { return 0x25; }
@@ -215,6 +217,14 @@ struct Ctx {
     u64* variant_tags;
     u64 nvariants;
     u64 variant_cap;
+    /* global variable table -- shared across the whole program; maps a global
+     * name to its index in the VM's global segment (built once by
+     * compile_program from the top-level var decls). Globals are accessed with
+     * GLOAD/GSTORE (index operand), not local slots. */
+    byte** gnames;
+    ast::Expr** ginits;     /* initializer expression per global (0 = zero-init) */
+    u64 nglobals;
+    u64 g_cap;
     /* Fatal-codegen error state, set by the narrow-array guard. compile_program
      * propagates this to the driver, which prints error_msg and aborts. Used
      * instead of calling exit() here so error reporting stays in main. */
@@ -258,6 +268,10 @@ void ctx_init(Ctx* ctx) {
     ctx->variant_tags = malloc(field_off_cap0() * 8);
     ctx->nvariants = 0;
     ctx->variant_cap = field_off_cap0();
+    ctx->gnames = malloc(field_off_cap0() * 8);
+    ctx->ginits = malloc(field_off_cap0() * 8);
+    ctx->nglobals = 0;
+    ctx->g_cap = field_off_cap0();
     ctx->has_error = 0;
     ctx->error_msg = 0;
 }
@@ -639,6 +653,48 @@ u64 ctx_lookup(Ctx* ctx, byte* name) {
     return 255;
 }
 
+/* Index of a GLOBAL variable by name, or 255 if not a global. Globals live in
+ * the VM's global segment (GLOAD/GSTORE by index), not in local slots. */
+u64 ctx_global_index(Ctx* ctx, byte* name) {
+    u64 i = 0;
+    while (i < ctx->nglobals) {
+        if (lx::streq(ctx->gnames[i], name) != 0) { return i; }
+        i = i + 1;
+    }
+    return 255;
+}
+
+/* Register a global (name + initializer) in the shared global table. */
+void register_global(Ctx* ctx, byte* name, ast::Expr* init) {
+    if (ctx->nglobals == ctx->g_cap) {
+        u64 nc = ctx->g_cap * 2;
+        byte** nn = malloc(nc * 8);
+        ast::Expr** ni = malloc(nc * 8);
+        u64 j = 0;
+        while (j < ctx->nglobals) { nn[j] = ctx->gnames[j]; ni[j] = ctx->ginits[j]; j = j + 1; }
+        free(ctx->gnames);
+        free(ctx->ginits);
+        ctx->gnames = nn;
+        ctx->ginits = ni;
+        ctx->g_cap = nc;
+    }
+    ctx->gnames[ctx->nglobals] = name;
+    ctx->ginits[ctx->nglobals] = init;
+    ctx->nglobals = ctx->nglobals + 1;
+}
+
+/* Emit GLOAD u8 idx (push globals[idx]). */
+void emit_gload(VecU8* c, u64 idx) {
+    emit_u8(c, op_gload());
+    emit_u8(c, low8(idx));
+}
+
+/* Emit GSTORE u8 idx (pop val -> globals[idx]). */
+void emit_gstore(VecU8* c, u64 idx) {
+    emit_u8(c, op_gstore());
+    emit_u8(c, low8(idx));
+}
+
 /* Declared type name of slot `slot` ("" if none recorded). */
 byte* ctx_type_of(Ctx* ctx, u64 slot) {
     if (slot < ctx->nlocals) { return ctx->types[slot]; }
@@ -811,8 +867,15 @@ void emit_expr(VecU8* c, Ctx* ctx, ast::Expr* e) {
         }
         ast::Expr::Var(name) => {
             u64 slot = ctx_lookup(ctx, name);
-            emit_u8(c, op_load());
-            emit_slot(c, slot);
+            if (slot != 255) {
+                emit_u8(c, op_load());
+                emit_slot(c, slot);
+            } else {
+                /* Not a local: a global (GLOAD by index). An unresolved name
+                 * yields index 255, which the VM rejects, like the old
+                 * slot-255 sentinel. */
+                emit_gload(c, ctx_global_index(ctx, name));
+            }
         }
         ast::Expr::Binary(lhs, op, rhs) => {
             emit_expr(c, ctx, lhs);
@@ -981,8 +1044,13 @@ void emit_stmt(VecU8* c, Ctx* ctx, ast::Stmt* s) {
         ast::Stmt::AssignStmt(name, value) => {
             u64 slot = ctx_lookup(ctx, name);
             emit_expr(c, ctx, value);
-            emit_u8(c, op_store());
-            emit_slot(c, slot);
+            if (slot != 255) {
+                emit_u8(c, op_store());
+                emit_slot(c, slot);
+            } else {
+                /* Not a local: assign a global (GSTORE by index). */
+                emit_gstore(c, ctx_global_index(ctx, name));
+            }
         }
         ast::Stmt::DerefAssign(target, value) => {
             /* `*ptr = value`: STOREF pops (ptr, value) with value on top, so
@@ -1756,6 +1824,15 @@ i32 compile_program(ast::Program* prog, VecU8* code, VecFunc* funcs, byte** err_
          ei = ei + 1;
      }
 
+    /* Register global variables (name -> index in the VM's global segment), so
+     * any function's Var/Assign can resolve a global via GLOAD/GSTORE. */
+     u64 gi = 0;
+     while (gi < prog->nglobals) {
+         ast::GlobalVar* gv = prog->globals[gi];
+         register_global(&sctx, gv->name, gv->init);
+         gi = gi + 1;
+     }
+
     /* A narrow-element array field in any struct is fatal (the VM cannot pack
      * it consistently with the C backend). Bail before emitting anything. */
     if (sctx.has_error != 0) {
@@ -1801,6 +1878,11 @@ i32 compile_program(ast::Program* prog, VecU8* code, VecFunc* funcs, byte** err_
         ctx.variant_tags = sctx.variant_tags;
         ctx.nvariants = sctx.nvariants;
         ctx.variant_cap = sctx.variant_cap;
+        /* share the global-variable table (name -> global-segment index) */
+        ctx.gnames = sctx.gnames;
+        ctx.ginits = sctx.ginits;
+        ctx.nglobals = sctx.nglobals;
+        ctx.g_cap = sctx.g_cap;
         /* params occupy local slots 0 .. nparams-1 (VM: base = sp - n_params).
          * They live in the function's outermost scope, pushed here so the body
          * block (a nested scope) can shadow them correctly. */
@@ -1811,6 +1893,23 @@ i32 compile_program(ast::Program* prog, VecU8* code, VecFunc* funcs, byte** err_
             pi = pi + 1;
         }
         u64 off = code->len;
+        /* Global-variable initialization runs as a prologue at the start of the
+         * entry function (main) -- emitted AFTER `off` so the function's
+         * code_offset (the VM's entry PC) points at it. It stores each
+         * initialized global into the VM's global segment before the body
+         * executes. The VM zero-fills the segment, so only globals with an
+         * initializer are emitted here. */
+        if (lx::streq(fd->name, "main") != 0) {
+            u64 gi = 0;
+            while (gi < ctx.nglobals) {
+                ast::Expr* ginit = ctx.ginits[gi];
+                if (ginit != 0) {
+                    emit_expr(code, &ctx, ginit);
+                    emit_gstore(code, gi);
+                }
+                gi = gi + 1;
+            }
+        }
         emit_block(code, &ctx, fd->body, fd->nbody);
         /* A narrow-element local array in this function is fatal. Bail before
          * the (garbage) bytecode can be assembled. */

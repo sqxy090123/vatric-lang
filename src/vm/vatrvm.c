@@ -245,6 +245,8 @@ static const char *op_name(uint8_t op) {
     case VBC_OP_BITAND: return "BITAND";
     case VBC_OP_IXOR: return "IXOR";
     case VBC_OP_IOR: return "IOR";
+    case VBC_OP_GLOAD: return "GLOAD";
+    case VBC_OP_GSTORE: return "GSTORE";
     case VBC_OP_NEG: return "NEG";
     case VBC_OP_BITNOT: return "BITNOT";
     case VBC_OP_LOGNOT: return "LOGNOT";
@@ -391,6 +393,11 @@ static const VatrNativeFn kNatives[] = {
 int vatr_vm_run(const VatrVm *vm, int trace, int64_t *ret, VatrError *err) {
     uint64_t *stack = (uint64_t *)malloc(VM_STACK_CAP * sizeof(uint64_t));
     if (!stack) return load_err(err, "VM: out of memory");
+    /* Global-variable segment: fixed capacity (GLOAD/GSTORE use a u8 index, so
+     * at most 256 globals), zero-filled -- a global without an initializer
+     * reads as 0. Lives for the whole program run, outside any frame. */
+    uint64_t *globals = (uint64_t *)calloc(VM_GLOBAL_CAP, sizeof(uint64_t));
+    if (!globals) return load_err(err, "VM: out of memory for globals");
     size_t sp = 0;
     VmFrame frames[VM_DEPTH_CAP];
     uint32_t fc = 0;
@@ -566,6 +573,23 @@ int vatr_vm_run(const VatrVm *vm, int trace, int64_t *ret, VatrError *err) {
         case VBC_OP_BITAND: { uint64_t a, b; POP2(a, b); PUSH(a & b); pc += 1; break; }
         case VBC_OP_IXOR: { uint64_t a, b; POP2(a, b); PUSH(a ^ b); pc += 1; break; }
         case VBC_OP_IOR: { uint64_t a, b; POP2(a, b); PUSH(a | b); pc += 1; break; }
+        case VBC_OP_GLOAD: {
+            size_t o = pc + 1;
+            uint8_t idx;
+            if (rd_u8(code, code_len, &o, &idx)) VM_FAIL("truncated GLOAD");
+            PUSH(globals[idx]);
+            pc += 2;
+            break;
+        }
+        case VBC_OP_GSTORE: {
+            size_t o = pc + 1;
+            uint8_t idx;
+            if (rd_u8(code, code_len, &o, &idx)) VM_FAIL("truncated GSTORE");
+            uint64_t v; POP1(v);
+            globals[idx] = v;
+            pc += 2;
+            break;
+        }
         case VBC_OP_NEG: { uint64_t a; POP1(a); PUSH((uint64_t)(-(int64_t)a)); pc += 1; break; }
         case VBC_OP_BITNOT: { uint64_t a; POP1(a); PUSH(~a); pc += 1; break; }
         case VBC_OP_LOGNOT: { uint64_t a; POP1(a); PUSH(a == 0 ? 1 : 0); pc += 1; break; }

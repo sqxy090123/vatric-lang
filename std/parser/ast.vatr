@@ -94,6 +94,12 @@ struct FuncDecl {
 
 /* A parsed compilation unit: a list of function declarations and struct
  * definitions. */
+struct GlobalVar {
+    byte* name;
+    byte* ty;
+    Expr* init;   /* may be 0 (zero-initialized) */
+}
+
 struct Program {
     FuncDecl** funcs;
     u64 nfuncs;
@@ -101,6 +107,8 @@ struct Program {
     u64 nstructs;
     EnumDef** enums;
     u64 nenums;
+    GlobalVar** globals;
+    u64 nglobals;
 }
 
 /* An enum variant: `Name(payload_ty1, payload_ty2, ...)`. The payload is a
@@ -299,11 +307,22 @@ StructDef** new_struct_array(mem::Arena* a, u64 cap) {
     return mem::arena_alloc(a, cap * 8);
 }
 
-/* ---- enum / match helpers ---- */
+GlobalVar** new_global_array(mem::Arena* a, u64 cap) {
+    return mem::arena_alloc(a, cap * 8);
+}
+
+GlobalVar* new_global_var(mem::Arena* a, byte* name, byte* ty, Expr* init) {
+    GlobalVar* g = mem::arena_alloc(a, globalvar_sz());
+    g->name = name;
+    g->ty = ty;
+    g->init = init;
+    return g;
+}
 u64 variant_sz() { return 24; }    /* Variant = byte* + byte** + u64 */
 u64 enumdef_sz() { return 24; }    /* EnumDef = byte* + Variant* + u64 */
 u64 matcharm_sz() { return 40; }   /* MatchArm = byte* + byte** + u64 + Stmt** + u64 */
 u64 matchstmt_sz() { return 16; }  /* MatchStmt = Expr* + MatchArm* + u64 */
+u64 globalvar_sz() { return 24; }  /* GlobalVar = byte* + byte* + Expr* */
 
 Variant* new_variant_array(mem::Arena* a, u64 cap) {
     return mem::arena_alloc(a, cap * variant_sz());

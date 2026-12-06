@@ -683,6 +683,12 @@ struct FuncDecl {
 
 
 
+struct GlobalVar {
+    byte* name;
+    byte* ty;
+    Expr* init;   
+}
+
 struct Program {
     FuncDecl** funcs;
     u64 nfuncs;
@@ -690,6 +696,8 @@ struct Program {
     u64 nstructs;
     EnumDef** enums;
     u64 nenums;
+    GlobalVar** globals;
+    u64 nglobals;
 }
 
 
@@ -888,11 +896,22 @@ StructDef** new_struct_array(Arena* a, u64 cap) {
     return arena_alloc(a, cap * 8);
 }
 
+GlobalVar** new_global_array(Arena* a, u64 cap) {
+    return arena_alloc(a, cap * 8);
+}
 
+GlobalVar* new_global_var(Arena* a, byte* name, byte* ty, Expr* init) {
+    GlobalVar* g = arena_alloc(a, globalvar_sz());
+    g->name = name;
+    g->ty = ty;
+    g->init = init;
+    return g;
+}
 u64 variant_sz() { return 24; }    
 u64 enumdef_sz() { return 24; }    
 u64 matcharm_sz() { return 40; }   
 u64 matchstmt_sz() { return 16; }  
+u64 globalvar_sz() { return 24; }  
 
 Variant* new_variant_array(Arena* a, u64 cap) {
     return arena_alloc(a, cap * variant_sz());
@@ -2267,6 +2286,26 @@ EnumDef* parse_enum(Parser* p) {
 }
 
 
+
+
+
+GlobalVar* parse_global_var(Parser* p) {
+    Token ty = p_advance(p); 
+    u8 ty_ptr = 0;
+    if (p_check(p, TokenKind::STAR) != 0) { p_advance(p); ty_ptr = 1; }
+    if (p_check(p, TokenKind::STAR) != 0) { p_advance(p); ty_ptr = 2; }
+    Token name = p_expect(p, TokenKind::IDENT, "expected global variable name");
+    Expr* init = 0;
+    if (p_check(p, TokenKind::EQUAL) != 0) {
+        p_advance(p); 
+        init = parse_expr(p);
+    }
+    p_expect(p, TokenKind::SEMI, "expected ';' after global variable");
+    if (p->failed != 0) { return 0; }
+    byte* tyname = make_type_name(p->a, ty.value, ty_ptr);
+    return new_global_var(p->a, name.value, tyname, init);
+}
+
 Program* parse_program(Parser* p) {
     
 
@@ -2277,6 +2316,8 @@ Program* parse_program(Parser* p) {
     u64 nstructs = 0;
     EnumDef** enums = new_enum_array(p->a, p->toks->length);
     u64 nenums = 0;
+    GlobalVar** globals = new_global_array(p->a, p->toks->length);
+    u64 ng = 0;
     while (p_check(p, TokenKind::EOF) == 0) {
         u64 pos_before = p->pos;
         
@@ -2333,6 +2374,30 @@ Program* parse_program(Parser* p) {
                     k4 == TokenKind::LPAREN) {
                     is_cfunc = 1;
                 }
+                
+
+
+                TokenKind g2 = TokenKind::EOF;
+                if (p->pos + 2 < p->toks->length) { g2 = p->toks->data[p->pos + 2].kind; }
+                u8 is_global = 0;
+                if (k0 == TokenKind::IDENT && k1 == TokenKind::IDENT &&
+                    (g2 == TokenKind::EQUAL || g2 == TokenKind::SEMI)) {
+                    is_global = 1;
+                }
+                if (k0 == TokenKind::IDENT && k1 == TokenKind::STAR &&
+                    k2 == TokenKind::IDENT) {
+                    TokenKind g3 = TokenKind::EOF;
+                    if (p->pos + 3 < p->toks->length) { g3 = p->toks->data[p->pos + 3].kind; }
+                    if (g3 == TokenKind::EQUAL || g3 == TokenKind::SEMI) { is_global = 1; }
+                }
+                if (is_global != 0) {
+                    GlobalVar* gv = parse_global_var(p);
+                    if (gv != 0) {
+                        globals[ng] = gv;
+                        ng = ng + 1;
+                        continue;
+                    }
+                }
                 if (is_cfunc != 0) {
                     FuncDecl* fd = parse_cfunc(p);
                     if (fd != 0) {
@@ -2357,6 +2422,8 @@ Program* parse_program(Parser* p) {
     prog->nstructs = nstructs;
     prog->enums = enums;
     prog->nenums = nenums;
+    prog->globals = globals;
+    prog->nglobals = ng;
     return prog;
 }
 
@@ -2433,6 +2500,8 @@ u8 op_shr()      { return 0x31; }
 u8 op_bitand()   { return 0x32; }   
 u8 op_bitxor()   { return 0x36; }   
 u8 op_bitor()    { return 0x37; }   
+u8 op_gload()    { return 0x38; }   
+u8 op_gstore()   { return 0x39; }   
 u8 op_jmp()      { return 0x23; }
 u8 op_jz()       { return 0x24; }
 u8 op_jnz()      { return 0x25; }
@@ -2579,6 +2648,14 @@ struct Ctx {
     
 
 
+
+    byte** gnames;
+    Expr** ginits;     
+    u64 nglobals;
+    u64 g_cap;
+    
+
+
     u8 has_error;
     byte* error_msg;
 }
@@ -2619,6 +2696,10 @@ void ctx_init(Ctx* ctx) {
     ctx->variant_tags = malloc(field_off_cap0() * 8);
     ctx->nvariants = 0;
     ctx->variant_cap = field_off_cap0();
+    ctx->gnames = malloc(field_off_cap0() * 8);
+    ctx->ginits = malloc(field_off_cap0() * 8);
+    ctx->nglobals = 0;
+    ctx->g_cap = field_off_cap0();
     ctx->has_error = 0;
     ctx->error_msg = 0;
 }
@@ -3001,6 +3082,48 @@ u64 ctx_lookup(Ctx* ctx, byte* name) {
 }
 
 
+
+u64 ctx_global_index(Ctx* ctx, byte* name) {
+    u64 i = 0;
+    while (i < ctx->nglobals) {
+        if (streq(ctx->gnames[i], name) != 0) { return i; }
+        i = i + 1;
+    }
+    return 255;
+}
+
+
+void register_global(Ctx* ctx, byte* name, Expr* init) {
+    if (ctx->nglobals == ctx->g_cap) {
+        u64 nc = ctx->g_cap * 2;
+        byte** nn = malloc(nc * 8);
+        Expr** ni = malloc(nc * 8);
+        u64 j = 0;
+        while (j < ctx->nglobals) { nn[j] = ctx->gnames[j]; ni[j] = ctx->ginits[j]; j = j + 1; }
+        free(ctx->gnames);
+        free(ctx->ginits);
+        ctx->gnames = nn;
+        ctx->ginits = ni;
+        ctx->g_cap = nc;
+    }
+    ctx->gnames[ctx->nglobals] = name;
+    ctx->ginits[ctx->nglobals] = init;
+    ctx->nglobals = ctx->nglobals + 1;
+}
+
+
+void emit_gload(VecU8* c, u64 idx) {
+    emit_u8(c, op_gload());
+    emit_u8(c, low8(idx));
+}
+
+
+void emit_gstore(VecU8* c, u64 idx) {
+    emit_u8(c, op_gstore());
+    emit_u8(c, low8(idx));
+}
+
+
 byte* ctx_type_of(Ctx* ctx, u64 slot) {
     if (slot < ctx->nlocals) { return ctx->types[slot]; }
     return "";
@@ -3172,8 +3295,15 @@ void emit_expr(VecU8* c, Ctx* ctx, Expr* e) {
         }
         Expr::Var(name) => {
             u64 slot = ctx_lookup(ctx, name);
-            emit_u8(c, op_load());
-            emit_slot(c, slot);
+            if (slot != 255) {
+                emit_u8(c, op_load());
+                emit_slot(c, slot);
+            } else {
+                
+
+
+                emit_gload(c, ctx_global_index(ctx, name));
+            }
         }
         Expr::Binary(lhs, op, rhs) => {
             emit_expr(c, ctx, lhs);
@@ -3342,8 +3472,13 @@ void emit_stmt(VecU8* c, Ctx* ctx, Stmt* s) {
         Stmt::AssignStmt(name, value) => {
             u64 slot = ctx_lookup(ctx, name);
             emit_expr(c, ctx, value);
-            emit_u8(c, op_store());
-            emit_slot(c, slot);
+            if (slot != 255) {
+                emit_u8(c, op_store());
+                emit_slot(c, slot);
+            } else {
+                
+                emit_gstore(c, ctx_global_index(ctx, name));
+            }
         }
         Stmt::DerefAssign(target, value) => {
             
@@ -4119,6 +4254,15 @@ i32 compile_program(Program* prog, VecU8* code, VecFunc* funcs, byte** err_msg) 
 
     
 
+     u64 gi = 0;
+     while (gi < prog->nglobals) {
+         GlobalVar* gv = prog->globals[gi];
+         register_global(&sctx, gv->name, gv->init);
+         gi = gi + 1;
+     }
+
+    
+
     if (sctx.has_error != 0) {
         if (err_msg != 0) { *err_msg = sctx.error_msg; }
         return 1;
@@ -4163,6 +4307,11 @@ i32 compile_program(Program* prog, VecU8* code, VecFunc* funcs, byte** err_msg) 
         ctx.nvariants = sctx.nvariants;
         ctx.variant_cap = sctx.variant_cap;
         
+        ctx.gnames = sctx.gnames;
+        ctx.ginits = sctx.ginits;
+        ctx.nglobals = sctx.nglobals;
+        ctx.g_cap = sctx.g_cap;
+        
 
 
         ctx_scope_push(&ctx);
@@ -4172,6 +4321,23 @@ i32 compile_program(Program* prog, VecU8* code, VecFunc* funcs, byte** err_msg) 
             pi = pi + 1;
         }
         u64 off = code->len;
+        
+
+
+
+
+
+        if (streq(fd->name, "main") != 0) {
+            u64 gi = 0;
+            while (gi < ctx.nglobals) {
+                Expr* ginit = ctx.ginits[gi];
+                if (ginit != 0) {
+                    emit_expr(code, &ctx, ginit);
+                    emit_gstore(code, gi);
+                }
+                gi = gi + 1;
+            }
+        }
         emit_block(code, &ctx, fd->body, fd->nbody);
         
 
@@ -5117,6 +5283,27 @@ void emit_c_program(Out* o, Program* prog) {
         i = i + 1;
     }
     out_str(o, "\n");
+    
+
+
+
+
+    u64 gvi = 0;
+    while (gvi < prog->nglobals) {
+        GlobalVar* gv = prog->globals[gvi];
+        out_ctype(&cx, o, gv->ty);
+        out_str(o, " ");
+        out_str(o, gv->name);
+        if (gv->init != 0) {
+            out_str(o, " = ");
+            emit_c_expr(&cx, o, gv->init);
+        } else {
+            out_str(o, " = 0");
+        }
+        out_str(o, ";\n");
+        gvi = gvi + 1;
+    }
+    if (prog->nglobals > 0) { out_str(o, "\n"); }
     
 
 
