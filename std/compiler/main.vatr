@@ -47,7 +47,7 @@ u8 streq_lit(byte* a, byte* b) {
  * (vatr_bc_write): magic + version + endian + reserved, then the const table
  * (empty), string blob (empty), code blob, one record per function, and the
  * entry index (the function named "main"). */
-void assemble(cg::VecU8* file, cg::VecU8* code, cg::VecFunc* funcs) {
+void assemble(cg::VecU8* file, cg::VecU8* code, cg::VecFunc* funcs, byte** strtab, u64 nstrtab) {
     /* magic "VBC\x01" */
     cg::pushb(file, 'V');
     cg::pushb(file, 'B');
@@ -56,10 +56,33 @@ void assemble(cg::VecU8* file, cg::VecU8* code, cg::VecFunc* funcs) {
     cg::pushb(file, 1);          /* version */
     cg::pushb(file, 0);          /* endian: little */
     cg::emit_u32(file, 0);       /* reserved */
-    cg::emit_u32(file, 0);       /* n_consts */
-    cg::emit_u32(file, 0);       /* str_len (no string blob) */
-    cg::emit_u32(file, code->len);
+    /* Constant pool: one VBC_T_STR entry per distinct string literal. Each
+     * entry is tag(u8)=VBC_T_STR(4) + bits(u64)=byte offset into the blob. */
+    cg::emit_u32(file, nstrtab);
+    u64 off = 0;
     u64 i = 0;
+    while (i < nstrtab) {
+        cg::pushb(file, 4);          /* tag = VBC_T_STR */
+        cg::emit_u64(file, off);     /* bits = offset into the string blob */
+        u64 j = 0;
+        while (strtab[i][j] != 0) { j = j + 1; }
+        off = off + j + 1;           /* advance past this string + NUL */
+        i = i + 1;
+    }
+    /* String blob: each literal's bytes + NUL terminator, concatenated. */
+    cg::emit_u32(file, off);     /* str_len */
+    i = 0;
+    while (i < nstrtab) {
+        u64 j = 0;
+        while (strtab[i][j] != 0) {
+            cg::pushb(file, strtab[i][j]);
+            j = j + 1;
+        }
+        cg::pushb(file, 0);
+        i = i + 1;
+    }
+    cg::emit_u32(file, code->len);
+    i = 0;
     while (i < code->len) {
         cg::pushb(file, code->data[i]);
         i = i + 1;
@@ -223,7 +246,8 @@ i32 main() {
     funcs.len = 0;
     funcs.cap = fcap;
     byte* cg_err = 0;
-    i32 cg_rc = cg::compile_program(prog, &code, &funcs, &cg_err);
+    cg::StrTab strtab;
+    i32 cg_rc = cg::compile_program(prog, &code, &funcs, &cg_err, &strtab);
     if (cg_rc != 0) {
         if (cg_err != 0) { __vatr_print(cg_err); __vatr_print("\n"); }
         else { __vatr_print("vatc: codegen error\n"); }
@@ -240,7 +264,7 @@ i32 main() {
     file.data = malloc(8192);
     file.len = 0;
     file.cap = 8192;
-    assemble(&file, &code, &funcs);
+    assemble(&file, &code, &funcs, strtab.data, strtab.n);
 
     /* 5) write the .vatbc, verifying fwrite wrote every byte */
     void* fo = fopen(out_path, "wb");

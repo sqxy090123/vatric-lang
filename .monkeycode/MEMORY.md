@@ -347,3 +347,26 @@ future interactions.
     failed 不清 had_error),main.vatr 检查 `failed!=0 || had_error!=0`。教训:had_error 不能由所有 p_error 设
     (否则 rand_struct_enum 的 public/pf_sum 的 parallel_for 等可恢复错误变致命),只能由需硬拒的特定语法设。
     验收:fn 程序报错 exit=1 不生成 .vbc;rand_struct_enum/pf_sum 仍正常编译。
+  - 【Batch 17 阶段四(降级)+ Batch 18:字符串字面量 + 性能基准】阶段四用户决策降级(不全面 port src/,
+    C 母编译器终将被 Vatric 淘汰):仅给 src/backend/vatr_codegen.c 的 loop_break[64]/loop_cont[64] 加边界
+    (loop_depth>=64 跳过推帧,while/for 两处;break/continue 读取处本有 loop_depth>0 守卫)。
+    【VM 字符串字面量】此前 StrLit 只在 C 后端可用(原生 C 字符串),VM 的 emit_expr 无 StrLit case → 字面量
+    不发射 → 变量得 0 → 空指针解引用。VM 其实早有全套基础设施:PUSH_STR(0x05) opcode、consts 表(tag=VBC_T_STR
+    + bits=blob offset)、string blob(reg_add 注册为合法解引用区),只是 codegen 从不发射、assemble 写死
+    n_consts=0/str_len=0。补齐:codegen 加 strtab(去重)+ intern_string;StrLit 发射 PUSH_STR idx;assemble 写
+    consts+blob。教训:补 VM 缺失能力前先查 VM 已有什么(PUSH_STR/blob 早已存在)。
+    【关键坑:byte*** 三级指针再次炸自举】最初用 byte*** out_strs 从 compile_program 传字符串表给 driver。
+    cemit 无法发射三级指针 → 编译器编译自身(selfhost.vatr)时整个 compile_program 函数体被丢到文件作用域
+    (局部变量 nf/sctx/i 全在函数外)→ 生成的 C 编译失败(exit=5)→ 自举破裂。这和 Batch 15 payload enum 的
+    byte*** 同一个坑(MEMORY 早有记录但忘了)!修复:改 struct StrTab { byte** data; u64 n; } 指针传递(cemit 安全)。
+    教训:①compile_program 这类会被 cemit 发射的函数,签名绝不能用 byte***;②改完跑自举立刻暴露。
+    【关键坑:Vatric 无模块级可变全局】试图用 byte** g_strtab=0 模块全局传 strtab → 解析错误(expected lparen,
+    found assign),Vatric 模块级只支持函数定义,不支持带初始化的变量声明。故只能用 struct 指针参数传递。
+    【关键坑:函数参数 struct 类型不带 struct 关键字】StrTab* out_strs(不是 struct StrTab*),否则 expected type,
+    found kw_struct。
+    【关键坑:多个 compile_program 调用点】改签名后 std/compiler/main.vatr 和 std/codegen/main.vatr(两个 driver)
+    都要更新;漏改后者 → C 参考编译 std/codegen/main.vatr 报 "expects 5 args, got 4"(test_e2e 失败)。
+    【18.1 字符串】my_strlen(byte* s){while(s[len]!=0)len++;} 双后端跑通:hello+""+Vatric systems language=28。
+    【18.3 性能基准】1000万次斐波那契(mod 1e9+7):编译(mother生成C)0.044s;C后端(gcc -O3)执行0.044s;
+    VM后端执行0.461s。VM 约为 C -O3 的 10 倍(栈式解释器 vs 原生码)。双后端结果一致(exit 182)。
+    注:环境无 /usr/bin/time,用 shell 内建 time;无 rsync 用 tar;无 gdb 用增量隔离+调试打印。

@@ -2539,6 +2539,7 @@ void pushb(VecU8* v, u8 b) {
 u8 op_halt()     { return 0x00; }
 u8 op_push_i64() { return 0x02; }
 u8 op_push_u64() { return 0x03; }
+u8 op_push_str() { return 0x05; }
 u8 op_load()     { return 0x06; }
 u8 op_store()    { return 0x07; }
 u8 op_pop()      { return 0x09; }
@@ -2739,6 +2740,13 @@ struct Ctx {
     
 
 
+
+    byte** strtab;
+    u64 nstrtab;
+    u64 strtab_cap;
+    
+
+
     u8 has_error;
     byte* error_msg;
 }
@@ -2819,6 +2827,9 @@ void ctx_init(Ctx* ctx) {
     ctx->gtypes = malloc(field_off_cap0() * 8);
     ctx->nglobals = 0;
     ctx->g_cap = field_off_cap0();
+    ctx->strtab = malloc(field_off_cap0() * 8);
+    ctx->nstrtab = 0;
+    ctx->strtab_cap = field_off_cap0();
     ctx->has_error = 0;
     ctx->error_msg = 0;
 }
@@ -3402,6 +3413,37 @@ u64 ctx_variant_tag(Ctx* ctx, byte* ename, byte* vname) {
 }
 
 
+
+
+struct StrTab {
+    byte** data;
+    u64 n;
+}
+
+
+
+
+u64 intern_string(Ctx* ctx, byte* s) {
+    u64 i = 0;
+    while (i < ctx->nstrtab) {
+        if (streq(ctx->strtab[i], s) != 0) { return i; }
+        i = i + 1;
+    }
+    if (ctx->nstrtab == ctx->strtab_cap) {
+        u64 nc = ctx->strtab_cap * 2;
+        byte** nt = malloc(nc * 8);
+        u64 j = 0;
+        while (j < ctx->nstrtab) { nt[j] = ctx->strtab[j]; j = j + 1; }
+        free(ctx->strtab);
+        ctx->strtab = nt;
+        ctx->strtab_cap = nc;
+    }
+    ctx->strtab[ctx->nstrtab] = s;
+    ctx->nstrtab = ctx->nstrtab + 1;
+    return ctx->nstrtab - 1;
+}
+
+
 void register_global(Ctx* ctx, byte* name, Expr* init, byte* ty) {
     if (ctx->nglobals == ctx->g_cap) {
         u64 nc = ctx->g_cap * 2;
@@ -3711,6 +3753,15 @@ void emit_expr(VecU8* c, Ctx* ctx, Expr* e) {
             emit_i64(c, d);
             emit_u8(c, op_i2f());
             emit_u8(c, op_fdiv());
+        }
+        Expr::StrLit(value) => {
+            
+
+
+
+            u64 idx = intern_string(ctx, value);
+            emit_u8(c, op_push_str());
+            emit_u32(c, idx);
         }
         Expr::Var(name) => {
             u64 slot = ctx_lookup(ctx, name);
@@ -4858,8 +4909,10 @@ u8 low8_i(i64 v) {
 
 
 
-i32 compile_program(Program* prog, VecU8* code, VecFunc* funcs, byte** err_msg) {
+i32 compile_program(Program* prog, VecU8* code, VecFunc* funcs, byte** err_msg,
+                    StrTab* out_strs) {
     if (err_msg != 0) { *err_msg = 0; }
+    if (out_strs != 0) { out_strs->data = 0; out_strs->n = 0; }
     u64 nf = prog->nfuncs;
 
     
@@ -4980,6 +5033,13 @@ i32 compile_program(Program* prog, VecU8* code, VecFunc* funcs, byte** err_msg) 
         
 
 
+
+        ctx.strtab = sctx.strtab;
+        ctx.nstrtab = sctx.nstrtab;
+        ctx.strtab_cap = sctx.strtab_cap;
+        
+
+
         ctx_scope_push(&ctx);
         u64 pi = 0;
         while (pi < fd->nparams) {
@@ -5021,10 +5081,23 @@ i32 compile_program(Program* prog, VecU8* code, VecFunc* funcs, byte** err_msg) 
         funcs->data[i].n_locals = ctx.max_locals;
         funcs->data[i].code_offset = off;
         funcs->data[i].code_len = code->len - off;
+        
+
+
+        sctx.strtab = ctx.strtab;
+        sctx.nstrtab = ctx.nstrtab;
+        sctx.strtab_cap = ctx.strtab_cap;
         i = i + 1;
     }
     free(sctx.field_names);
     free(sctx.field_offsets);
+    
+
+
+    if (out_strs != 0) {
+        out_strs->data = sctx.strtab;
+        out_strs->n = sctx.nstrtab;
+    }
     return 0;
 }
 
@@ -6240,7 +6313,7 @@ u8 streq_lit(byte* a, byte* b) {
 
 
 
-void assemble(VecU8* file, VecU8* code, VecFunc* funcs) {
+void assemble(VecU8* file, VecU8* code, VecFunc* funcs, byte** strtab, u64 nstrtab) {
     
     pushb(file, 'V');
     pushb(file, 'B');
@@ -6249,10 +6322,33 @@ void assemble(VecU8* file, VecU8* code, VecFunc* funcs) {
     pushb(file, 1);          
     pushb(file, 0);          
     emit_u32(file, 0);       
-    emit_u32(file, 0);       
-    emit_u32(file, 0);       
-    emit_u32(file, code->len);
+    
+
+    emit_u32(file, nstrtab);
+    u64 off = 0;
     u64 i = 0;
+    while (i < nstrtab) {
+        pushb(file, 4);          
+        emit_u64(file, off);     
+        u64 j = 0;
+        while (strtab[i][j] != 0) { j = j + 1; }
+        off = off + j + 1;           
+        i = i + 1;
+    }
+    
+    emit_u32(file, off);     
+    i = 0;
+    while (i < nstrtab) {
+        u64 j = 0;
+        while (strtab[i][j] != 0) {
+            pushb(file, strtab[i][j]);
+            j = j + 1;
+        }
+        pushb(file, 0);
+        i = i + 1;
+    }
+    emit_u32(file, code->len);
+    i = 0;
     while (i < code->len) {
         pushb(file, code->data[i]);
         i = i + 1;
@@ -6416,7 +6512,8 @@ i32 main() {
     funcs.len = 0;
     funcs.cap = fcap;
     byte* cg_err = 0;
-    i32 cg_rc = compile_program(prog, &code, &funcs, &cg_err);
+    StrTab strtab;
+    i32 cg_rc = compile_program(prog, &code, &funcs, &cg_err, &strtab);
     if (cg_rc != 0) {
         if (cg_err != 0) { __vatr_print(cg_err); __vatr_print("\n"); }
         else { __vatr_print("vatc: codegen error\n"); }
@@ -6433,7 +6530,7 @@ i32 main() {
     file.data = malloc(8192);
     file.len = 0;
     file.cap = 8192;
-    assemble(&file, &code, &funcs);
+    assemble(&file, &code, &funcs, strtab.data, strtab.n);
 
     
     void* fo = fopen(out_path, "wb");

@@ -1701,11 +1701,16 @@ static void gen_stmt(CG *cg, Scope *scope, const VatrNode *node) {
         LLVMValueRef cond = as_cond(cg, gen_expr(cg, scope, node->u.while_stmt.cond));
         LLVMBuildCondBr(cg->b, cond, body_b, merge_b);
         LLVMPositionBuilderAtEnd(cg->b, body_b);
-        cg->loop_break[cg->loop_depth] = merge_b;
-        cg->loop_cont[cg->loop_depth] = cond_b;
-        cg->loop_depth++;
+        /* Guard the fixed-size loop stack (64): beyond that we still compile
+         * the loop body but break/continue inside won't be tracked (degrades to
+         * a wrong jump, never an out-of-bounds write). */
+        if (cg->loop_depth < 64) {
+            cg->loop_break[cg->loop_depth] = merge_b;
+            cg->loop_cont[cg->loop_depth] = cond_b;
+            cg->loop_depth++;
+        }
         gen_block(cg, scope, node->u.while_stmt.body);
-        cg->loop_depth--;
+        if (cg->loop_depth > 0) cg->loop_depth--;
         if (!current_block_terminated(cg)) LLVMBuildBr(cg->b, cond_b);
         LLVMPositionBuilderAtEnd(cg->b, merge_b);
         break;
@@ -1731,11 +1736,13 @@ static void gen_stmt(CG *cg, Scope *scope, const VatrNode *node) {
             LLVMBuildBr(cg->b, body_b);
         }
         LLVMPositionBuilderAtEnd(cg->b, body_b);
-        cg->loop_break[cg->loop_depth] = merge_b;
-        cg->loop_cont[cg->loop_depth] = step_b;
-        cg->loop_depth++;
+        if (cg->loop_depth < 64) {
+            cg->loop_break[cg->loop_depth] = merge_b;
+            cg->loop_cont[cg->loop_depth] = step_b;
+            cg->loop_depth++;
+        }
         gen_block(cg, scope, node->u.for_stmt.body);
-        cg->loop_depth--;
+        if (cg->loop_depth > 0) cg->loop_depth--;
         if (!current_block_terminated(cg)) LLVMBuildBr(cg->b, step_b);
         LLVMPositionBuilderAtEnd(cg->b, step_b);
         if (node->u.for_stmt.step) (void)gen_expr(cg, scope, node->u.for_stmt.step);

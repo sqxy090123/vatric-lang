@@ -133,7 +133,8 @@ i32 main() {
     funcs.len = 0;
     funcs.cap = fcap;
     byte* cg_err = 0;
-    if (cg::compile_program(prog, &code, &funcs, &cg_err) != 0) {
+    cg::StrTab strtab;
+    if (cg::compile_program(prog, &code, &funcs, &cg_err, &strtab) != 0) {
         if (cg_err != 0) { __vatr_print(cg_err); __vatr_print("\n"); }
         else { __vatr_print("codegen: fatal codegen error\n"); }
         return 1;
