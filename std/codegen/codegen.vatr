@@ -347,6 +347,22 @@ u64 array_elem_size(Ctx* ctx, byte* ty) {
     /* i64 / u64 -> 8 bytes */
     if (en == 3 && ty[1] == 'i' && ty[2] == '6' && ty[3] == '4') { return 8; }
     if (en == 3 && ty[1] == 'u' && ty[2] == '6' && ty[3] == '4') { return 8; }
+    /* struct element ("[Point; 5]") -> the struct's registered size. This lets
+     * struct arrays map onto contiguous full-size elements, matching the C
+     * backend's native layout (sizeof(elem) stride) bit-for-bit. */
+    u64 si = 0;
+    while (si < ctx->nsizes) {
+        byte* sn = ctx->snames[si];
+        u64 snl = 0;
+        while (sn[snl] != 0) { snl = snl + 1; }
+        if (snl == en) {
+            u64 k = 0;
+            u8 same = 1;
+            while (k < en) { if (ty[1 + k] != sn[k]) { same = 0; } k = k + 1; }
+            if (same != 0) { return ctx->ssizes[si]; }
+        }
+        si = si + 1;
+    }
     if (ctx->has_error == 0) {
         ctx->has_error = 1;
         ctx->error_msg = "error: small-element arrays not supported yet (only 8-byte elements: i64/u64/pointer)";
