@@ -2490,6 +2490,7 @@ u8 op_mul()      { return 0x0C; }
 u8 op_idiv()     { return 0x0D; }
 u8 op_mod()      { return 0x0F; }   
 u8 op_eq()       { return 0x11; }
+u8 op_dup()      { return 0x08; }   
 u8 op_ne()       { return 0x12; }
 u8 op_ilt()      { return 0x13; }
 u8 op_ile()      { return 0x14; }
@@ -3093,6 +3094,18 @@ u64 ctx_global_index(Ctx* ctx, byte* name) {
 }
 
 
+
+
+u64 ctx_variant_tag(Ctx* ctx, byte* name) {
+    u64 i = 0;
+    while (i < ctx->nvariants) {
+        if (streq(ctx->variant_names[i], name) != 0) { return ctx->variant_tags[i]; }
+        i = i + 1;
+    }
+    return 255;
+}
+
+
 void register_global(Ctx* ctx, byte* name, Expr* init) {
     if (ctx->nglobals == ctx->g_cap) {
         u64 nc = ctx->g_cap * 2;
@@ -3665,6 +3678,69 @@ void emit_stmt(VecU8* c, Ctx* ctx, Stmt* s) {
                     ctx->cont_n[d] = ctx->cont_n[d] + 1;
                 }
             }
+        }
+        Stmt::MatchStmt(expr, arms, nargs) => {
+            
+
+
+
+
+
+
+
+
+
+            emit_expr(c, ctx, expr);
+            u64 d = ctx->loop_depth;
+            if (d < loop_max()) { ctx->brk_n[d] = 0; }
+            ctx->loop_depth = d + 1;
+            u64 ai = 0;
+            while (ai < nargs) {
+                MatchArm* arm = arms[ai];
+                u64 tag = ctx_variant_tag(ctx, arm->variant_name);
+                if (tag != 255) {
+                    
+                    emit_u8(c, op_dup());
+                    emit_u8(c, op_push_u64());
+                    emit_u64(c, tag);
+                    emit_u8(c, op_eq());
+                    emit_u8(c, op_jz());
+                    u64 jz_pos = c->len;   
+                    emit_u32(c, 0);
+                    emit_block(c, ctx, arm->body, arm->nbody);
+                    
+                    emit_u8(c, op_jmp());
+                    u64 pos = c->len;
+                    emit_u32(c, 0);
+                    if (d < loop_max() && ctx->brk_n[d] < brk_max()) {
+                        ctx->brk_sites[d * brk_max() + ctx->brk_n[d]] = pos;
+                        ctx->brk_n[d] = ctx->brk_n[d] + 1;
+                    }
+                    
+                    patch_le32(c, jz_pos, c->len);
+                } else {
+                    
+                    emit_block(c, ctx, arm->body, arm->nbody);
+                    emit_u8(c, op_jmp());
+                    u64 pos = c->len;
+                    emit_u32(c, 0);
+                    if (d < loop_max() && ctx->brk_n[d] < brk_max()) {
+                        ctx->brk_sites[d * brk_max() + ctx->brk_n[d]] = pos;
+                        ctx->brk_n[d] = ctx->brk_n[d] + 1;
+                    }
+                }
+                ai = ai + 1;
+            }
+            u64 mend = c->len;
+            emit_u8(c, op_pop());   
+            if (d < loop_max()) {
+                u64 bi = 0;
+                while (bi < ctx->brk_n[d]) {
+                    patch_le32(c, ctx->brk_sites[d * brk_max() + bi], mend);
+                    bi = bi + 1;
+                }
+            }
+            ctx->loop_depth = d;
         }
         _ => { }
     }
