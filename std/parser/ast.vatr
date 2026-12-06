@@ -50,6 +50,7 @@ enum Stmt {
     WhileStmt(Expr*, Stmt**, u64),
     BreakStmt,
     ContinueStmt,
+    ForContinue(Stmt*),
     DerefAssign(Expr*, Expr*),
     MemberAssign(Expr*, byte*, u8, Expr*),
     IndexStore(Expr*, Expr*, Expr*),
@@ -417,5 +418,14 @@ Stmt* new_break(mem::Arena* a) {
 Stmt* new_continue(mem::Arena* a) {
     Stmt* s = mem::arena_alloc(a, node_sz());
     *s = Stmt::ContinueStmt;
+    return s;
+}
+
+/* A `continue` that binds to an enclosing `for`: carries the for's step so the
+ * backends run the step before re-testing the condition (a plain ContinueStmt
+ * in the desugared while would jump straight to the condition, skipping it). */
+Stmt* new_for_continue(mem::Arena* a, Stmt* step) {
+    Stmt* s = mem::arena_alloc(a, node_sz());
+    *s = Stmt::ForContinue(step);
     return s;
 }

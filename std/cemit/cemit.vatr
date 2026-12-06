@@ -710,6 +710,15 @@ void emit_c_stmt(CEmitCtx* cx, Out* o, ast::Stmt* s, u64 ind) {
         }
         ast::Stmt::BreakStmt => { out_str(o, "break;\n"); }
         ast::Stmt::ContinueStmt => { out_str(o, "continue;\n"); }
+        ast::Stmt::ForContinue(step) => {
+            /* `continue` bound to a `for`: run the for's step, then continue.
+             * The desugared while's `continue` jumps to the condition, so the
+             * step must be emitted first to preserve for-continue semantics. */
+            if (step != 0) { emit_c_stmt(cx, o, step, ind); }
+            u64 k = 0;
+            while (k < ind) { out_str(o, "    "); k = k + 1; }
+            out_str(o, "continue;\n");
+        }
         ast::Stmt::DerefAssign(target, value) => {
             /* `*ptr = value`: the target is parsed as Deref(ptr); emit a single
              * `*ptr` (not `**ptr`), then the value. */

@@ -639,6 +639,7 @@ enum Stmt {
     WhileStmt(Expr*, Stmt**, u64),
     BreakStmt,
     ContinueStmt,
+    ForContinue(Stmt*),
     DerefAssign(Expr*, Expr*),
     MemberAssign(Expr*, byte*, u8, Expr*),
     IndexStore(Expr*, Expr*, Expr*),
@@ -1006,6 +1007,15 @@ Stmt* new_break(Arena* a) {
 Stmt* new_continue(Arena* a) {
     Stmt* s = arena_alloc(a, node_sz());
     *s = Stmt::ContinueStmt;
+    return s;
+}
+
+
+
+
+Stmt* new_for_continue(Arena* a, Stmt* step) {
+    Stmt* s = arena_alloc(a, node_sz());
+    *s = Stmt::ForContinue(step);
     return s;
 }
 
@@ -1619,6 +1629,34 @@ u8 for_body_has_continue(Stmt* s) {
 
 
 
+
+void for_rewrite_continue(Arena* a, Stmt** body, u64 n, Stmt* step) {
+    u64 i = 0;
+    while (i < n) {
+        Stmt* s = body[i];
+        if (s != 0) {
+            match (*s) {
+                Stmt::ContinueStmt => {
+                    body[i] = new_for_continue(a, step);
+                }
+                Stmt::IfStmt(_, tb, ntb, eb, neb) => {
+                    for_rewrite_continue(a, tb, ntb, step);
+                    for_rewrite_continue(a, eb, neb, step);
+                }
+                Stmt::BlockStmt(b, nn) => {
+                    for_rewrite_continue(a, b, nn, step);
+                }
+                _ => { }
+            }
+        }
+        i = i + 1;
+    }
+}
+
+
+
+
+
 Stmt* parse_for_step(Parser* p) {
     Token t = p_peek(p);
     
@@ -1683,14 +1721,11 @@ Stmt* parse_for(Parser* p) {
     if (p->failed != 0) { return 0; }
 
     
-    u64 ci = 0;
-    while (ci < nbody) {
-        if (for_body_has_continue(body[ci]) != 0) {
-            p_error(p, "'continue' inside 'for' is not supported yet; please restructure or use 'while'", p_peek(p));
-            return 0;
-        }
-        ci = ci + 1;
-    }
+
+
+
+
+    for_rewrite_continue(p->a, body, nbody, step);
 
     
     u64 nwhile = nbody;
@@ -3478,6 +3513,24 @@ void emit_stmt(VecU8* c, Ctx* ctx, Stmt* s) {
                 }
             }
         }
+        Stmt::ForContinue(step) => {
+            
+
+
+
+
+            if (step != 0) { emit_stmt(c, ctx, step); }
+            if (ctx->loop_depth > 0) {
+                u64 d = ctx->loop_depth - 1;
+                if (d < loop_max() && ctx->cont_n[d] < brk_max()) {
+                    emit_u8(c, op_jmp());
+                    u64 pos = c->len;
+                    emit_u32(c, 0);
+                    ctx->cont_sites[d * brk_max() + ctx->cont_n[d]] = pos;
+                    ctx->cont_n[d] = ctx->cont_n[d] + 1;
+                }
+            }
+        }
         _ => { }
     }
 }
@@ -4856,6 +4909,15 @@ void emit_c_stmt(CEmitCtx* cx, Out* o, Stmt* s, u64 ind) {
         }
         Stmt::BreakStmt => { out_str(o, "break;\n"); }
         Stmt::ContinueStmt => { out_str(o, "continue;\n"); }
+        Stmt::ForContinue(step) => {
+            
+
+
+            if (step != 0) { emit_c_stmt(cx, o, step, ind); }
+            u64 k = 0;
+            while (k < ind) { out_str(o, "    "); k = k + 1; }
+            out_str(o, "continue;\n");
+        }
         Stmt::DerefAssign(target, value) => {
             
 

@@ -604,6 +604,34 @@ u8 for_body_has_continue(ast::Stmt* s) {
     }
 }
 
+/* Rewrite `continue` statements that bind to an enclosing `for` into
+ * ForContinue(step), so the backends run the step before re-testing the
+ * condition. Recurses through NON-loop statements (if/block) exactly like
+ * for_body_has_continue: a `continue` inside a nested `while` belongs to that
+ * while, so we must not descend into loops. Mutates the body arrays in place. */
+void for_rewrite_continue(mem::Arena* a, ast::Stmt** body, u64 n, ast::Stmt* step) {
+    u64 i = 0;
+    while (i < n) {
+        ast::Stmt* s = body[i];
+        if (s != 0) {
+            match (*s) {
+                ast::Stmt::ContinueStmt => {
+                    body[i] = ast::new_for_continue(a, step);
+                }
+                ast::Stmt::IfStmt(_, tb, ntb, eb, neb) => {
+                    for_rewrite_continue(a, tb, ntb, step);
+                    for_rewrite_continue(a, eb, neb, step);
+                }
+                ast::Stmt::BlockStmt(b, nn) => {
+                    for_rewrite_continue(a, b, nn, step);
+                }
+                _ => { }
+            }
+        }
+        i = i + 1;
+    }
+}
+
 /* Parse the for-loop's step clause (the third, `)`-terminated part): an
  * assignment (`i = i + 1`) or a bare expression, with NO trailing ';' -- the
  * closing ')' ends it. Reuses the assignment/expression shapes from parse_stmt
@@ -671,15 +699,12 @@ ast::Stmt* parse_for(Parser* p) {
     ast::Stmt** body = parse_block(p, &nbody);
     if (p->failed != 0) { return 0; }
 
-    /* Reject 'continue' in the for body (would skip the step after desugaring). */
-    u64 ci = 0;
-    while (ci < nbody) {
-        if (for_body_has_continue(body[ci]) != 0) {
-            p_error(p, "'continue' inside 'for' is not supported yet; please restructure or use 'while'", p_peek(p));
-            return 0;
-        }
-        ci = ci + 1;
-    }
+    /* Rewrite `continue` in the for body into ForContinue(step) so it runs the
+     * step before re-testing the condition (a plain continue in the desugared
+     * while would skip the step). Supports continue at the top level and
+     * nested inside if/block, but not inside a nested loop (that continue
+     * belongs to the inner loop and is left untouched). */
+    for_rewrite_continue(p->a, body, nbody, step);
 
     /* Build the while body = [body..., step?] */
     u64 nwhile = nbody;
