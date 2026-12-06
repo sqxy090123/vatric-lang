@@ -318,3 +318,32 @@ future interactions.
     复制模拟 fresh clone。④核实澄清:审计说"src/main.c 不支持生成 C 源故自举不可复现"不成立——Stage 1 用
     build/vatricc 的原生编译(默认模式)把 main.vatr 编成 MOTHER,C 源生成是 MOTHER(Stage 3)干的;真问题只是
     脚本没自动构建种子。
+  - 【Batch 17 阶段三:全局名冲突(方案A 命名空间隔离)+ fn 拦截】修审计第 2 条 + 顺手修 fn 静默失败。
+    【名冲突重构】用户拍板方案A(按 struct/enum 名限定,非方案B TypeID)。codegen.vatr:字段表加并行
+    field_owners[](存 sname)、变体表加 variant_owners[](存 ename);field_offset/field_type 改 (ctx,base_ty,fname)、
+    variant_tag/ctx_variant_tag 改 (ctx,ename,vname);新增 owner_matches(归一化 base_ty:剥尾部*/数组[..;N] 后
+    长度比较) + expr_type(表达式类型推断:Var=ctx_type_of,Member=递归 field_type,EnumConstruct=ename,Index/Deref
+    =透传);7 处调用点(Member load/lvalue、MemberAssign、stride_of_expr、EnumConstruct、MatchStmt×2)传
+    expr_type(base) 或 ename。register_struct 顺带修了 grow 漏 field_types 的 latent bug。
+    【关键坑1:sctx→ctx 拷贝漏 owner】字段/变体表在 compile_program 的 sctx 上注册,再拷贝到 ctx。拷贝块漏了
+    field_owners/variant_owners → codegen 用 ctx.field_owners 全 NULL → owner_matches 撞 NULL 防护返 0 →
+    所有字段 offset 返 0(互相覆盖)→ struct 字段读写全错。修复:拷贝块补两行。教训:改共享表结构,务必检查
+    sctx→ctx 的指针拷贝块是否同步。
+    【关键坑2:var 无类型回退】selfhost_struct 的 `var p = malloc(16); p->x=3` — var 无显式类型,expr_type(p)=""
+    → owner 不匹配 → x/y 都返 offset 0 → p->x 被 p->y 覆盖 → 返 8 非 7。修复:field_offset/field_type 加
+    known 判定(base_ty 非空才要求 owner 匹配;base_ty 空则回退按名查表=旧行为)。教训:命名空间化不能破坏
+    无类型 var idiom,未知类型须回退按名。
+    【关键坑3:cemit 段错误】cemit 的 match 降级也命名空间化(menam=cectx_match_ename(expr))。复杂表达式
+    scrutinee(非 Var/EnumConstruct)→ menam=0 → cectx_tag(cx,0,vname) 里 streq_eq(ed->name,0) 解引用 null →
+    段错误(且诡异依赖 stderr 重定向:2>/dev/null 崩、管道不崩,因内存布局)。修复:menam!=0 走命名空间
+    (cectx_tag/cectx_find_variant_in),menam==0 回退旧 cectx_variant_tag/cectx_find_variant。教训:cemit 新增
+    cectx_find_variant_in/cectx_match_ename;streq_eq 不容 null。
+    【C 侧 enum 前缀】双 enum 同名变体在 C 后端冲突(C enumerator 全局命名空间)。emit_c_enum 给 payload-less
+    enum 变体加前缀 Enum_Variant(E1_Add);EnumConstruct 表达式同步加前缀。match case 用整数 tag 不受影响。
+    验收:双 struct(A/B 同名字段反序)VM/C 均 50;双 enum(E1/E2 同名 Add)VM/C 均 21;自举 INTACT;ctest 5/5。
+    【fn main()->i64 拦截】用户程序用 fn f()->T 语法会静默生成坏字节码(fn 被 parse_cfunc 当返回类型,-> 被容忍)。
+    修复:parse_func_tail 在 `)` 后加 ARROW 检查,p_error("must use C-style syntax")。但顶层恢复循环(1305)每轮
+    p->failed=0 吞掉错误 → 加粘性 had_error 标志(p_error 不设,仅 fn 检查显式设 had_error=1;恢复循环只清
+    failed 不清 had_error),main.vatr 检查 `failed!=0 || had_error!=0`。教训:had_error 不能由所有 p_error 设
+    (否则 rand_struct_enum 的 public/pf_sum 的 parallel_for 等可恢复错误变致命),只能由需硬拒的特定语法设。
+    验收:fn 程序报错 exit=1 不生成 .vbc;rand_struct_enum/pf_sum 仍正常编译。

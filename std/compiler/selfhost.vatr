@@ -1104,6 +1104,9 @@ struct Parser {
     byte* err;       
     u64 err_line;    
     byte* err_found; 
+    i64 had_error;   
+
+
 }
 
 Parser* parser_new(Arena* a, VecToken* toks) {
@@ -1112,6 +1115,7 @@ Parser* parser_new(Arena* a, VecToken* toks) {
     p->pos = 0;
     p->a = a;
     p->failed = 0;
+    p->had_error = 0;
     p->err = "";
     p->err_line = 0;
     p->err_found = "";
@@ -2162,6 +2166,18 @@ FuncDecl* parse_func_tail(Parser* p, byte* name, byte* ret) {
         }
     }
     p_expect(p, TokenKind::RPAREN, "expected ')' after parameters");
+    
+
+
+
+    if (p_check(p, TokenKind::ARROW) != 0) {
+        
+
+
+        p->had_error = 1;
+        p_error(p, "Vatric user programs must use C-style syntax: 'i64 main()' not 'fn main() -> i64'", p_peek(p));
+        return 0;
+    }
     p_expect(p, TokenKind::LBRACE, "expected '{' to open function body");
     if (p->failed != 0) { return 0; }
 
@@ -2361,6 +2377,8 @@ Program* parse_program(Parser* p) {
     while (p_check(p, TokenKind::EOF) == 0) {
         u64 pos_before = p->pos;
         
+
+
 
 
 
@@ -2677,6 +2695,8 @@ struct Ctx {
     
 
 
+
+    byte** field_owners;  
     byte** field_names;
     u64* field_offsets;
     byte** field_types;   
@@ -2690,6 +2710,8 @@ struct Ctx {
     
 
 
+
+    byte** variant_owners;  
     byte** variant_names;
     u64* variant_tags;
     u64 nvariants;
@@ -2773,6 +2795,7 @@ void ctx_init(Ctx* ctx) {
     ctx->brk_n = malloc(loop_max() * 8);
     ctx->cont_sites = malloc(loop_max() * brk_max() * 8);
     ctx->cont_n = malloc(loop_max() * 8);
+    ctx->field_owners = malloc(field_off_cap0() * 8);
     ctx->field_names = malloc(field_off_cap0() * 8);
     ctx->field_offsets = malloc(field_off_cap0() * 8);
     ctx->field_types = malloc(field_off_cap0() * 8);
@@ -2782,6 +2805,7 @@ void ctx_init(Ctx* ctx) {
     ctx->ssizes = malloc(field_off_cap0() * 8);
     ctx->nsizes = 0;
     ctx->s_cap = field_off_cap0();
+    ctx->variant_owners = malloc(field_off_cap0() * 8);
     ctx->variant_names = malloc(field_off_cap0() * 8);
     ctx->variant_tags = malloc(field_off_cap0() * 8);
     ctx->nvariants = 0;
@@ -3024,26 +3048,36 @@ u64 func_lookup(Ctx* ctx, byte* name) {
 
 
 
+
 void register_struct(Ctx* ctx, byte* sname, FieldDef* fields, u64 nfields) {
     u64 i = 0;
     u64 off = 0;
     while (i < nfields) {
         if (ctx->nfield_offsets == ctx->field_off_cap) {
             u64 nc = ctx->field_off_cap * 2;
+            byte** no_ = malloc(nc * 8);
             byte** nn = malloc(nc * 8);
             u64* no = malloc(nc * 8);
+            byte** nt = malloc(nc * 8);
             u64 j = 0;
             while (j < ctx->nfield_offsets) {
+                no_[j] = ctx->field_owners[j];
                 nn[j] = ctx->field_names[j];
                 no[j] = ctx->field_offsets[j];
+                nt[j] = ctx->field_types[j];
                 j = j + 1;
             }
+            free(ctx->field_owners);
             free(ctx->field_names);
             free(ctx->field_offsets);
+            free(ctx->field_types);
+            ctx->field_owners = no_;
             ctx->field_names = nn;
             ctx->field_offsets = no;
+            ctx->field_types = nt;
             ctx->field_off_cap = nc;
         }
+        ctx->field_owners[ctx->nfield_offsets] = sname;
         ctx->field_names[ctx->nfield_offsets] = fields[i].name;
         ctx->field_offsets[ctx->nfield_offsets] = off;
         ctx->field_types[ctx->nfield_offsets] = fields[i].ty;
@@ -3054,11 +3088,53 @@ void register_struct(Ctx* ctx, byte* sname, FieldDef* fields, u64 nfields) {
 }
 
 
-byte* field_type(Ctx* ctx, byte* name) {
+
+
+
+
+u8 owner_matches(byte* stored, byte* ty) {
+    if (stored == 0 || ty == 0) { return 0; }
+    u64 sn = 0;
+    while (stored[sn] != 0) { sn = sn + 1; }
+    u64 tn = 0;
+    while (ty[tn] != 0) { tn = tn + 1; }
+    u64 s = 0;
+    u64 e = tn;
+    if (tn > 0 && ty[0] == '[') {
+        
+        s = 1;
+        e = s;
+        while (e < tn && ty[e] != ';') { e = e + 1; }
+    } else {
+        
+        if (e > 0 && ty[e - 1] == '*') { e = e - 1; }
+    }
+    u64 len = e - s;
+    if (sn != len) { return 0; }
+    u64 k = 0;
+    while (k < len) {
+        if (stored[k] != ty[s + k]) { return 0; }
+        k = k + 1;
+    }
+    return 1;
+}
+
+
+
+
+
+
+byte* field_type(Ctx* ctx, byte* base_ty, byte* fname) {
     u64 i = 0;
+    u8 known = 0;
+    if (base_ty != 0) {
+        if (base_ty[0] != 0) { known = 1; }
+    }
     while (i < ctx->nfield_offsets) {
-        if (streq(ctx->field_names[i], name) != 0) {
-            return ctx->field_types[i];
+        if (streq(ctx->field_names[i], fname) != 0) {
+            if (known == 0 || owner_matches(ctx->field_owners[i], base_ty) != 0) {
+                return ctx->field_types[i];
+            }
         }
         i = i + 1;
     }
@@ -3067,11 +3143,19 @@ byte* field_type(Ctx* ctx, byte* name) {
 
 
 
-u64 field_offset(Ctx* ctx, byte* name) {
+
+
+u64 field_offset(Ctx* ctx, byte* base_ty, byte* fname) {
     u64 i = 0;
+    u8 known = 0;
+    if (base_ty != 0) {
+        if (base_ty[0] != 0) { known = 1; }
+    }
     while (i < ctx->nfield_offsets) {
-        if (streq(ctx->field_names[i], name) != 0) {
-            return ctx->field_offsets[i];
+        if (streq(ctx->field_names[i], fname) != 0) {
+            if (known == 0 || owner_matches(ctx->field_owners[i], base_ty) != 0) {
+                return ctx->field_offsets[i];
+            }
         }
         i = i + 1;
     }
@@ -3081,51 +3165,68 @@ u64 field_offset(Ctx* ctx, byte* name) {
 
 
 
-void register_enum_variant(Ctx* ctx, byte* variant_name, u64 tag) {
+
+void register_enum_variant(Ctx* ctx, byte* ename, byte* variant_name, u64 tag) {
     if (ctx->nvariants == ctx->variant_cap) {
         u64 nc = ctx->variant_cap * 2;
-        byte** nn = malloc(nc * 8);
-        u64* nt = malloc(nc * 8);
-        u64 j = 0;
-        while (j < ctx->nvariants) {
-            nn[j] = ctx->variant_names[j];
-            nt[j] = ctx->variant_tags[j];
-            j = j + 1;
-        }
-        free(ctx->variant_names);
-        free(ctx->variant_tags);
-        ctx->variant_names = nn;
-        ctx->variant_tags = nt;
-        ctx->variant_cap = nc;
-    }
-    ctx->variant_names[ctx->nvariants] = variant_name;
-    ctx->variant_tags[ctx->nvariants] = tag;
-    ctx->nvariants = ctx->nvariants + 1;
-}
-
-
-
-void register_enum_variant_full(Ctx* ctx, byte* variant_name, u64 tag, u64 np) {
-    if (ctx->nvariants == ctx->variant_cap) {
-        u64 nc = ctx->variant_cap * 2;
+        byte** no = malloc(nc * 8);
         byte** nn = malloc(nc * 8);
         u64* nt = malloc(nc * 8);
         u64* nnp = malloc(nc * 8);
         u64 j = 0;
         while (j < ctx->nvariants) {
+            no[j] = ctx->variant_owners[j];
             nn[j] = ctx->variant_names[j];
             nt[j] = ctx->variant_tags[j];
             nnp[j] = ctx->variant_np[j];
             j = j + 1;
         }
+        free(ctx->variant_owners);
         free(ctx->variant_names);
         free(ctx->variant_tags);
         free(ctx->variant_np);
+        ctx->variant_owners = no;
         ctx->variant_names = nn;
         ctx->variant_tags = nt;
         ctx->variant_np = nnp;
         ctx->variant_cap = nc;
     }
+    ctx->variant_owners[ctx->nvariants] = ename;
+    ctx->variant_names[ctx->nvariants] = variant_name;
+    ctx->variant_tags[ctx->nvariants] = tag;
+    ctx->variant_np[ctx->nvariants] = 0;
+    ctx->nvariants = ctx->nvariants + 1;
+}
+
+
+
+
+void register_enum_variant_full(Ctx* ctx, byte* ename, byte* variant_name, u64 tag, u64 np) {
+    if (ctx->nvariants == ctx->variant_cap) {
+        u64 nc = ctx->variant_cap * 2;
+        byte** no = malloc(nc * 8);
+        byte** nn = malloc(nc * 8);
+        u64* nt = malloc(nc * 8);
+        u64* nnp = malloc(nc * 8);
+        u64 j = 0;
+        while (j < ctx->nvariants) {
+            no[j] = ctx->variant_owners[j];
+            nn[j] = ctx->variant_names[j];
+            nt[j] = ctx->variant_tags[j];
+            nnp[j] = ctx->variant_np[j];
+            j = j + 1;
+        }
+        free(ctx->variant_owners);
+        free(ctx->variant_names);
+        free(ctx->variant_tags);
+        free(ctx->variant_np);
+        ctx->variant_owners = no;
+        ctx->variant_names = nn;
+        ctx->variant_tags = nt;
+        ctx->variant_np = nnp;
+        ctx->variant_cap = nc;
+    }
+    ctx->variant_owners[ctx->nvariants] = ename;
     ctx->variant_names[ctx->nvariants] = variant_name;
     ctx->variant_tags[ctx->nvariants] = tag;
     ctx->variant_np[ctx->nvariants] = np;
@@ -3159,15 +3260,19 @@ u8 ctx_is_payload_enum(Ctx* ctx, byte* tyname) {
 
 
 
-u64 variant_tag(Ctx* ctx, byte* name) {
+
+
+
+u64 variant_tag(Ctx* ctx, byte* ename, byte* vname) {
     u64 i = 0;
     while (i < ctx->nvariants) {
-        if (streq(ctx->variant_names[i], name) != 0) {
+        if (owner_matches(ctx->variant_owners[i], ename) != 0
+            && streq(ctx->variant_names[i], vname) != 0) {
             return ctx->variant_tags[i];
         }
         i = i + 1;
     }
-    return 0;
+    return 255;
 }
 
 
@@ -3292,13 +3397,8 @@ u64 ctx_global_index(Ctx* ctx, byte* name) {
 
 
 
-u64 ctx_variant_tag(Ctx* ctx, byte* name) {
-    u64 i = 0;
-    while (i < ctx->nvariants) {
-        if (streq(ctx->variant_names[i], name) != 0) { return ctx->variant_tags[i]; }
-        i = i + 1;
-    }
-    return 255;
+u64 ctx_variant_tag(Ctx* ctx, byte* ename, byte* vname) {
+    return variant_tag(ctx, ename, vname);
 }
 
 
@@ -3419,6 +3519,39 @@ u8 float_binop_opcode(BinOp op) {
 
 
 
+
+
+byte* expr_type(Ctx* ctx, Expr* e) {
+    if (e == 0) { return ""; }
+    match (*e) {
+        Expr::Var(name) => {
+            u64 slot = ctx_lookup(ctx, name);
+            return ctx_type_of(ctx, slot);
+        }
+        Expr::Member(b, field, is_dot) => {
+            return field_type(ctx, expr_type(ctx, b), field);
+        }
+        Expr::EnumConstruct(ename, vname, args, nargs) => {
+            return ename;
+        }
+        Expr::Index(base, idx) => {
+            
+
+            return expr_type(ctx, base);
+        }
+        Expr::Deref(inner) => {
+            
+
+            return expr_type(ctx, inner);
+        }
+        _ => { return ""; }
+    }
+}
+
+
+
+
+
 u64 stride_of_expr(Ctx* ctx, Expr* base) {
     if (base == 0) { return 8; }
     match (*base) {
@@ -3427,7 +3560,7 @@ u64 stride_of_expr(Ctx* ctx, Expr* base) {
             return elem_stride(ctx, ctx_type_of(ctx, slot));
         }
         Expr::Member(b, field, is_dot) => {
-            return elem_stride(ctx, field_type(ctx, field));
+            return elem_stride(ctx, field_type(ctx, expr_type(ctx, b), field));
         }
         _ => { return 8; }
     }
@@ -3497,7 +3630,7 @@ void emit_lvalue_addr(VecU8* c, Ctx* ctx, Expr* e) {
 
             emit_lvalue_addr(c, ctx, b);
             emit_u8(c, op_push_u64());
-            emit_u64(c, field_offset(ctx, field));
+            emit_u64(c, field_offset(ctx, expr_type(ctx, b), field));
             emit_u8(c, op_add());
         }
         Expr::Index(base, idx) => {
@@ -3658,7 +3791,7 @@ void emit_expr(VecU8* c, Ctx* ctx, Expr* e) {
                 emit_expr(c, ctx, base);
             }
             emit_u8(c, op_push_u64());
-            emit_u64(c, field_offset(ctx, field));
+            emit_u64(c, field_offset(ctx, expr_type(ctx, base), field));
             emit_u8(c, op_add());
             emit_u8(c, op_deref());
             emit_u8(c, ptr_size());
@@ -3732,7 +3865,7 @@ void emit_expr(VecU8* c, Ctx* ctx, Expr* e) {
 
 
 
-            u64 tag = variant_tag(ctx, vname);
+            u64 tag = variant_tag(ctx, ename, vname);
             u8 is_pe = ctx_is_payload_enum(ctx, ename);
             if (is_pe == 0) {
                 
@@ -3877,7 +4010,7 @@ void emit_stmt(VecU8* c, Ctx* ctx, Stmt* s) {
                 emit_expr(c, ctx, base);
             }
             emit_u8(c, op_push_u64());
-            emit_u64(c, field_offset(ctx, field));
+            emit_u64(c, field_offset(ctx, expr_type(ctx, base), field));
             emit_u8(c, op_add());
             emit_expr(c, ctx, value);
             emit_u8(c, op_storef());
@@ -4044,14 +4177,12 @@ void emit_stmt(VecU8* c, Ctx* ctx, Stmt* s) {
             }
         }
         Stmt::MatchStmt(expr, arms, nargs) => {
-            u8 is_pe = 0;
-            match (*expr) {
-                Expr::Var(name) => {
-                    u64 slot = ctx_lookup(ctx, name);
-                    if (slot != 255) { is_pe = ctx_is_payload_enum(ctx, ctx_type_of(ctx, slot)); }
-                }
-                _ => { }
-            }
+            
+
+
+
+            byte* menam = expr_type(ctx, expr);
+            u8 is_pe = ctx_is_payload_enum(ctx, menam);
             if (is_pe != 0) {
                 
 
@@ -4068,7 +4199,7 @@ void emit_stmt(VecU8* c, Ctx* ctx, Stmt* s) {
                 u64 ai = 0;
                 while (ai < nargs) {
                     MatchArm* arm = arms[ai];
-                    u64 tag = ctx_variant_tag(ctx, arm->variant_name);
+                    u64 tag = ctx_variant_tag(ctx, menam, arm->variant_name);
                     if (tag != 255) {
                         
 
@@ -4150,7 +4281,7 @@ void emit_stmt(VecU8* c, Ctx* ctx, Stmt* s) {
             u64 ai = 0;
             while (ai < nargs) {
                 MatchArm* arm = arms[ai];
-                u64 tag = ctx_variant_tag(ctx, arm->variant_name);
+                u64 tag = ctx_variant_tag(ctx, menam, arm->variant_name);
                 if (tag != 255) {
                     
                     emit_u8(c, op_dup());
@@ -4771,7 +4902,7 @@ i32 compile_program(Program* prog, VecU8* code, VecFunc* funcs, byte** err_msg) 
           u64 vi = 0;
           u8 has_payload = 0;
           while (vi < ed->nvariants) {
-              register_enum_variant_full(&sctx, ed->variants[vi].name, vi,
+              register_enum_variant_full(&sctx, ed->name, ed->variants[vi].name, vi,
                   ed->variants[vi].npayloads);
               if (ed->variants[vi].npayloads > 0) { has_payload = 1; }
               vi = vi + 1;
@@ -4820,6 +4951,7 @@ i32 compile_program(Program* prog, VecU8* code, VecFunc* funcs, byte** err_msg) 
         ctx_init(&ctx);
         ctx_set_ftable(&ctx, fnames, nf, nf);
         
+        ctx.field_owners = sctx.field_owners;
         ctx.field_names = sctx.field_names;
         ctx.field_offsets = sctx.field_offsets;
         ctx.field_types = sctx.field_types;
@@ -4830,6 +4962,7 @@ i32 compile_program(Program* prog, VecU8* code, VecFunc* funcs, byte** err_msg) 
         ctx.nsizes = sctx.nsizes;
         ctx.s_cap = sctx.s_cap;
         
+        ctx.variant_owners = sctx.variant_owners;
         ctx.variant_names = sctx.variant_names;
         ctx.variant_tags = sctx.variant_tags;
         ctx.nvariants = sctx.nvariants;
@@ -5235,6 +5368,38 @@ Variant* cectx_find_variant(CEmitCtx* cx, byte* variant_name) {
 }
 
 
+
+Variant* cectx_find_variant_in(CEmitCtx* cx, byte* ename, byte* vname) {
+    u64 i = 0;
+    while (i < cx->nenums) {
+        EnumDef* ed = cx->enums[i];
+        if (streq_eq(ed->name, ename) != 0) {
+            u64 v = 0;
+            while (v < ed->nvariants) {
+                if (streq_eq(ed->variants[v].name, vname) != 0) {
+                    return &ed->variants[v];
+                }
+                v = v + 1;
+            }
+            return 0;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+
+
+
+byte* cectx_match_ename(CEmitCtx* cx, Expr* e) {
+    match (*e) {
+        Expr::Var(name) => { return cectx_var_type(cx, name); }
+        Expr::EnumConstruct(ename, vname, args, nargs) => { return ename; }
+        _ => { return 0; }
+    }
+}
+
+
 u64 cectx_variant_tag(CEmitCtx* cx, byte* variant_name) {
     u64 i = 0;
     while (i < cx->nenums) {
@@ -5443,6 +5608,11 @@ void emit_c_expr(CEmitCtx* cx, Out* o, Expr* e) {
             
 
             if (cectx_is_simple(cx, ename) != 0) {
+                
+
+
+                out_str(o, ename);
+                out_str(o, "_");
                 out_str(o, vname);
             } else {
             u64 tag = cectx_tag(cx, ename, vname);
@@ -5718,11 +5888,28 @@ void emit_c_stmt(CEmitCtx* cx, Out* o, Stmt* s, u64 ind) {
 
 
             emit_c_match_head(cx, o, expr);
+            
+
+
+            byte* menam = cectx_match_ename(cx, expr);
             u64 a = 0;
             while (a < nargs) {
                 MatchArm* arm = arms[a];
-                u64 tag = cectx_variant_tag(cx, arm->variant_name);
-                Variant* vr = cectx_find_variant(cx, arm->variant_name);
+                
+
+
+
+
+
+                u64 tag;
+                Variant* vr;
+                if (menam != 0) {
+                    tag = cectx_tag(cx, menam, arm->variant_name);
+                    vr = cectx_find_variant_in(cx, menam, arm->variant_name);
+                } else {
+                    tag = cectx_variant_tag(cx, arm->variant_name);
+                    vr = cectx_find_variant(cx, arm->variant_name);
+                }
                 
 
 
@@ -5961,10 +6148,16 @@ void emit_c_enum(CEmitCtx* cx, Out* o, EnumDef* ed) {
         v = v + 1;
     }
     if (has_payload == 0) {
+        
+
+
+
         out_str(o, "typedef enum {\n");
         v = 0;
         while (v < ed->nvariants) {
             out_str(o, "    ");
+            out_str(o, ed->name);
+            out_str(o, "_");
             out_str(o, ed->variants[v].name);
             if (v + 1 < ed->nvariants) { out_str(o, ","); }
             out_str(o, "\n");
@@ -6183,7 +6376,7 @@ i32 main() {
     
 
 
-    if (parser->failed != 0) {
+    if (parser->failed != 0 || parser->had_error != 0) {
         __vatr_print("vatc: parse error: ");
         __vatr_print(parser->err);
         __vatr_print(" (near '");

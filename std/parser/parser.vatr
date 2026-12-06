@@ -30,6 +30,9 @@ struct Parser {
     byte* err;       /* human-readable message (points at a literal) */
     u64 err_line;    /* 1-based line of the offending token */
     byte* err_found; /* lexeme of the offending token */
+    i64 had_error;   /* STICKY: 1 if ANY syntax error was ever recorded. Unlike
+                      * `failed`, the top-level recovery loop never clears it, so
+                      * a recovered declaration still fails the whole compile. */
 }
 
 Parser* parser_new(mem::Arena* a, lx::VecToken* toks) {
@@ -38,6 +41,7 @@ Parser* parser_new(mem::Arena* a, lx::VecToken* toks) {
     p->pos = 0;
     p->a = a;
     p->failed = 0;
+    p->had_error = 0;
     p->err = "";
     p->err_line = 0;
     p->err_found = "";
@@ -1088,6 +1092,18 @@ ast::FuncDecl* parse_func_tail(Parser* p, byte* name, byte* ret) {
         }
     }
     p_expect(p, lx::TokenKind::RPAREN, "expected ')' after parameters");
+    /* Rust-style `fn main() -> i64` is not Vatric: user programs use C-style
+     * `i64 main()`. The arrow used to be silently tolerated here and produced
+     * bad bytecode; reject it explicitly. (`->` never appears in a legit Vatric
+     * function signature -- neither C-style nor `func` uses one.) */
+    if (p_check(p, lx::TokenKind::ARROW) != 0) {
+        /* This specific syntax is a hard reject (not a recoverable decl): set
+         * had_error so the driver aborts even though the top-level recovery
+         * loop clears `failed`. */
+        p->had_error = 1;
+        p_error(p, "Vatric user programs must use C-style syntax: 'i64 main()' not 'fn main() -> i64'", p_peek(p));
+        return 0;
+    }
     p_expect(p, lx::TokenKind::LBRACE, "expected '{' to open function body");
     if (p->failed != 0) { return 0; }
 
@@ -1289,7 +1305,9 @@ ast::Program* parse_program(Parser* p) {
         /* Reset the recoverable-error flag each iteration: p_synchronize
          * recovers a single bad declaration, but p->failed stayed set and made
          * every subsequent parse_cfunc early-return (dropping all following
-         * top-level functions). Resetting here keeps a recovered error local. */
+         * top-level functions). Resetting here keeps a recovered error local.
+         * `had_error` is deliberately NOT cleared -- it is sticky, so any
+         * recovered error still fails the whole compile (main.vatr checks it). */
         p->failed = 0;
         if (p_kw(p, "struct") != 0) {
             ast::StructDef* sd = parse_struct(p);

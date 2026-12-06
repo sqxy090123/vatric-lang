@@ -206,9 +206,11 @@ struct Ctx {
     u64* cont_sites;   /* [LOOP_MAX * BRK_MAX] */
     u64* cont_n;       /* [LOOP_MAX] */
     u64 loop_depth;
-    /* struct field-offset table -- shared across the program; maps a field
-     * name to its byte offset (built once by compile_program from the struct
-     * defs). Field names are assumed unique across structs in this subset. */
+    /* struct field-offset table -- shared across the program; each entry is
+     * namespaced by its owning struct (field_owners[i] = struct name,
+     * field_names[i] = field name) so two structs may reuse a field name
+     * without colliding. Built once by compile_program from the struct defs. */
+    byte** field_owners;  /* owning struct name per field (namespace key) */
     byte** field_names;
     u64* field_offsets;
     byte** field_types;   /* declared type string per field (for strides) */
@@ -219,9 +221,11 @@ struct Ctx {
     u64* ssizes;
     u64 nsizes;
     u64 s_cap;
-    /* enum variant table -- variant name -> its declaration-order tag. Flat
-     * table (variant names assumed unique across enums, like field names), built
-     * once by compile_program so EnumConstruct can emit the tag value. */
+    /* enum variant table -- each entry is namespaced by its owning enum
+     * (variant_owners[i] = enum name, variant_names[i] = variant name) so two
+     * enums may reuse a variant name without tag collisions. Built once by
+     * compile_program so EnumConstruct can emit the tag value. */
+    byte** variant_owners;  /* owning enum name per variant (namespace key) */
     byte** variant_names;
     u64* variant_tags;
     u64 nvariants;
@@ -305,6 +309,7 @@ void ctx_init(Ctx* ctx) {
     ctx->brk_n = malloc(loop_max() * 8);
     ctx->cont_sites = malloc(loop_max() * brk_max() * 8);
     ctx->cont_n = malloc(loop_max() * 8);
+    ctx->field_owners = malloc(field_off_cap0() * 8);
     ctx->field_names = malloc(field_off_cap0() * 8);
     ctx->field_offsets = malloc(field_off_cap0() * 8);
     ctx->field_types = malloc(field_off_cap0() * 8);
@@ -314,6 +319,7 @@ void ctx_init(Ctx* ctx) {
     ctx->ssizes = malloc(field_off_cap0() * 8);
     ctx->nsizes = 0;
     ctx->s_cap = field_off_cap0();
+    ctx->variant_owners = malloc(field_off_cap0() * 8);
     ctx->variant_names = malloc(field_off_cap0() * 8);
     ctx->variant_tags = malloc(field_off_cap0() * 8);
     ctx->nvariants = 0;
@@ -553,29 +559,39 @@ u64 func_lookup(Ctx* ctx, byte* name) {
     return 0xFFFFFFFFFFFFFFFF;
 }
 
-/* Register a struct's fields in the shared offset table. Field i of a struct
- * lives at byte offset i * ptr_size() (all fields are 8 bytes in this subset).
- * Field names are assumed unique across structs. */
+/* Register a struct's fields in the shared offset table. Each entry is
+ * namespaced by its owning struct (sname), so two structs may reuse a field
+ * name without colliding. Field i of a struct lives at byte offset i*8 (all
+ * fields occupy at least one 8-byte slot in this subset). */
 void register_struct(Ctx* ctx, byte* sname, ast::FieldDef* fields, u64 nfields) {
     u64 i = 0;
     u64 off = 0;
     while (i < nfields) {
         if (ctx->nfield_offsets == ctx->field_off_cap) {
             u64 nc = ctx->field_off_cap * 2;
+            byte** no_ = malloc(nc * 8);
             byte** nn = malloc(nc * 8);
             u64* no = malloc(nc * 8);
+            byte** nt = malloc(nc * 8);
             u64 j = 0;
             while (j < ctx->nfield_offsets) {
+                no_[j] = ctx->field_owners[j];
                 nn[j] = ctx->field_names[j];
                 no[j] = ctx->field_offsets[j];
+                nt[j] = ctx->field_types[j];
                 j = j + 1;
             }
+            free(ctx->field_owners);
             free(ctx->field_names);
             free(ctx->field_offsets);
+            free(ctx->field_types);
+            ctx->field_owners = no_;
             ctx->field_names = nn;
             ctx->field_offsets = no;
+            ctx->field_types = nt;
             ctx->field_off_cap = nc;
         }
+        ctx->field_owners[ctx->nfield_offsets] = sname;
         ctx->field_names[ctx->nfield_offsets] = fields[i].name;
         ctx->field_offsets[ctx->nfield_offsets] = off;
         ctx->field_types[ctx->nfield_offsets] = fields[i].ty;
@@ -585,79 +601,146 @@ void register_struct(Ctx* ctx, byte* sname, ast::FieldDef* fields, u64 nfields) 
     }
 }
 
-/* Declared type string of a field (unique field names across structs). */
-byte* field_type(Ctx* ctx, byte* name) {
+/* Does a stored owner name (`stored`, a bare struct/enum name) match a base
+ * TYPE expression `ty`? `ty` may be a value struct ("Point"), a pointer to one
+ * ("Point*", from `p->field`), or an array of one ("[Point; 3]", from
+ * `arr[i].field`). Normalize by stripping a trailing '*' or the array wrapper
+ * "[...; N]", then length-aware compare against `stored`. */
+u8 owner_matches(byte* stored, byte* ty) {
+    if (stored == 0 || ty == 0) { return 0; }
+    u64 sn = 0;
+    while (stored[sn] != 0) { sn = sn + 1; }
+    u64 tn = 0;
+    while (ty[tn] != 0) { tn = tn + 1; }
+    u64 s = 0;
+    u64 e = tn;
+    if (tn > 0 && ty[0] == '[') {
+        /* array "[Elem; N]": element name runs from 1 to the ';' */
+        s = 1;
+        e = s;
+        while (e < tn && ty[e] != ';') { e = e + 1; }
+    } else {
+        /* pointer "Elem*" or value "Elem": strip a trailing '*' */
+        if (e > 0 && ty[e - 1] == '*') { e = e - 1; }
+    }
+    u64 len = e - s;
+    if (sn != len) { return 0; }
+    u64 k = 0;
+    while (k < len) {
+        if (stored[k] != ty[s + k]) { return 0; }
+        k = k + 1;
+    }
+    return 1;
+}
+
+/* Declared type string of a field of struct `base_ty` (which may be a value,
+ * pointer, or array form; see owner_matches). When `base_ty` is unknown (empty,
+ * e.g. a `var p = malloc(..)` base) the owner cannot be resolved, so fall back
+ * to matching the field name alone -- preserving the untyped-`var` idiom.
+ * Returns "" if not found. */
+byte* field_type(Ctx* ctx, byte* base_ty, byte* fname) {
     u64 i = 0;
+    u8 known = 0;
+    if (base_ty != 0) {
+        if (base_ty[0] != 0) { known = 1; }
+    }
     while (i < ctx->nfield_offsets) {
-        if (lx::streq(ctx->field_names[i], name) != 0) {
-            return ctx->field_types[i];
+        if (lx::streq(ctx->field_names[i], fname) != 0) {
+            if (known == 0 || owner_matches(ctx->field_owners[i], base_ty) != 0) {
+                return ctx->field_types[i];
+            }
         }
         i = i + 1;
     }
     return "";
 }
 
-/* Byte offset of a field, or 0 if unknown (0 is a valid offset; unknown field
- * names are a programming error in this untyped subset). */
-u64 field_offset(Ctx* ctx, byte* name) {
+/* Byte offset of a field of struct `base_ty`, or 0 if unknown (0 is a valid
+ * offset; unknown fields are a programming error in this untyped subset). When
+ * `base_ty` is unknown (empty, e.g. a `var p = malloc(..)` base) the owner
+ * cannot be resolved, so fall back to matching the field name alone. */
+u64 field_offset(Ctx* ctx, byte* base_ty, byte* fname) {
     u64 i = 0;
+    u8 known = 0;
+    if (base_ty != 0) {
+        if (base_ty[0] != 0) { known = 1; }
+    }
     while (i < ctx->nfield_offsets) {
-        if (lx::streq(ctx->field_names[i], name) != 0) {
-            return ctx->field_offsets[i];
+        if (lx::streq(ctx->field_names[i], fname) != 0) {
+            if (known == 0 || owner_matches(ctx->field_owners[i], base_ty) != 0) {
+                return ctx->field_offsets[i];
+            }
         }
         i = i + 1;
     }
     return 0;
 }
 
-/* Register one enum variant with its declaration-order tag. Built once by
- * compile_program from the enum defs so EnumConstruct can emit the tag value
- * (the VM represents a payload-less enum value as its integer tag). */
-void register_enum_variant(Ctx* ctx, byte* variant_name, u64 tag) {
+/* Register one enum variant with its declaration-order tag, namespaced by its
+ * owning enum (ename) so two enums may reuse a variant name without colliding.
+ * Built once by compile_program from the enum defs so EnumConstruct can emit
+ * the tag value (the VM represents a payload-less enum value as its tag). */
+void register_enum_variant(Ctx* ctx, byte* ename, byte* variant_name, u64 tag) {
     if (ctx->nvariants == ctx->variant_cap) {
         u64 nc = ctx->variant_cap * 2;
-        byte** nn = malloc(nc * 8);
-        u64* nt = malloc(nc * 8);
-        u64 j = 0;
-        while (j < ctx->nvariants) {
-            nn[j] = ctx->variant_names[j];
-            nt[j] = ctx->variant_tags[j];
-            j = j + 1;
-        }
-        free(ctx->variant_names);
-        free(ctx->variant_tags);
-        ctx->variant_names = nn;
-        ctx->variant_tags = nt;
-        ctx->variant_cap = nc;
-    }
-    ctx->variant_names[ctx->nvariants] = variant_name;
-    ctx->variant_tags[ctx->nvariants] = tag;
-    ctx->nvariants = ctx->nvariants + 1;
-}
-
-/* Register a variant WITH its payload count, growing all parallel arrays
- * together. Used by compile_program so match can bind payloads. */
-void register_enum_variant_full(Ctx* ctx, byte* variant_name, u64 tag, u64 np) {
-    if (ctx->nvariants == ctx->variant_cap) {
-        u64 nc = ctx->variant_cap * 2;
+        byte** no = malloc(nc * 8);
         byte** nn = malloc(nc * 8);
         u64* nt = malloc(nc * 8);
         u64* nnp = malloc(nc * 8);
         u64 j = 0;
         while (j < ctx->nvariants) {
+            no[j] = ctx->variant_owners[j];
             nn[j] = ctx->variant_names[j];
             nt[j] = ctx->variant_tags[j];
             nnp[j] = ctx->variant_np[j];
             j = j + 1;
         }
+        free(ctx->variant_owners);
         free(ctx->variant_names);
         free(ctx->variant_tags);
         free(ctx->variant_np);
+        ctx->variant_owners = no;
         ctx->variant_names = nn;
         ctx->variant_tags = nt;
         ctx->variant_np = nnp;
         ctx->variant_cap = nc;
     }
+    ctx->variant_owners[ctx->nvariants] = ename;
+    ctx->variant_names[ctx->nvariants] = variant_name;
+    ctx->variant_tags[ctx->nvariants] = tag;
+    ctx->variant_np[ctx->nvariants] = 0;
+    ctx->nvariants = ctx->nvariants + 1;
+}
+
+/* Register a variant WITH its payload count, growing all parallel arrays
+ * together. Namespaced by the owning enum (ename). Used by compile_program so
+ * match can bind payloads. */
+void register_enum_variant_full(Ctx* ctx, byte* ename, byte* variant_name, u64 tag, u64 np) {
+    if (ctx->nvariants == ctx->variant_cap) {
+        u64 nc = ctx->variant_cap * 2;
+        byte** no = malloc(nc * 8);
+        byte** nn = malloc(nc * 8);
+        u64* nt = malloc(nc * 8);
+        u64* nnp = malloc(nc * 8);
+        u64 j = 0;
+        while (j < ctx->nvariants) {
+            no[j] = ctx->variant_owners[j];
+            nn[j] = ctx->variant_names[j];
+            nt[j] = ctx->variant_tags[j];
+            nnp[j] = ctx->variant_np[j];
+            j = j + 1;
+        }
+        free(ctx->variant_owners);
+        free(ctx->variant_names);
+        free(ctx->variant_tags);
+        free(ctx->variant_np);
+        ctx->variant_owners = no;
+        ctx->variant_names = nn;
+        ctx->variant_tags = nt;
+        ctx->variant_np = nnp;
+        ctx->variant_cap = nc;
+    }
+    ctx->variant_owners[ctx->nvariants] = ename;
     ctx->variant_names[ctx->nvariants] = variant_name;
     ctx->variant_tags[ctx->nvariants] = tag;
     ctx->variant_np[ctx->nvariants] = np;
@@ -691,15 +774,19 @@ u8 ctx_is_payload_enum(Ctx* ctx, byte* tyname) {
 
 /* Tag of a variant by name (0 if not found; variant names are assumed unique
  * across enums in this subset, matching the cemit side's assumption). */
-u64 variant_tag(Ctx* ctx, byte* name) {
+/* Tag of variant `vname` of enum `ename` (namespaced lookup; 255 if not found).
+ * 255 is the "invalid tag" sentinel (a valid program never constructs a
+ * nonexistent variant). */
+u64 variant_tag(Ctx* ctx, byte* ename, byte* vname) {
     u64 i = 0;
     while (i < ctx->nvariants) {
-        if (lx::streq(ctx->variant_names[i], name) != 0) {
+        if (owner_matches(ctx->variant_owners[i], ename) != 0
+            && lx::streq(ctx->variant_names[i], vname) != 0) {
             return ctx->variant_tags[i];
         }
         i = i + 1;
     }
-    return 0;
+    return 255;
 }
 
 /* Is `e` an f64-typed expression? Used for strict typing: a Binary op with one
@@ -824,13 +911,8 @@ u64 ctx_global_index(Ctx* ctx, byte* name) {
 /* Tag of a named enum variant, or 255 if not found (a wildcard `_` matches no
  * named variant). Mirrors cemit's cectx_variant_tag; the tag is the variant's
  * declaration-order index. */
-u64 ctx_variant_tag(Ctx* ctx, byte* name) {
-    u64 i = 0;
-    while (i < ctx->nvariants) {
-        if (lx::streq(ctx->variant_names[i], name) != 0) { return ctx->variant_tags[i]; }
-        i = i + 1;
-    }
-    return 255;
+u64 ctx_variant_tag(Ctx* ctx, byte* ename, byte* vname) {
+    return variant_tag(ctx, ename, vname);
 }
 
 /* Register a global (name + initializer) in the shared global table. */
@@ -947,6 +1029,39 @@ u8 float_binop_opcode(ast::BinOp op) {
     return 0;
 }
 
+/* Declared type string of an expression, used to namespace field/variant
+ * lookups (a Member's base must resolve to its struct name). Handles the forms
+ * that can be a struct/enum: Var (its declared type), Member (recursive: the
+ * field's declared type), EnumConstruct (the enum name), Index (the element
+ * type = the base's type; field_offset/field_type normalize pointer/array
+ * forms), Deref (the pointee). Unknown forms return "". */
+byte* expr_type(Ctx* ctx, ast::Expr* e) {
+    if (e == 0) { return ""; }
+    match (*e) {
+        ast::Expr::Var(name) => {
+            u64 slot = ctx_lookup(ctx, name);
+            return ctx_type_of(ctx, slot);
+        }
+        ast::Expr::Member(b, field, is_dot) => {
+            return field_type(ctx, expr_type(ctx, b), field);
+        }
+        ast::Expr::EnumConstruct(ename, vname, args, nargs) => {
+            return ename;
+        }
+        ast::Expr::Index(base, idx) => {
+            /* arr[i] of "Elem*" / "[Elem; N]" -> element type = base's type;
+             * the pointer/array wrapper is normalized by owner_matches. */
+            return expr_type(ctx, base);
+        }
+        ast::Expr::Deref(inner) => {
+            /* *p where p is "Struct*" -> the pointee; owner_matches strips the
+             * '*' so returning the pointer type is fine. */
+            return expr_type(ctx, inner);
+        }
+        _ => { return ""; }
+    }
+}
+
 /* Element stride (bytes) for indexing into expression `base`: sizeof(*base).
  * Handles the two base forms memory.vatr uses -- a bare pointer Var and a
  * member access (a->blocks / cur->data) -- by resolving the base's declared
@@ -959,7 +1074,7 @@ u64 stride_of_expr(Ctx* ctx, ast::Expr* base) {
             return elem_stride(ctx, ctx_type_of(ctx, slot));
         }
         ast::Expr::Member(b, field, is_dot) => {
-            return elem_stride(ctx, field_type(ctx, field));
+            return elem_stride(ctx, field_type(ctx, expr_type(ctx, b), field));
         }
         _ => { return 8; }
     }
@@ -1029,7 +1144,7 @@ void emit_lvalue_addr(VecU8* c, Ctx* ctx, ast::Expr* e) {
              * address of the nested member propagates to the outer level. */
             emit_lvalue_addr(c, ctx, b);
             emit_u8(c, op_push_u64());
-            emit_u64(c, field_offset(ctx, field));
+            emit_u64(c, field_offset(ctx, expr_type(ctx, b), field));
             emit_u8(c, op_add());
         }
         ast::Expr::Index(base, idx) => {
@@ -1190,7 +1305,7 @@ void emit_expr(VecU8* c, Ctx* ctx, ast::Expr* e) {
                 emit_expr(c, ctx, base);
             }
             emit_u8(c, op_push_u64());
-            emit_u64(c, field_offset(ctx, field));
+            emit_u64(c, field_offset(ctx, expr_type(ctx, base), field));
             emit_u8(c, op_add());
             emit_u8(c, op_deref());
             emit_u8(c, ptr_size());
@@ -1264,7 +1379,7 @@ void emit_expr(VecU8* c, Ctx* ctx, ast::Expr* e) {
              * 8+i*8, and push the block POINTER as the value. The block is
              * registered by the malloc native, so field stores pass bounds
              * checks. */
-            u64 tag = variant_tag(ctx, vname);
+            u64 tag = variant_tag(ctx, ename, vname);
             u8 is_pe = ctx_is_payload_enum(ctx, ename);
             if (is_pe == 0) {
                 /* payload-less enum: the value IS its integer tag. */
@@ -1409,7 +1524,7 @@ void emit_stmt(VecU8* c, Ctx* ctx, ast::Stmt* s) {
                 emit_expr(c, ctx, base);
             }
             emit_u8(c, op_push_u64());
-            emit_u64(c, field_offset(ctx, field));
+            emit_u64(c, field_offset(ctx, expr_type(ctx, base), field));
             emit_u8(c, op_add());
             emit_expr(c, ctx, value);
             emit_u8(c, op_storef());
@@ -1576,14 +1691,12 @@ void emit_stmt(VecU8* c, Ctx* ctx, ast::Stmt* s) {
             }
         }
         ast::Stmt::MatchStmt(expr, arms, nargs) => {
-            u8 is_pe = 0;
-            match (*expr) {
-                ast::Expr::Var(name) => {
-                    u64 slot = ctx_lookup(ctx, name);
-                    if (slot != 255) { is_pe = ctx_is_payload_enum(ctx, ctx_type_of(ctx, slot)); }
-                }
-                _ => { }
-            }
+            /* The scrutinee's enum name namespaces the per-arm variant_tag
+             * lookups (two enums may reuse a variant name). expr_type resolves
+             * the scrutinee's declared enum type; is_pe distinguishes the
+             * heap-block representation from bare-tag values. */
+            byte* menam = expr_type(ctx, expr);
+            u8 is_pe = ctx_is_payload_enum(ctx, menam);
             if (is_pe != 0) {
                 /* PAYLOAD enum: the value is a heap-block pointer
                  * ([tag, payload0, ...]). Evaluate the scrutinee into a temp
@@ -1600,7 +1713,7 @@ void emit_stmt(VecU8* c, Ctx* ctx, ast::Stmt* s) {
                 u64 ai = 0;
                 while (ai < nargs) {
                     ast::MatchArm* arm = arms[ai];
-                    u64 tag = ctx_variant_tag(ctx, arm->variant_name);
+                    u64 tag = ctx_variant_tag(ctx, menam, arm->variant_name);
                     if (tag != 255) {
                         /* load tag = [tmp] (block offset 0, 4 bytes as NEW_ENUM
                          * stores it) */
@@ -1682,7 +1795,7 @@ void emit_stmt(VecU8* c, Ctx* ctx, ast::Stmt* s) {
             u64 ai = 0;
             while (ai < nargs) {
                 ast::MatchArm* arm = arms[ai];
-                u64 tag = ctx_variant_tag(ctx, arm->variant_name);
+                u64 tag = ctx_variant_tag(ctx, menam, arm->variant_name);
                 if (tag != 255) {
                     /* named arm: DUP scrutinee; compare to tag; JZ next arm */
                     emit_u8(c, op_dup());
@@ -2303,7 +2416,7 @@ i32 compile_program(ast::Program* prog, VecU8* code, VecFunc* funcs, byte** err_
           u64 vi = 0;
           u8 has_payload = 0;
           while (vi < ed->nvariants) {
-              register_enum_variant_full(&sctx, ed->variants[vi].name, vi,
+              register_enum_variant_full(&sctx, ed->name, ed->variants[vi].name, vi,
                   ed->variants[vi].npayloads);
               if (ed->variants[vi].npayloads > 0) { has_payload = 1; }
               vi = vi + 1;
@@ -2352,6 +2465,7 @@ i32 compile_program(ast::Program* prog, VecU8* code, VecFunc* funcs, byte** err_
         ctx_init(&ctx);
         ctx_set_ftable(&ctx, fnames, nf, nf);
         /* share the struct field-offset + size tables across all functions */
+        ctx.field_owners = sctx.field_owners;
         ctx.field_names = sctx.field_names;
         ctx.field_offsets = sctx.field_offsets;
         ctx.field_types = sctx.field_types;
@@ -2362,6 +2476,7 @@ i32 compile_program(ast::Program* prog, VecU8* code, VecFunc* funcs, byte** err_
         ctx.nsizes = sctx.nsizes;
         ctx.s_cap = sctx.s_cap;
         /* share the enum variant table (variant name -> tag) across functions */
+        ctx.variant_owners = sctx.variant_owners;
         ctx.variant_names = sctx.variant_names;
         ctx.variant_tags = sctx.variant_tags;
         ctx.nvariants = sctx.nvariants;

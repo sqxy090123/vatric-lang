@@ -336,6 +336,38 @@ ast::Variant* cectx_find_variant(CEmitCtx* cx, byte* variant_name) {
     return 0;
 }
 
+/* Namespaced variant find: locate `vname` within enum `ename` only, so two
+ * enums may reuse a variant name without colliding. Returns 0 if not found. */
+ast::Variant* cectx_find_variant_in(CEmitCtx* cx, byte* ename, byte* vname) {
+    u64 i = 0;
+    while (i < cx->nenums) {
+        ast::EnumDef* ed = cx->enums[i];
+        if (streq_eq(ed->name, ename) != 0) {
+            u64 v = 0;
+            while (v < ed->nvariants) {
+                if (streq_eq(ed->variants[v].name, vname) != 0) {
+                    return &ed->variants[v];
+                }
+                v = v + 1;
+            }
+            return 0;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+/* Enum name of a match scrutinee (for namespaced arm-tag resolution). A bare
+ * variable resolves to its declared type; an enum construction carries its
+ * enum name. Returns 0 for other forms. */
+byte* cectx_match_ename(CEmitCtx* cx, ast::Expr* e) {
+    match (*e) {
+        ast::Expr::Var(name) => { return cectx_var_type(cx, name); }
+        ast::Expr::EnumConstruct(ename, vname, args, nargs) => { return ename; }
+        _ => { return 0; }
+    }
+}
+
 /* Tag of a variant found by name across all enums (0 if not found). */
 u64 cectx_variant_tag(CEmitCtx* cx, byte* variant_name) {
     u64 i = 0;
@@ -545,6 +577,11 @@ void emit_c_expr(CEmitCtx* cx, Out* o, ast::Expr* e) {
             /* A payload-less enum's variant is a plain C enum constant: emit its
              * name. A payload enum lowers to a tagged-struct literal. */
             if (cectx_is_simple(cx, ename) != 0) {
+                /* Payload-less enum: the variant is a plain C enum constant,
+                 * namespaced as Enum_Variant to match the definition (C
+                 * enumerators share one global namespace). */
+                out_str(o, ename);
+                out_str(o, "_");
                 out_str(o, vname);
             } else {
             u64 tag = cectx_tag(cx, ename, vname);
@@ -820,11 +857,28 @@ void emit_c_stmt(CEmitCtx* cx, Out* o, ast::Stmt* s, u64 ind) {
              * a payload-less enum switches the value directly; everything else
              * (tagged structs) switches on `.tag`. emit_c_match_head decides. */
             emit_c_match_head(cx, o, expr);
+            /* Resolve the scrutinee's enum name once so each arm's tag and
+             * variant are looked up within THAT enum (two enums may reuse a
+             * variant name without colliding). */
+            byte* menam = cectx_match_ename(cx, expr);
             u64 a = 0;
             while (a < nargs) {
                 ast::MatchArm* arm = arms[a];
-                u64 tag = cectx_variant_tag(cx, arm->variant_name);
-                ast::Variant* vr = cectx_find_variant(cx, arm->variant_name);
+                /* Namespaced tag/variant lookup when the scrutinee's enum is
+                 * known (a bare variable or enum construction). For other
+                 * scrutinee forms the enum name is unknown (menam == 0), so
+                 * fall back to the program-wide search by variant name --
+                 * cectx_tag/cectx_find_variant_in would deref a null enum
+                 * name and crash. */
+                u64 tag;
+                ast::Variant* vr;
+                if (menam != 0) {
+                    tag = cectx_tag(cx, menam, arm->variant_name);
+                    vr = cectx_find_variant_in(cx, menam, arm->variant_name);
+                } else {
+                    tag = cectx_variant_tag(cx, arm->variant_name);
+                    vr = cectx_find_variant(cx, arm->variant_name);
+                }
                 /* A wildcard arm (`_`) matches no named variant, so
                  * cectx_find_variant returns 0. Lower it to C's `default:`
                  * ("match everything else") instead of `case 0:` -- emitting
@@ -1063,10 +1117,16 @@ void emit_c_enum(CEmitCtx* cx, Out* o, ast::EnumDef* ed) {
         v = v + 1;
     }
     if (has_payload == 0) {
+        /* Payload-less enum -> a plain C enum. C enumerators share one global
+         * namespace, so prefix each variant with its enum name (E1_Add) to keep
+         * same-named variants of different enums from colliding. Every use
+         * (EnumConstruct, comparison) emits the same prefixed form. */
         out_str(o, "typedef enum {\n");
         v = 0;
         while (v < ed->nvariants) {
             out_str(o, "    ");
+            out_str(o, ed->name);
+            out_str(o, "_");
             out_str(o, ed->variants[v].name);
             if (v + 1 < ed->nvariants) { out_str(o, ","); }
             out_str(o, "\n");

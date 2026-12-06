@@ -183,7 +183,7 @@ i32 main() {
     /* Surface parse errors: p_error records them on the parser but does not
      * print, so the driver must check and abort here or a rejected program
      * (e.g. the unsupported '>>=' compound shift) would silently compile. */
-    if (parser->failed != 0) {
+    if (parser->failed != 0 || parser->had_error != 0) {
         __vatr_print("vatc: parse error: ");
         __vatr_print(parser->err);
         __vatr_print(" (near '");
