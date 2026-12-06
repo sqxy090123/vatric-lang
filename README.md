@@ -477,6 +477,14 @@ Vatric 的自举不仅是里程碑，更是持续的**自我优化与自我检�
 - **避开坑**：`byte***` 三级指针破坏 Ctx 发射（前批）；重复 `digit_val`（parser+codegen）导致 selfhost C 重定义——改名 `cg_digit_val`。Vatric 无三元、无隐式 u8→i64，故 bool 返回和数字转换用 if/else 和本地 cg_digit_val。
 - **验收（VM/C 一致，IEEE 754 比特级）**：黄金用例 `f64 c = 0.1 + 0.2; return c as i64;` → **0**（向零取整），全局和局部 `c` 均可；**比特级** `(c as u64) == 0x3FD3333333333334` → **1**（VM+C），证明 0.1+0.2 精确等于 0.30000000000000004（IEEE 754 0x3FD3333333333334）；严格类型 `i64 x = 1.5` 报错、`i64 + f64` 报错、`f64 + f64` = 4。定点自举 INTACT，CTest 5/5。
 
+## Batch 17：地基加固与安全审计（外部审计驱动）
+
+> 在 46ef557 之后收到一份针对 9ced7ab 的外部深度审计，指出若干可能引发信任危机的底层工程问题。本批暂停新特性，逐条核实并夯实地基。审计 5 条核实结论：① 自举门部分成立（build/ gitignored，但 tracked CMakeLists.txt 含 `add_executable(vatricc)`，真问题是 test_bootstrap.sh 未自动构建种子——阶段二修）；② 全局名查表成立（`field_offset`/`field_type` 按字段名查扁平表首匹配，双 struct 同名字段/双 enum 同名变体会撞车——阶段三修）；③ ctx_declare 越界**已修**（Batch 8.0 已改 `nlocals+nslots>cap`）；④ src/ 与 std/ 分叉成立（历次修 bug 只改 std/ 的 .vatr，src/ 的 C 源原样未动——阶段四 port）；⑤ 静默降级成立（**本阶段修**）。
+
+- **阶段一：静默降级 → 硬报错**（finding ⑤）：`loop_max()=8`、`brk_max()=32`、`scope_max()=64` 三处容量超限原先**静默降级**（循环>8 层不推帧、break/continue>32 不记录、作用域>64 不跟踪），产出**静默错误字节码**而非报错。现全部改为**编译期硬报错**（复用 Ctx 的 `has_error`/`error_msg` 机制，经 compile_program 的 emit_block 后检查传播到 driver）。改动：① 加集中式 helper `record_break_site`/`record_continue_site`（超限设 `has_error`，替换全部内联 brk/cont 记录点，含 match 臂隐式 break）；② `ctx_scope_push` 加 `scope_depth>=64` 硬报错；③ WhileStmt 推帧守卫加 `loop_depth>=8` 硬报错；④ BreakStmt/ContinueStmt 加 `loop_depth==0`（不在循环内）硬报错。
+- **验收（全部编译期报错，拒绝生成畸形字节码）**：9 层嵌套 while → `error: loop nesting exceeds 8`；单循环 33 个 break → `error: too many break statements in one loop (max 32)`；65 层嵌套 if 块 → `error: scope nesting exceeds 64`；合法 8 层 while 回归正常；定点自举 INTACT，CTest 5/5。
+- **排查中确认的语言限制**（非本批引入，属 finding ④ 分叉范畴）：用户程序函数声明须用 `i64 main(){}`（fixture 语法），`fn main()->i64` 是编译器自身 main.vatr 的语法、用户程序用会生成坏字节码；裸 `{ }` 块在语句级不被 parse_stmt 支持（LBRACE 只在 parse_block/match/struct/enum 体），深作用域测试须用嵌套 if。
+
 ## Batch 15：match 的 payload 绑定（让 `INT(v) =>` 双端可用）
 
 - **f64 payload 报错调查**：`enum_match.vatr` 在三个编译器全挂，根因**与枚举无关**——是 **float 字面量 `2.5` 不被词法化**：`scan_digit` 遇 `.` 停止（`.` 被当作 DOT 成员访问），`2.5` → `2 . 5`。`f64` 作为**类型**是支持的（`f64 x = 5` 可编译）。补 float 字面量需 FLOAT token + 词法 + 解析 + f64 算术，是独立特性（暂缓）。

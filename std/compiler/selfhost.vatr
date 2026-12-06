@@ -2724,6 +2724,35 @@ struct Ctx {
 u64 loop_max() { return 8; }
 u64 brk_max() { return 32; }
 u64 scope_max() { return 64; }   
+
+
+
+
+
+void record_break_site(Ctx* ctx, u64 d, u64 pos) {
+    if (d >= loop_max() || ctx->brk_n[d] >= brk_max()) {
+        if (ctx->has_error == 0) {
+            ctx->has_error = 1;
+            ctx->error_msg = "error: too many break statements in one loop (max 32)";
+        }
+        return;
+    }
+    ctx->brk_sites[d * brk_max() + ctx->brk_n[d]] = pos;
+    ctx->brk_n[d] = ctx->brk_n[d] + 1;
+}
+
+
+void record_continue_site(Ctx* ctx, u64 d, u64 pos) {
+    if (d >= loop_max() || ctx->cont_n[d] >= brk_max()) {
+        if (ctx->has_error == 0) {
+            ctx->has_error = 1;
+            ctx->error_msg = "error: too many continue statements in one loop (max 32)";
+        }
+        return;
+    }
+    ctx->cont_sites[d * brk_max() + ctx->cont_n[d]] = pos;
+    ctx->cont_n[d] = ctx->cont_n[d] + 1;
+}
 u64 field_off_cap0() { return 64; }   
 
 void ctx_init(Ctx* ctx) {
@@ -2954,10 +2983,18 @@ u64 elem_stride(Ctx* ctx, byte* ty) {
 
 
 void ctx_scope_push(Ctx* ctx) {
-    if (ctx->scope_depth < scope_max()) {
-        ctx->scope_starts[ctx->scope_depth] = ctx->nlocals;
-        ctx->scope_depth = ctx->scope_depth + 1;
+    if (ctx->scope_depth >= scope_max()) {
+        
+
+
+        if (ctx->has_error == 0) {
+            ctx->has_error = 1;
+            ctx->error_msg = "error: scope nesting exceeds 64";
+        }
+        return;
     }
+    ctx->scope_starts[ctx->scope_depth] = ctx->nlocals;
+    ctx->scope_depth = ctx->scope_depth + 1;
 }
 
 void ctx_scope_pop(Ctx* ctx) {
@@ -3908,14 +3945,21 @@ void emit_stmt(VecU8* c, Ctx* ctx, Stmt* s) {
              u64 d = ctx->loop_depth;
              
 
+        if (d < loop_max()) {
+            
+            ctx->brk_n[d] = 0;
+            ctx->cont_n[d] = 0;
+            ctx->loop_depth = ctx->loop_depth + 1;
+        } else {
+            
 
 
-             if (d < loop_max()) {
-                 ctx->loop_top[d] = top;
-                 ctx->brk_n[d] = 0;
-                 ctx->cont_n[d] = 0;
-             }
-             ctx->loop_depth = d + 1;
+            if (ctx->has_error == 0) {
+                ctx->has_error = 1;
+                ctx->error_msg = "error: loop nesting exceeds 8";
+            }
+            return;
+        }
             emit_expr(c, ctx, cond);
             emit_u8(c, op_jz());
             u64 jz_pos = c->len;
@@ -3954,14 +3998,17 @@ void emit_stmt(VecU8* c, Ctx* ctx, Stmt* s) {
             
             if (ctx->loop_depth > 0) {
                 u64 d = ctx->loop_depth - 1;
+                emit_u8(c, op_jmp());
+                u64 pos = c->len;   
+                emit_u32(c, 0);
+                record_break_site(ctx, d, pos);
+            } else {
                 
 
-                if (d < loop_max() && ctx->brk_n[d] < brk_max()) {
-                    emit_u8(c, op_jmp());
-                    u64 pos = c->len;   
-                    emit_u32(c, 0);
-                    ctx->brk_sites[d * brk_max() + ctx->brk_n[d]] = pos;
-                    ctx->brk_n[d] = ctx->brk_n[d] + 1;
+
+                if (ctx->has_error == 0) {
+                    ctx->has_error = 1;
+                    ctx->error_msg = "error: break outside of a loop";
                 }
             }
         }
@@ -3969,12 +4016,15 @@ void emit_stmt(VecU8* c, Ctx* ctx, Stmt* s) {
             
             if (ctx->loop_depth > 0) {
                 u64 d = ctx->loop_depth - 1;
-                if (d < loop_max() && ctx->cont_n[d] < brk_max()) {
-                    emit_u8(c, op_jmp());
-                    u64 pos = c->len;   
-                    emit_u32(c, 0);
-                    ctx->cont_sites[d * brk_max() + ctx->cont_n[d]] = pos;
-                    ctx->cont_n[d] = ctx->cont_n[d] + 1;
+                emit_u8(c, op_jmp());
+                u64 pos = c->len;   
+                emit_u32(c, 0);
+                record_continue_site(ctx, d, pos);
+            } else {
+                
+                if (ctx->has_error == 0) {
+                    ctx->has_error = 1;
+                    ctx->error_msg = "error: continue outside of a loop";
                 }
             }
         }
@@ -3987,13 +4037,10 @@ void emit_stmt(VecU8* c, Ctx* ctx, Stmt* s) {
             if (step != 0) { emit_stmt(c, ctx, step); }
             if (ctx->loop_depth > 0) {
                 u64 d = ctx->loop_depth - 1;
-                if (d < loop_max() && ctx->cont_n[d] < brk_max()) {
-                    emit_u8(c, op_jmp());
-                    u64 pos = c->len;
-                    emit_u32(c, 0);
-                    ctx->cont_sites[d * brk_max() + ctx->cont_n[d]] = pos;
-                    ctx->cont_n[d] = ctx->cont_n[d] + 1;
-                }
+                emit_u8(c, op_jmp());
+                u64 pos = c->len;
+                emit_u32(c, 0);
+                record_continue_site(ctx, d, pos);
             }
         }
         Stmt::MatchStmt(expr, arms, nargs) => {
@@ -4061,10 +4108,7 @@ void emit_stmt(VecU8* c, Ctx* ctx, Stmt* s) {
                         emit_u8(c, op_jmp());
                         u64 pos = c->len;
                         emit_u32(c, 0);
-                        if (d < loop_max() && ctx->brk_n[d] < brk_max()) {
-                            ctx->brk_sites[d * brk_max() + ctx->brk_n[d]] = pos;
-                            ctx->brk_n[d] = ctx->brk_n[d] + 1;
-                        }
+                        record_break_site(ctx, d, pos);
                         patch_le32(c, jz_pos, c->len);
                     } else {
                         ctx_scope_push(ctx);
@@ -4074,10 +4118,7 @@ void emit_stmt(VecU8* c, Ctx* ctx, Stmt* s) {
                         emit_u8(c, op_jmp());
                         u64 pos = c->len;
                         emit_u32(c, 0);
-                        if (d < loop_max() && ctx->brk_n[d] < brk_max()) {
-                            ctx->brk_sites[d * brk_max() + ctx->brk_n[d]] = pos;
-                            ctx->brk_n[d] = ctx->brk_n[d] + 1;
-                        }
+                        record_break_site(ctx, d, pos);
                     }
                     ai = ai + 1;
                 }
@@ -4124,10 +4165,7 @@ void emit_stmt(VecU8* c, Ctx* ctx, Stmt* s) {
                     emit_u8(c, op_jmp());
                     u64 pos = c->len;
                     emit_u32(c, 0);
-                    if (d < loop_max() && ctx->brk_n[d] < brk_max()) {
-                        ctx->brk_sites[d * brk_max() + ctx->brk_n[d]] = pos;
-                        ctx->brk_n[d] = ctx->brk_n[d] + 1;
-                    }
+                    record_break_site(ctx, d, pos);
                     
                     patch_le32(c, jz_pos, c->len);
                 } else {
@@ -4136,10 +4174,7 @@ void emit_stmt(VecU8* c, Ctx* ctx, Stmt* s) {
                     emit_u8(c, op_jmp());
                     u64 pos = c->len;
                     emit_u32(c, 0);
-                    if (d < loop_max() && ctx->brk_n[d] < brk_max()) {
-                        ctx->brk_sites[d * brk_max() + ctx->brk_n[d]] = pos;
-                        ctx->brk_n[d] = ctx->brk_n[d] + 1;
-                    }
+                    record_break_site(ctx, d, pos);
                 }
                 ai = ai + 1;
             }

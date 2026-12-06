@@ -256,6 +256,35 @@ struct Ctx {
 u64 loop_max() { return 8; }
 u64 brk_max() { return 32; }
 u64 scope_max() { return 64; }   /* max nesting depth of scopes */
+
+/* Record a break-site for the loop/match at the given depth, to be patched to
+ * its end label. HARD ERROR (not silent skip) if the loop frame was not pushed
+ * or the per-loop break-site array is full -- a silent skip used to emit
+ * bytecode whose break fell through to the wrong place. */
+void record_break_site(Ctx* ctx, u64 d, u64 pos) {
+    if (d >= loop_max() || ctx->brk_n[d] >= brk_max()) {
+        if (ctx->has_error == 0) {
+            ctx->has_error = 1;
+            ctx->error_msg = "error: too many break statements in one loop (max 32)";
+        }
+        return;
+    }
+    ctx->brk_sites[d * brk_max() + ctx->brk_n[d]] = pos;
+    ctx->brk_n[d] = ctx->brk_n[d] + 1;
+}
+
+/* Continue-site counterpart of record_break_site. */
+void record_continue_site(Ctx* ctx, u64 d, u64 pos) {
+    if (d >= loop_max() || ctx->cont_n[d] >= brk_max()) {
+        if (ctx->has_error == 0) {
+            ctx->has_error = 1;
+            ctx->error_msg = "error: too many continue statements in one loop (max 32)";
+        }
+        return;
+    }
+    ctx->cont_sites[d * brk_max() + ctx->cont_n[d]] = pos;
+    ctx->cont_n[d] = ctx->cont_n[d] + 1;
+}
 u64 field_off_cap0() { return 64; }   /* initial struct field-offset table size */
 
 void ctx_init(Ctx* ctx) {
@@ -486,10 +515,18 @@ u64 elem_stride(Ctx* ctx, byte* ty) {
 
 /* Scope stack: push the current nlocals as a marker; pop truncates back. */
 void ctx_scope_push(Ctx* ctx) {
-    if (ctx->scope_depth < scope_max()) {
-        ctx->scope_starts[ctx->scope_depth] = ctx->nlocals;
-        ctx->scope_depth = ctx->scope_depth + 1;
+    if (ctx->scope_depth >= scope_max()) {
+        /* HARD ERROR: exceeding the scope cap used to silently skip the push,
+         * so locals declared in the deeper scope were never tracked and never
+         * popped -- producing wrong bytecode. Now we fail the compile. */
+        if (ctx->has_error == 0) {
+            ctx->has_error = 1;
+            ctx->error_msg = "error: scope nesting exceeds 64";
+        }
+        return;
     }
+    ctx->scope_starts[ctx->scope_depth] = ctx->nlocals;
+    ctx->scope_depth = ctx->scope_depth + 1;
 }
 
 void ctx_scope_pop(Ctx* ctx) {
@@ -1439,15 +1476,22 @@ void emit_stmt(VecU8* c, Ctx* ctx, ast::Stmt* s) {
              u64 top = c->len;
              u64 d = ctx->loop_depth;
              /* Guard the fixed-size loop stack: only push a frame if there is
-              * room (loop_max() frames). Beyond that we emit the loop body but
-              * break/continue inside it simply won't be patched (degrades to a
-              * wrong jump, never an out-of-bounds write). */
-             if (d < loop_max()) {
-                 ctx->loop_top[d] = top;
-                 ctx->brk_n[d] = 0;
-                 ctx->cont_n[d] = 0;
-             }
-             ctx->loop_depth = d + 1;
+             * room (loop_max() frames). */
+        if (d < loop_max()) {
+            /* push a fresh per-loop break/continue site frame */
+            ctx->brk_n[d] = 0;
+            ctx->cont_n[d] = 0;
+            ctx->loop_depth = ctx->loop_depth + 1;
+        } else {
+            /* HARD ERROR: beyond the loop cap the frame is not pushed, so
+             * break/continue inside would never be patched back -- the loop
+             * used to compile to silently-wrong bytecode. Fail the compile. */
+            if (ctx->has_error == 0) {
+                ctx->has_error = 1;
+                ctx->error_msg = "error: loop nesting exceeds 8";
+            }
+            return;
+        }
             emit_expr(c, ctx, cond);
             emit_u8(c, op_jz());
             u64 jz_pos = c->len;
@@ -1486,14 +1530,17 @@ void emit_stmt(VecU8* c, Ctx* ctx, ast::Stmt* s) {
             /* JMP end-of-loop (patched when the enclosing while finishes). */
             if (ctx->loop_depth > 0) {
                 u64 d = ctx->loop_depth - 1;
-                /* Only record the break site if the frame was pushed AND the
-                 * per-loop break-site array has room (brk_max() sites). */
-                if (d < loop_max() && ctx->brk_n[d] < brk_max()) {
-                    emit_u8(c, op_jmp());
-                    u64 pos = c->len;   /* operand position (after the opcode) */
-                    emit_u32(c, 0);
-                    ctx->brk_sites[d * brk_max() + ctx->brk_n[d]] = pos;
-                    ctx->brk_n[d] = ctx->brk_n[d] + 1;
+                emit_u8(c, op_jmp());
+                u64 pos = c->len;   /* operand position (after the opcode) */
+                emit_u32(c, 0);
+                record_break_site(ctx, d, pos);
+            } else {
+                /* HARD ERROR: a break outside any loop used to be silently
+                 * dropped (no jump emitted, nothing recorded) -- a no-op
+                 * statement. Fail the compile like C does. */
+                if (ctx->has_error == 0) {
+                    ctx->has_error = 1;
+                    ctx->error_msg = "error: break outside of a loop";
                 }
             }
         }
@@ -1501,12 +1548,15 @@ void emit_stmt(VecU8* c, Ctx* ctx, ast::Stmt* s) {
             /* JMP loop condition (top); patched when the while finishes. */
             if (ctx->loop_depth > 0) {
                 u64 d = ctx->loop_depth - 1;
-                if (d < loop_max() && ctx->cont_n[d] < brk_max()) {
-                    emit_u8(c, op_jmp());
-                    u64 pos = c->len;   /* operand position (after the opcode) */
-                    emit_u32(c, 0);
-                    ctx->cont_sites[d * brk_max() + ctx->cont_n[d]] = pos;
-                    ctx->cont_n[d] = ctx->cont_n[d] + 1;
+                emit_u8(c, op_jmp());
+                u64 pos = c->len;   /* operand position (after the opcode) */
+                emit_u32(c, 0);
+                record_continue_site(ctx, d, pos);
+            } else {
+                /* HARD ERROR: continue outside any loop. */
+                if (ctx->has_error == 0) {
+                    ctx->has_error = 1;
+                    ctx->error_msg = "error: continue outside of a loop";
                 }
             }
         }
@@ -1519,13 +1569,10 @@ void emit_stmt(VecU8* c, Ctx* ctx, ast::Stmt* s) {
             if (step != 0) { emit_stmt(c, ctx, step); }
             if (ctx->loop_depth > 0) {
                 u64 d = ctx->loop_depth - 1;
-                if (d < loop_max() && ctx->cont_n[d] < brk_max()) {
-                    emit_u8(c, op_jmp());
-                    u64 pos = c->len;
-                    emit_u32(c, 0);
-                    ctx->cont_sites[d * brk_max() + ctx->cont_n[d]] = pos;
-                    ctx->cont_n[d] = ctx->cont_n[d] + 1;
-                }
+                emit_u8(c, op_jmp());
+                u64 pos = c->len;
+                emit_u32(c, 0);
+                record_continue_site(ctx, d, pos);
             }
         }
         ast::Stmt::MatchStmt(expr, arms, nargs) => {
@@ -1593,10 +1640,7 @@ void emit_stmt(VecU8* c, Ctx* ctx, ast::Stmt* s) {
                         emit_u8(c, op_jmp());
                         u64 pos = c->len;
                         emit_u32(c, 0);
-                        if (d < loop_max() && ctx->brk_n[d] < brk_max()) {
-                            ctx->brk_sites[d * brk_max() + ctx->brk_n[d]] = pos;
-                            ctx->brk_n[d] = ctx->brk_n[d] + 1;
-                        }
+                        record_break_site(ctx, d, pos);
                         patch_le32(c, jz_pos, c->len);
                     } else {
                         ctx_scope_push(ctx);
@@ -1606,10 +1650,7 @@ void emit_stmt(VecU8* c, Ctx* ctx, ast::Stmt* s) {
                         emit_u8(c, op_jmp());
                         u64 pos = c->len;
                         emit_u32(c, 0);
-                        if (d < loop_max() && ctx->brk_n[d] < brk_max()) {
-                            ctx->brk_sites[d * brk_max() + ctx->brk_n[d]] = pos;
-                            ctx->brk_n[d] = ctx->brk_n[d] + 1;
-                        }
+                        record_break_site(ctx, d, pos);
                     }
                     ai = ai + 1;
                 }
@@ -1656,10 +1697,7 @@ void emit_stmt(VecU8* c, Ctx* ctx, ast::Stmt* s) {
                     emit_u8(c, op_jmp());
                     u64 pos = c->len;
                     emit_u32(c, 0);
-                    if (d < loop_max() && ctx->brk_n[d] < brk_max()) {
-                        ctx->brk_sites[d * brk_max() + ctx->brk_n[d]] = pos;
-                        ctx->brk_n[d] = ctx->brk_n[d] + 1;
-                    }
+                    record_break_site(ctx, d, pos);
                     /* EQ was false -> next arm (here) */
                     patch_le32(c, jz_pos, c->len);
                 } else {
@@ -1668,10 +1706,7 @@ void emit_stmt(VecU8* c, Ctx* ctx, ast::Stmt* s) {
                     emit_u8(c, op_jmp());
                     u64 pos = c->len;
                     emit_u32(c, 0);
-                    if (d < loop_max() && ctx->brk_n[d] < brk_max()) {
-                        ctx->brk_sites[d * brk_max() + ctx->brk_n[d]] = pos;
-                        ctx->brk_n[d] = ctx->brk_n[d] + 1;
-                    }
+                    record_break_site(ctx, d, pos);
                 }
                 ai = ai + 1;
             }

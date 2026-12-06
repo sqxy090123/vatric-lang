@@ -288,3 +288,21 @@ future interactions.
     (codegen 改名 cg_digit_val);③ Vatric 无三元、无隐式 u8→i64,故 bool 返回和数字转换用 if/else +
     本地 cg_digit_val(用 lx::streq 还是 streq_eq 取决于模块:cemit 用 streq_eq,codegen 用 lx::streq)。
     教训:VM 已有 FADD/f2d/d2f 浮点基础设施,缺的只是前端(FLOAT token/FloatLit/as cast);先查 VM 已有什么。
+  - 【Batch 17 阶段一:静默降级→硬报错】外部审计(针对 9ced7ab)指出 5 个底层工程问题,本阶段修第 5 个。
+    审计核实结论:①自举门部分成立(build/ gitignored 但 tracked CMakeLists.txt 有 add_executable(vatricc),
+    真问题是 test_bootstrap.sh 未自动构建种子,待阶段二修);②全局名查表成立(field_offset/field_type 按字段名
+    查扁平表首匹配,双 struct 同名字段/双 enum 同名变体撞车,待阶段三修);③ctx_declare 越界**已修**(Batch 8.0
+    改 nlocals+nslots>cap);④src/ 分叉成立(src/backend loop_break[64] 无边界、src/parser null-deref,历次只改
+    std/ 的 .vatr,待阶段四 port);⑤静默降级成立(本阶段修)。
+    第5条修复(std/codegen/codegen.vatr):loop_max()=8/brk_max()=32/scope_max()=64 超限由静默降级改硬报错。
+    加集中式 helper record_break_site/record_continue_site(超限设 ctx->has_error+error_msg,替换全部内联
+    brk/cont 记录点,含 match 臂隐式 break);ctx_scope_push 加 scope_depth>=64 硬报错;WhileStmt 推帧守卫加
+    loop_depth>=8 硬报错(误删 loop_top[d]=top 死写入已确认 loop_top 从未被读);BreakStmt/ContinueStmt 加
+    loop_depth==0(不在循环内)硬报错。driver 经 compile_program 的 2409 行 emit_block 后 has_error 检查传播。
+    验收:9层while→loop nesting exceeds 8;单循环33break→too many break(max 32);65层嵌套if→scope nesting
+    exceeds 64;8层while回归正常;定点自举 INTACT;ctest 5/5。
+    关键坑:①测试程序函数语法必须用 i64 main(){}(fixture 语法),用 fn main()->i64 会编译过但生成坏字节码
+    (fn-> 是编译器自身 main.vatr 语法,用户程序不支持→属 finding #4 分叉);②裸 { } 块在语句级不被 parse_stmt
+    支持(LBRACE 只在 parse_block/match/struct/enum 体),深作用域测试须用嵌套 if 块(不占 loop_depth);③
+    while(d<1) 嵌套,内层 d=d+1 一次后全退出,返回 1 非 N(测试期望值别写错);④改 WhileStmt 时 oldString 没含
+    后续行→残留 ctx->loop_depth=d+1 无条件覆盖 loop_depth→破坏所有循环,git diff 才发现。
