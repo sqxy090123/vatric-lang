@@ -94,6 +94,8 @@ typedef enum {
     VBC_OP_SHL = 0x30,       /* -            a,b      -> a << (b & 63)        */
     VBC_OP_SHR = 0x31,       /* -            a,b      -> a >> (b & 63) arith  */
     VBC_OP_BITAND = 0x32,    /* -            a,b      -> a & b                */
+    VBC_OP_IXOR = 0x36,      /* -            a,b      -> a ^ b                */
+    VBC_OP_IOR = 0x37,       /* -            a,b      -> a | b                */
     VBC_OP_NEG = 0x33,       /* -            a        -> -a                   */
     VBC_OP_BITNOT = 0x34,    /* -            a        -> ~a                   */
     VBC_OP_LOGNOT = 0x35,    /* -            a        -> (a==0 ? 1 : 0)       */

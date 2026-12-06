@@ -214,6 +214,10 @@ void out_binsym(Out* o, ast::BinOp op) {
         ast::BinOp::OP_AND => { out_str(o, " && "); }
         ast::BinOp::OP_OR => { out_str(o, " || "); }
         ast::BinOp::OP_BITAND => { out_str(o, " & "); }
+        ast::BinOp::OP_BITXOR => { out_str(o, " ^ "); }
+        ast::BinOp::OP_BITOR => { out_str(o, " | "); }
+        ast::BinOp::OP_SHL => { out_str(o, " << "); }
+        ast::BinOp::OP_SHR => { out_str(o, " >> "); }
     }
 }
 

@@ -18,7 +18,7 @@ enum TokenKind {
     LPAREN, RPAREN, LBRACE, RBRACE,
     PLUS, MINUS, STAR, SLASH, PERCENT, SEMI, EQUAL,
     EQEQ, NEQ, LT, LE, GT, GE, SHL, SHR,
-    COMMA, AMP, ARROW, LBRACKET, RBRACKET, DOT, COLON, SCOPE,
+    COMMA, AMP, PIPE, CARET, ARROW, LBRACKET, RBRACKET, DOT, COLON, SCOPE,
     ANDAND, OROR, TILDE, BANG, EOF
 }
 
@@ -78,6 +78,8 @@ TokenKind punct_kind(u8 c) {
     if (c == '=') { return TokenKind::EQUAL; }
     if (c == ',') { return TokenKind::COMMA; }
     if (c == '&') { return TokenKind::AMP; }
+    if (c == '|') { return TokenKind::PIPE; }
+    if (c == '^') { return TokenKind::CARET; }
     if (c == '[') { return TokenKind::LBRACKET; }
     if (c == ']') { return TokenKind::RBRACKET; }
     if (c == '.') { return TokenKind::DOT; }
@@ -96,6 +98,8 @@ byte* punct_text(u8 c) {
     if (c == '*') { return "*"; }
     if (c == '/') { return "/"; }
     if (c == '%') { return "%"; }
+    if (c == '|') { return "|"; }
+    if (c == '^') { return "^"; }
     if (c == ';') { return ";"; }
     if (c == '=') { return "="; }
     if (c == ',') { return ","; }

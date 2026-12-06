@@ -128,7 +128,7 @@ enum TokenKind {
     LPAREN, RPAREN, LBRACE, RBRACE,
     PLUS, MINUS, STAR, SLASH, PERCENT, SEMI, EQUAL,
     EQEQ, NEQ, LT, LE, GT, GE, SHL, SHR,
-    COMMA, AMP, ARROW, LBRACKET, RBRACKET, DOT, COLON, SCOPE,
+    COMMA, AMP, PIPE, CARET, ARROW, LBRACKET, RBRACKET, DOT, COLON, SCOPE,
     ANDAND, OROR, TILDE, BANG, EOF
 }
 
@@ -188,6 +188,8 @@ TokenKind punct_kind(u8 c) {
     if (c == '=') { return TokenKind::EQUAL; }
     if (c == ',') { return TokenKind::COMMA; }
     if (c == '&') { return TokenKind::AMP; }
+    if (c == '|') { return TokenKind::PIPE; }
+    if (c == '^') { return TokenKind::CARET; }
     if (c == '[') { return TokenKind::LBRACKET; }
     if (c == ']') { return TokenKind::RBRACKET; }
     if (c == '.') { return TokenKind::DOT; }
@@ -206,6 +208,8 @@ byte* punct_text(u8 c) {
     if (c == '*') { return "*"; }
     if (c == '/') { return "/"; }
     if (c == '%') { return "%"; }
+    if (c == '|') { return "|"; }
+    if (c == '^') { return "^"; }
     if (c == ';') { return ";"; }
     if (c == '=') { return "="; }
     if (c == ',') { return ","; }
@@ -602,7 +606,7 @@ void lex(byte* src, u64 len, Arena* a, VecToken* toks) {
 enum BinOp {
     OP_ADD, OP_SUB, OP_MUL, OP_DIV, OP_MOD,
     OP_EQ, OP_NE, OP_LT, OP_LE, OP_GT, OP_GE,
-    OP_AND, OP_OR, OP_SHL, OP_SHR, OP_BITAND
+    OP_AND, OP_OR, OP_SHL, OP_SHR, OP_BITAND, OP_BITXOR, OP_BITOR
 }
 
 
@@ -1242,20 +1246,22 @@ i64 prec_of(BinOp op) {
     
     if (op == BinOp::OP_OR) { return 1; }
     if (op == BinOp::OP_AND) { return 2; }
-    if (op == BinOp::OP_EQ) { return 3; }
-    if (op == BinOp::OP_NE) { return 3; }
-    if (op == BinOp::OP_BITAND) { return 4; }
-    if (op == BinOp::OP_LT) { return 5; }
-    if (op == BinOp::OP_LE) { return 5; }
-    if (op == BinOp::OP_GT) { return 5; }
-    if (op == BinOp::OP_GE) { return 5; }
-    if (op == BinOp::OP_SHL) { return 6; }
-    if (op == BinOp::OP_SHR) { return 6; }
-    if (op == BinOp::OP_ADD) { return 7; }
-    if (op == BinOp::OP_SUB) { return 7; }
-    if (op == BinOp::OP_MUL) { return 8; }
-    if (op == BinOp::OP_DIV) { return 8; }
-    if (op == BinOp::OP_MOD) { return 8; }
+    if (op == BinOp::OP_BITOR) { return 3; }
+    if (op == BinOp::OP_BITXOR) { return 4; }
+    if (op == BinOp::OP_BITAND) { return 5; }
+    if (op == BinOp::OP_EQ) { return 6; }
+    if (op == BinOp::OP_NE) { return 6; }
+    if (op == BinOp::OP_LT) { return 7; }
+    if (op == BinOp::OP_LE) { return 7; }
+    if (op == BinOp::OP_GT) { return 7; }
+    if (op == BinOp::OP_GE) { return 7; }
+    if (op == BinOp::OP_SHL) { return 8; }
+    if (op == BinOp::OP_SHR) { return 8; }
+    if (op == BinOp::OP_ADD) { return 9; }
+    if (op == BinOp::OP_SUB) { return 9; }
+    if (op == BinOp::OP_MUL) { return 10; }
+    if (op == BinOp::OP_DIV) { return 10; }
+    if (op == BinOp::OP_MOD) { return 10; }
     return 0;
 }
 
@@ -1433,22 +1439,26 @@ Expr* parse_primary(Parser* p) {
 i64 tok_prec(TokenKind k) {
     
 
+
+
     if (k == TokenKind::OROR) { return 1; }
     if (k == TokenKind::ANDAND) { return 2; }
-    if (k == TokenKind::EQEQ) { return 3; }
-    if (k == TokenKind::NEQ) { return 3; }
-    if (k == TokenKind::AMP) { return 4; }
-    if (k == TokenKind::LT) { return 5; }
-    if (k == TokenKind::LE) { return 5; }
-    if (k == TokenKind::GT) { return 5; }
-    if (k == TokenKind::GE) { return 5; }
-    if (k == TokenKind::SHL) { return 6; }
-    if (k == TokenKind::SHR) { return 6; }
-    if (k == TokenKind::PLUS) { return 7; }
-    if (k == TokenKind::MINUS) { return 7; }
-    if (k == TokenKind::STAR) { return 8; }
-    if (k == TokenKind::SLASH) { return 8; }
-    if (k == TokenKind::PERCENT) { return 8; }
+    if (k == TokenKind::PIPE) { return 3; }
+    if (k == TokenKind::CARET) { return 4; }
+    if (k == TokenKind::AMP) { return 5; }
+    if (k == TokenKind::EQEQ) { return 6; }
+    if (k == TokenKind::NEQ) { return 6; }
+    if (k == TokenKind::LT) { return 7; }
+    if (k == TokenKind::LE) { return 7; }
+    if (k == TokenKind::GT) { return 7; }
+    if (k == TokenKind::GE) { return 7; }
+    if (k == TokenKind::SHL) { return 8; }
+    if (k == TokenKind::SHR) { return 8; }
+    if (k == TokenKind::PLUS) { return 9; }
+    if (k == TokenKind::MINUS) { return 9; }
+    if (k == TokenKind::STAR) { return 10; }
+    if (k == TokenKind::SLASH) { return 10; }
+    if (k == TokenKind::PERCENT) { return 10; }
     return 0;
 }
 
@@ -1466,6 +1476,8 @@ BinOp tok_binop(TokenKind k) {
     if (k == TokenKind::SHL) { return BinOp::OP_SHL; }
     if (k == TokenKind::SHR) { return BinOp::OP_SHR; }
     if (k == TokenKind::AMP) { return BinOp::OP_BITAND; }
+    if (k == TokenKind::CARET) { return BinOp::OP_BITXOR; }
+    if (k == TokenKind::PIPE) { return BinOp::OP_BITOR; }
     if (k == TokenKind::EQEQ) { return BinOp::OP_EQ; }
     if (k == TokenKind::ANDAND) { return BinOp::OP_AND; }
     if (k == TokenKind::OROR) { return BinOp::OP_OR; }
@@ -2384,6 +2396,8 @@ u8 op_ige()      { return 0x16; }
 u8 op_shl()      { return 0x30; }   
 u8 op_shr()      { return 0x31; }   
 u8 op_bitand()   { return 0x32; }   
+u8 op_bitxor()   { return 0x36; }   
+u8 op_bitor()    { return 0x37; }   
 u8 op_jmp()      { return 0x23; }
 u8 op_jz()       { return 0x24; }
 u8 op_jnz()      { return 0x25; }
@@ -3009,6 +3023,8 @@ u8 binop_opcode(BinOp op) {
     if (op == BinOp::OP_SHL) { return op_shl(); }
     if (op == BinOp::OP_SHR) { return op_shr(); }
     if (op == BinOp::OP_BITAND) { return op_bitand(); }
+    if (op == BinOp::OP_BITXOR) { return op_bitxor(); }
+    if (op == BinOp::OP_BITOR) { return op_bitor(); }
     return op_ige();
 }
 
@@ -4331,6 +4347,10 @@ void out_binsym(Out* o, BinOp op) {
         BinOp::OP_AND => { out_str(o, " && "); }
         BinOp::OP_OR => { out_str(o, " || "); }
         BinOp::OP_BITAND => { out_str(o, " & "); }
+        BinOp::OP_BITXOR => { out_str(o, " ^ "); }
+        BinOp::OP_BITOR => { out_str(o, " | "); }
+        BinOp::OP_SHL => { out_str(o, " << "); }
+        BinOp::OP_SHR => { out_str(o, " >> "); }
     }
 }
 
