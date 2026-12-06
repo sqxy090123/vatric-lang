@@ -38,6 +38,24 @@ echo "=== Vatric Bootstrap Fixed-Point Test ==="
 echo "workdir: $WORK"
 echo
 
+# ---- Stage 0: build the seed C compiler if missing ----
+# build/ is gitignored, so a fresh clone has no build/vatricc. The entire fixed
+# point rests on this seed compiler (built from tracked src/ + CMakeLists.txt),
+# so build it on demand to make the gate reproducible from a pure checkout --
+# no pre-existing binary required.
+if [ ! -x build/vatricc ] || [ ! -x build/vatrvm ]; then
+  echo "[0/7] Building seed compiler (build/vatricc) + VM (build/vatrvm) from source..."
+  cmake -S . -B build >/dev/null 2>&1 \
+    || fail "cmake configure failed (needed to build seed compiler)"
+  cmake --build build --target vatricc vatrvm >/dev/null 2>&1 \
+    || fail "seed compiler / VM build failed"
+  [ -x build/vatricc ] || fail "seed compiler not produced"
+  [ -x build/vatrvm ] || fail "VM (vatrvm) not produced"
+  pass "seed compiler + VM built"
+else
+  echo "[0/7] Seed compiler (build/vatricc) + VM (build/vatrvm) already present."
+fi
+
 # ---- Stage 1: build the mother compiler ----
 echo "[1/7] Building mother compiler..."
 build/vatricc std/compiler/main.vatr -o "$MOTHER" 2>/dev/null \

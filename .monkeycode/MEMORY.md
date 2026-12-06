@@ -306,3 +306,15 @@ future interactions.
     支持(LBRACE 只在 parse_block/match/struct/enum 体),深作用域测试须用嵌套 if 块(不占 loop_depth);③
     while(d<1) 嵌套,内层 d=d+1 一次后全退出,返回 1 非 N(测试期望值别写错);④改 WhileStmt 时 oldString 没含
     后续行→残留 ctx->loop_depth=d+1 无条件覆盖 loop_depth→破坏所有循环,git diff 才发现。
+  - 【Batch 17 阶段二:自举门可复现(一键自举)】修审计第 1 条。test_bootstrap.sh Stage 1 依赖 build/vatricc,
+    Stage 7 依赖 build/vatrvm,但 build/ 被 gitignore→全新 clone 后两个二进制都不存在(幽灵二进制),定点自举
+    跑不起来。修复:脚本开头加 Stage 0——若 build/vatricc 或 build/vatrvm 缺失,自动 cmake -S . -B build &&
+    cmake --build build --target vatricc vatrvm 从 tracked 源码(src/ + CMakeLists.txt)构建;已存在则跳过。
+    验证(纯净环境):tar 复制工作树(排除 build/ .git/)到 /tmp/test_bootstrap_fresh 模拟 fresh clone,
+    bash scripts/test_bootstrap.sh 一条命令全自动:Stage 0 构建种子+VM→7 阶段全过→冒烟返回 42→INTACT。
+    原位置(build/ 已存在)Stage 0 自动跳过行为不变。README 构建章节加"一键自举验证"说明。
+    坑:①cmake --build --target 可接多个 target(vatricc vatrvm),但只构建 vatricc 会让 Stage 7 冒烟因缺
+    build/vatrvm 而 exit 127(command not found);②目标名是 vatrvm 无空格;③环境无 rsync,用 tar cf - 排除
+    复制模拟 fresh clone。④核实澄清:审计说"src/main.c 不支持生成 C 源故自举不可复现"不成立——Stage 1 用
+    build/vatricc 的原生编译(默认模式)把 main.vatr 编成 MOTHER,C 源生成是 MOTHER(Stage 3)干的;真问题只是
+    脚本没自动构建种子。
