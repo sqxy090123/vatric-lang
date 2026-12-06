@@ -217,3 +217,20 @@ future interactions.
     跨多次源码改动测试,会用旧编译器编测试程序→VM 结果错(假 VM=0)。每次改 std/ 源码后测新语言特性,
     必须 build/vatricc std/compiler/main.vatr -o /tmp/mb 重建 mother 再编译测试程序。
     教训:链表/冒泡排序多次"VM=0 但 C 正确"全是 stale mother 假警报,重建后 VM/C 全一致。
+  - 【补 `|`/`^` 用 `%` 的七点模式;优先级要理顺成 C 标准】commit d328215。RandomX 以 XOR 为命脉。
+    七点:lexer(PIPE/CARET,`||`→OROR 双字符前瞻已在单字符 fallthrough 前,加单 `|`→PIPE 不拆 `||`)、
+    AST(OP_BITXOR/OP_BITOR)、parser(tok_binop+tok_prec+prec_of)、codegen(op_bitxor=0x36/op_bitor=0x37)、
+    vatr_bc.h(VBC_OP_IXOR/IOR)、vatrvm.c(执行分支)、cemit(透传 `^`/`|`,顺带补缺失的 `<<`/`>>`)。
+    坑:原优先级表 `==`(3) 比 `&`(4) 绑定更松,是错的。理顺成 C 标准(1..10):||<&&<|<^<&<==<关系<移位<
+    加减<乘除模。注意按位三是 `&` 最紧、`|` 最松(与直觉相反)。token 级 tok_prec 与 AST 级 prec_of 必须同步。
+    教训:加运算符时优先级表要对着 C 标准逐条核对,别沿用可能本就错乱的旧表。
+  - 【STOREF 栈泄漏:两套赋值模型的契约错配】commit 876875c。VM 的 STOREF 弹 (addr,value) 后回推 value
+    (net −1,"赋值表达式产生被存值")。这对 C 参考编译器(src/ir/vatr_bc.c 把赋值 lowering 成**表达式**
+    x=(b[i]=v),回推值被外层消费)是正确的,删了会让 test_e2e 栈下溢。但自举(std/codegen)把赋值 lowering
+    成**语句**(Vatric 无赋值表达式),语句 store 期望 STOREF 清空栈,却被留下值→每 store 泄漏 1 槽。
+    少数 store 无害(泄漏值不被读、RET 取栈顶),循环(store-heavy)致命:1MB 初始化 100 万次 store 在
+    VM_STACK_CAP=65536 处约 6.5 万次爆栈。修复:保留 STOREF yield(不动 VM+C 参考),自举三个语句 store
+    (IndexStore/DerefAssign/MemberAssign)在 STOREF 后补 POP 消费 yield。
+    教训:① VM 是共享的,改 VM opcode 语义前先确认两个 codegen(std/ 自举 + src/ C 参考)都依赖什么契约;
+    ② 排查栈溢出先看是否 store/循环泄漏(阈值≈VM_STACK_CAP 即每迭代泄漏 ~1 槽);
+    ③ 同一份 VM 字节码被两个编译器生成,语句/表达式语义差异会以"栈泄漏 vs 栈下溢"的形式暴露。
