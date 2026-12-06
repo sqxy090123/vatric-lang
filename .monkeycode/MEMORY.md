@@ -249,3 +249,17 @@ future interactions.
     prologue 之后→prologue 成孤儿永不执行(症状:全局读到 0);② Vatric **无三元运算符**,`?:` 的 ? 是非法
     字符(lex illegal character),写条件要用 if/else;③ Ctx 结构体里引用 ast 类型要带 ast:: 前缀(ast::Expr**);
     ④ 改 Var/Assign 影响所有变量访问,务必回归局部/struct/循环。
+  - 【match VM = DUP+PUSH tag+EQ+JZ 比较链】commit 885c6e8。match 原先只有 C 端(cemit→switch),VM codegen 0 次。
+    实现:求值 scrutinee 一次(payload-less 枚举的值就是 tag,EnumConstruct PUSH u64 tag),每具名分支
+    DUP+PUSH_U64 tag+EQ+JZ 下一分支;`_` 通配无条件;分支末隐式 break + 显式 break 都走 brk_sites 回填到
+    match 末尾;scrutinee 每比较 DUP、末尾统一 POP(三路都到末尾,栈平衡)。
+    关键坑:jz_pos 必须在 emit_u8(op_jz()) **之后**取(c->len=操作数起始),否则 patch_le32 覆盖 JZ 操作码
+    (症状:字节码 EQ 后跟 NE 而非 JZ)。这与 WhileStmt 约定一致。
+    遗留:带 payload 绑定的 match(INT(v)=>)VM 端未提取字段(C 端支持)。
+  - 【自举压测暴露 C 端 match .tag bug】commit 4808bcf。用自举 vatricc 编译 selfhost.vatr(7783 行/196KB,
+    无爆炸)+ 跑链表/冒泡,暴露:match (Kind::A)(直接 EnumConstruct scrutinee)在 C 端发射 switch ((A).tag),
+    但 payload-less 枚举值就是 tag(无 .tag 成员)→生成的 C 编译失败。修 emit_c_match_head:EnumConstruct
+    nargs==0 视为 simple(对值 switch),nargs>0(payload)保留 .tag。注意 Vatric 无 bool→u8 赋值,用 if/else。
+    教训:① 自举压测(用 vatricc 编译 selfhost+大型用例)能暴露生成 C 的 bug,是有效的自我检验;
+    ② 测试脚本别用管道(head/grep)捕获 exit code,管道会吞掉真实退出码造成假失败;
+    ③ enum_match.vatr(f64 payload)是已知的双端都不支持的 fixture(非回归)。

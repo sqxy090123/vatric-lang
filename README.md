@@ -462,6 +462,11 @@ Vatric 是通用系统级语言（挖矿只是目标应用之一），优先补�
 
 至此 Vatric 补齐了 for-continue、全局变量两大通用基建，加上既有的 struct/数组/指针/堆/位运算/控制流，已能编写任意类型的系统软件。
 
+- **match 的 VM 后端**（Batch 14.3，commit `885c6e8`）：`match` 原先只有 C 后端（cemit lowers 成 C switch），VM codegen 里 MatchStmt 出现 0 次。补齐为**指令级比较链**（最通用）：求值 scrutinee 一次（payload-less 枚举的值就是 tag），每个具名分支 `DUP + PUSH tag + EQ + JZ 下一分支`；`_` 通配分支无条件执行；每分支末尾隐式 break + 显式 `break` 都经循环 break 机制（brk_sites）回填到 match 末尾（break 退出 match）；scrutinee 每次比较 DUP、末尾统一 POP（matched/break/无匹配三条路都到达末尾，栈平衡）。**踩坑**：`jz_pos` 误在 `emit_u8(op_jz())` 之前取值→`patch_le32` 覆盖了 JZ 操作码（字节码显示 EQ 后跟 NE 而非 JZ），改为在发射 JZ 之后取操作数位置（同 WhileStmt 约定）。验收：匹配分支 10、含 break 6、通配 99，VM/C 一致。**遗留**：带 payload 绑定的 match（`INT(v) =>`）VM 端暂未提取字段（C 端支持），为后续项。
+- **自举自我压测 + 修复 C 端 match `.tag` bug**（Batch 14.4，commit `4808bcf`）：用自举编译器（vatricc）编译 selfhost.vatr → 7783 行 / 196KB 的 selfhost.c（0.72s），gcc 1.3s 构建出独立编译器，**无代码/内存爆炸**；该独立编译器再编译链表（60）、冒泡（81，C+VM 双端）均正确，各 ~1ms。压测暴露一个**既有 C 端 bug**：`match (Kind::A)`（直接 EnumConstruct scrutinee）会发射 `switch ((A).tag)`，但 payload-less 枚举的值就是 tag（无 `.tag` 成员）→ 生成的 C 编译失败。修复 `emit_c_match_head`：payload-less 构造（nargs==0）视为 simple（对值 switch），payload 构造（nargs>0）保留 `.tag`。修复后 ast_depth.vatr（嵌套 match>while>if）双端编译并一致（exit 9）。
+
+Vatric 的自举不仅是里程碑，更是持续的**自我优化与自我检验工具**——用 Vatric 编译 Vatric、跑大型用例，暴露生成代码的冗余与 bug。
+
 - **复合数据结构 struct 数组 + 实战验证**（Batch 12）：侦查 struct 的数组与指针三形态。① 基础 struct 局部变量 + 字段访问（`Point p; p.x`）开箱即用；③ 结构体指针 `Point* p=malloc(80); p[1].y` 步长正确（16 字节，`elem_stride` 早已查结构体尺寸表）；② **结构体数组 `[Point; 5] pts` 原先断了**——`array_elem_size`（codegen）与 `cemit_narrow_array_elem`（C 后端）只认 `T*`/i64/u64 元素，把 struct 名当「窄元素」拒绝。已修：codegen 查结构体尺寸表（Point→16），cemit 只拒绝真正的窄基元（byte/u8/i32）。**附带收获**：结构体数组自动获得越界 trap（`pts[5].x`→`idx=5,size=5`）。
   - **实战压测（真实算法，双后端一致）**：单链表（`struct Node { i64 val; Node* next; }` 自引用、`->` 箭头字段访问、`push` 函数**返回指针**、`while(cur!=0)` 遍历求和→60）、冒泡排序（`Item* arr=malloc(80)` 结构体指针数组、嵌套 while、字段 swap，排序 5,3,8,1,4→1,3,4,5,8→校验 81），VM/C 全部一致且确定（多次运行结果相同）。**未遇阻**：返回指针、自引用 struct、指针比较 `!=0`、`->` 均可用。唯一约定：裸指针字段用 `->`，索引/局部用 `.`（与 C 一致）。
 
