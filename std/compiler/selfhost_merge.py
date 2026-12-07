@@ -35,11 +35,12 @@ MODULES = [
     ("std/parser/parser.vatr", "parser"),
     ("std/codegen/codegen.vatr", "codegen"),
     ("std/cemit/cemit.vatr", "cemit"),
+    ("std/backend/x86_64.vatr", "backend"),
     ("std/compiler/main.vatr", "driver"),
 ]
 
 # Qualified-name prefixes to flatten (namespace alias -> nothing).
-PREFIXES = ["mem::", "lx::", "ast::", "ps::", "cg::", "ce::"]
+PREFIXES = ["mem::", "lx::", "ast::", "ps::", "cg::", "ce::", "x86::"]
 
 USE_RE = re.compile(r'^\s*use\s+"[^"]*"\s+as\s+\w+\s*;\s*$')
 

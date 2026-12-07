@@ -945,6 +945,14 @@ static VatrBcFunc *bc_declare_func(VbcCtx *c, const VatrNode *fn) {
     if (!sig) { fail(c, fn, "VM backend: missing function signature"); return NULL; }
     VatrBcFunc *f = bc_add_func(c, &fn->u.func.name);
     if (!f) return NULL;
+    /* The bytecode function record stores n_params in a uint8_t. A function
+     * with more than 255 parameters would truncate here and then the loop
+     * below (bounded by sig->param_count) would write past param_types.
+     * Reject it as a compile error instead of overflowing. */
+    if (sig->param_count > 255) {
+        fail(c, fn, "VM backend: function has more than 255 parameters");
+        return NULL;
+    }
     f->n_params = (uint8_t)sig->param_count;
     f->ret_type = vbc_type_of(sig->ret_type, fn, c);
     f->n_locals = f->n_params;

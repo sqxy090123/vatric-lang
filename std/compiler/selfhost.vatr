@@ -1107,15 +1107,20 @@ struct Parser {
     i64 had_error;   
 
 
+    i64 depth;       
+
+
 }
 
 Parser* parser_new(Arena* a, VecToken* toks) {
-    Parser* p = arena_alloc(a, 64); 
+    
+    Parser* p = arena_alloc(a, 72);
     p->toks = toks;
     p->pos = 0;
     p->a = a;
     p->failed = 0;
     p->had_error = 0;
+    p->depth = 0;
     p->err = "";
     p->err_line = 0;
     p->err_found = "";
@@ -1156,6 +1161,13 @@ i64 p_match(Parser* p, TokenKind kind) {
 void p_error(Parser* p, byte* msg, Token t) {
     if (p->failed != 0) { return; }
     p->failed = 1;
+    
+
+
+
+
+
+    p->had_error = 1;
     p->err = msg;
     p->err_line = t.line;
     
@@ -1590,8 +1602,25 @@ Expr* parse_binary(Parser* p, i64 min_prec) {
     return lhs;
 }
 
+
+
+
+
+u64 parse_max_depth() { return 100; }
+
 Expr* parse_expr(Parser* p) {
-    return parse_binary(p, 0);
+    
+
+
+
+    if (p->depth >= 100) {
+        p_error(p, "expression nested too deeply", p_peek(p));
+        return 0;
+    }
+    p->depth = p->depth + 1;
+    Expr* r = parse_binary(p, 0);
+    p->depth = p->depth - 1;
+    return r;
 }
 
 
@@ -5090,6 +5119,31 @@ i32 compile_program(Program* prog, VecU8* code, VecFunc* funcs, byte** err_msg,
     u64 i = 0;
     while (i < nf) {
         FuncDecl* fd = prog->funcs[i];
+        
+
+
+
+        u64 dup = 0;
+        u64 k = 0;
+        while (k < i) {
+            if (streq(fnames[k], fd->name) != 0) { dup = 1; }
+            k = k + 1;
+        }
+        if (dup != 0) {
+            if (sctx.has_error == 0) {
+                sctx.has_error = 1;
+                sctx.error_msg = "error: duplicate function definition";
+            }
+        }
+        
+
+
+        if (fd->nparams > 255) {
+            if (sctx.has_error == 0) {
+                sctx.has_error = 1;
+                sctx.error_msg = "error: function has more than 255 parameters";
+            }
+        }
         fnames[i] = fd->name;
         FuncRec r;
         r.name = fd->name;
@@ -5100,6 +5154,13 @@ i32 compile_program(Program* prog, VecU8* code, VecFunc* funcs, byte** err_msg,
         r.code_len = 0;
         vf_push(funcs, r);
         i = i + 1;
+    }
+    
+
+    if (sctx.has_error != 0) {
+        if (err_msg != 0) { *err_msg = sctx.error_msg; }
+        free(fnames);
+        return 1;
     }
 
     
@@ -6376,6 +6437,103 @@ void emit_c_enum(CEmitCtx* cx, Out* o, EnumDef* ed) {
 
 /* ==== end cemit ==== */
 
+/* ==== begin backend (std/backend/x86_64.vatr) ==== */
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+void emit_start(Out* o) {
+    out_str(o, ".intel_syntax noprefix\n");
+    out_str(o, ".text\n");
+    out_str(o, ".global _start\n");
+    out_str(o, "_start:\n");
+    
+
+
+    out_str(o, "    call main\n");
+    out_str(o, "    mov rdi, rax\n");
+    out_str(o, "    mov rax, 60\n");
+    out_str(o, "    syscall\n");
+}
+
+
+
+
+void emit_x86_func(Out* o, FuncDecl* fd) {
+    out_str(o, ".global ");
+    out_str(o, fd->name);
+    out_str(o, "\n");
+    out_str(o, fd->name);
+    out_str(o, ":\n");
+    
+    out_str(o, "    push rbp\n");
+    out_str(o, "    mov rbp, rsp\n");
+    
+    u64 k = 0;
+    while (k < fd->nbody) {
+        Stmt* s = fd->body[k];
+        match (*s) {
+            Stmt::ReturnStmt(value) => {
+                match (*value) {
+                    Expr::IntLit(v) => {
+                        
+
+
+                        out_str(o, "    mov rax, ");
+                        out_i64(o, v);
+                        out_str(o, "\n");
+                    }
+                    _ => {
+                        out_str(o, "    \n");
+                    }
+                }
+            }
+            _ => {
+                out_str(o, "    \n");
+            }
+        }
+        k = k + 1;
+    }
+    
+    out_str(o, "    leave\n");
+    out_str(o, "    ret\n");
+}
+
+
+
+void emit_x86_program(Out* o, Program* prog) {
+    emit_start(o);
+    u64 i = 0;
+    while (i < prog->nfuncs) {
+        emit_x86_func(o, prog->funcs[i]);
+        i = i + 1;
+    }
+}
+/* ==== end backend ==== */
+
 /* ==== begin driver (std/compiler/main.vatr) ==== */
 
 
@@ -6544,6 +6702,82 @@ i32 run_c_target(Program* prog, byte* out_path) {
     return 0;
 }
 
+
+
+
+
+
+i32 run_x86_target(Program* prog, byte* out_path) {
+    Out out;
+    out.data = malloc(65536);
+    out.len = 0;
+    out.cap = 65536;
+    out.has_narrow_err = 0;
+    emit_x86_program(&out, prog);
+
+    
+    void* fo = fopen(out_path, "wb");
+    if (fo == 0) {
+        __vatr_print("vatc: cannot open x86 output file");
+        free(out.data);
+        return 3;
+    }
+    u64 w = fwrite(out.data, 1, out.len, fo);
+    fclose(fo);
+    free(out.data);
+    if (w != out.len) {
+        __vatr_print("vatc: short write on x86 output");
+        return 4;
+    }
+
+    
+
+
+    byte* cmd = malloc(4096);
+    u64 ci = 0;
+    
+    byte* as_p = "as -o ";
+    u64 an = 0;
+    while (as_p[an] != 0) { cmd[ci] = as_p[an]; ci = ci + 1; an = an + 1; }
+    
+    u64 opn = 0;
+    while (out_path[opn] != 0) { opn = opn + 1; }
+    u64 basen = opn;
+    if (opn >= 2 && out_path[opn - 1] == 's' && out_path[opn - 2] == '.') {
+        basen = opn - 2;
+    }
+    u64 bi = 0;
+    while (bi < basen) { cmd[ci] = out_path[bi]; ci = ci + 1; bi = bi + 1; }
+    byte* oext = ".o ";
+    u64 on = 0;
+    while (oext[on] != 0) { cmd[ci] = oext[on]; ci = ci + 1; on = on + 1; }
+    u64 si = 0;
+    while (si < opn) { cmd[ci] = out_path[si]; ci = ci + 1; si = si + 1; }
+    cmd[ci] = 0;
+    int rc = system(cmd);
+    if (rc != 0) { free(cmd); return 5; }
+
+    
+    ci = 0;
+    byte* ld_p = "ld -o ";
+    u64 ln = 0;
+    while (ld_p[ln] != 0) { cmd[ci] = ld_p[ln]; ci = ci + 1; ln = ln + 1; }
+    bi = 0;
+    while (bi < basen) { cmd[ci] = out_path[bi]; ci = ci + 1; bi = bi + 1; }
+    byte* sp = " ";
+    cmd[ci] = ' '; ci = ci + 1;
+    bi = 0;
+    while (bi < basen) { cmd[ci] = out_path[bi]; ci = ci + 1; bi = bi + 1; }
+    byte* oext2 = ".o";
+    u64 on2 = 0;
+    while (oext2[on2] != 0) { cmd[ci] = oext2[on2]; ci = ci + 1; on2 = on2 + 1; }
+    cmd[ci] = 0;
+    rc = system(cmd);
+    free(cmd);
+    if (rc != 0) { return 6; }
+    return 0;
+}
+
 i32 main() {
     byte* in_path = getenv("VATR_IN");
     byte* out_path = getenv("VATR_OUT");
@@ -6603,6 +6837,15 @@ i32 main() {
     if (target != 0) { is_c = streq_lit(target, "c"); }
     if (is_c != 0) {
         i32 rc = run_c_target(prog, out_path);
+        arena_free(&a);
+        free(src);
+        free(toks.data);
+        return rc;
+    }
+    u8 is_x86 = 0;
+    if (target != 0) { is_x86 = streq_lit(target, "x86"); }
+    if (is_x86 != 0) {
+        i32 rc = run_x86_target(prog, out_path);
         arena_free(&a);
         free(src);
         free(toks.data);

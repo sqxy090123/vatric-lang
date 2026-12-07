@@ -33,15 +33,20 @@ struct Parser {
     i64 had_error;   /* STICKY: 1 if ANY syntax error was ever recorded. Unlike
                       * `failed`, the top-level recovery loop never clears it, so
                       * a recovered declaration still fails the whole compile. */
+    i64 depth;       /* expression-nesting depth; bounds recursive-descent so a
+                      * deeply-nested input (e.g. (((...)))) cannot exhaust the
+                      * host stack and crash the compiler. */
 }
 
 Parser* parser_new(mem::Arena* a, lx::VecToken* toks) {
-    Parser* p = mem::arena_alloc(a, 64); /* Parser fits in 64 bytes */
+    /* Parser now carries a `depth` field: 9 words = 72 bytes. */
+    Parser* p = mem::arena_alloc(a, 72);
     p->toks = toks;
     p->pos = 0;
     p->a = a;
     p->failed = 0;
     p->had_error = 0;
+    p->depth = 0;
     p->err = "";
     p->err_line = 0;
     p->err_found = "";
@@ -82,6 +87,13 @@ i64 p_match(Parser* p, lx::TokenKind kind) {
 void p_error(Parser* p, byte* msg, lx::Token t) {
     if (p->failed != 0) { return; }
     p->failed = 1;
+    /* Mark had_error sticky: parse_program resets p->failed each top-level
+     * iteration to recover a single bad declaration, so a recovered error
+     * would otherwise be swallowed (the driver checks failed||had_error and
+     * both would read 0). Setting had_error here ensures ANY syntax error --
+     * including a recovered one like too-many-parameters -- fails the whole
+     * compile instead of silently producing a wrong output. */
+    p->had_error = 1;
     p->err = msg;
     p->err_line = t.line;
     /* Defensive: t.value is always non-null (p_peek returns "" at EOF and every
@@ -516,8 +528,25 @@ ast::Expr* parse_binary(Parser* p, i64 min_prec) {
     return lhs;
 }
 
+/* Max expression nesting depth. A deeply-nested input like "((((...))))" makes
+ * the recursive-descent parser recurse once per paren; beyond this bound we
+ * report an error instead of exhausting the host stack (a crash). Mirrors the
+ * C reference parser's guard. */
+u64 parse_max_depth() { return 100; }
+
 ast::Expr* parse_expr(Parser* p) {
-    return parse_binary(p, 0);
+    /* Depth guard: parse_expr is the entry to the whole expression grammar
+     * (parse_binary -> ... -> primary -> parse_expr for nested parens).
+     * Counting here bounds the recursion regardless of which path recursed.
+     * depth is i64, so compare against an i64 literal. */
+    if (p->depth >= 100) {
+        p_error(p, "expression nested too deeply", p_peek(p));
+        return 0;
+    }
+    p->depth = p->depth + 1;
+    ast::Expr* r = parse_binary(p, 0);
+    p->depth = p->depth - 1;
+    return r;
 }
 
 /* ---- statements ---- */

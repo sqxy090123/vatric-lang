@@ -1,0 +1,96 @@
+/* std/backend/x86_64.vatr -- Native x86-64 backend (Batch 21, Phase N1).
+ *
+ * Emits GNU as (Intel syntax) assembly directly from the shared AST, then the
+ * driver invokes `as` + `ld` (binutils -- NOT gcc) to produce a native
+ * executable. This is the first step off the C/GCC crutch: Vatric -> asm ->
+ * machine code with no C compiler in the loop.
+ *
+ * Phase N1 scope (milestone): a minimal closed loop.
+ *   - Emit a `_start` trampoline that calls `main`, then exits via the
+ *     Linux `exit` syscall (rax=60) with main's return value (rdi). This
+ *     preserves Vatric's "main returns its exit code" semantics WITHOUT
+ *     needing libc or crt0 -- so `as` + `ld` alone produce a runnable binary.
+ *   - Function prologue/epilogue: push rbp / mov rbp, rsp ... leave / ret.
+ *   - Expression evaluation: Phase N1 step 2 adds full stack-spilling
+ *     (every local at [rbp - offset]); this skeleton handles `return <int>`.
+ *
+ * Register conventions (System V AMD64, needed from step 3 onward):
+ *   args: rdi, rsi, rdx, rcx, r8, r9   (rest pushed on stack)
+ *   return: rax
+ *   callee-saved: rbx, rbp, r12-r15
+ *   rsp must be 16-byte aligned immediately before a `call`.
+ */
+
+use "../cemit/cemit.vatr" as ce;
+use "../parser/ast.vatr" as ast;
+
+/* Emit the `_start` trampoline. ld defaults its entry to `_start`, which libc
+ * normally supplies via crt0. We supply our own so `as` + `ld` (no gcc, no
+ * crt0) yield a runnable binary: call main, then exit(main_return) by syscall. */
+void emit_start(ce::Out* o) {
+    ce::out_str(o, ".intel_syntax noprefix\n");
+    ce::out_str(o, ".text\n");
+    ce::out_str(o, ".global _start\n");
+    ce::out_str(o, "_start:\n");
+    /* rsp is 16-byte aligned at process entry. `call main` pushes the return
+     * address (8 bytes), so main sees rsp % 16 == 8 -- the standard state at
+     * function entry, which main's `push rbp` then realigns. */
+    ce::out_str(o, "    call main\n");
+    ce::out_str(o, "    mov rdi, rax\n");
+    ce::out_str(o, "    mov rax, 60\n");
+    ce::out_str(o, "    syscall\n");
+}
+
+/* Emit one function's prologue and body. Phase N1 handles only a top-level
+ * `return <int literal>`; steps 2-4 extend this to full stack-spilled
+ * expressions and control flow. */
+void emit_x86_func(ce::Out* o, ast::FuncDecl* fd) {
+    ce::out_str(o, ".global ");
+    ce::out_str(o, fd->name);
+    ce::out_str(o, "\n");
+    ce::out_str(o, fd->name);
+    ce::out_str(o, ":\n");
+    /* Prologue: save caller's frame pointer and set up our frame. */
+    ce::out_str(o, "    push rbp\n");
+    ce::out_str(o, "    mov rbp, rsp\n");
+    /* Body: for now only a direct `return <int>`. */
+    u64 k = 0;
+    while (k < fd->nbody) {
+        ast::Stmt* s = fd->body[k];
+        match (*s) {
+            ast::Stmt::ReturnStmt(value) => {
+                match (*value) {
+                    ast::Expr::IntLit(v) => {
+                        /* Return value goes in rax (System V). `mov rax, imm`
+                         * covers immediates that fit in 32 bits; movabs is only
+                         * needed for full 64-bit immediates (rare in tests). */
+                        ce::out_str(o, "    mov rax, ");
+                        ce::out_i64(o, v);
+                        ce::out_str(o, "\n");
+                    }
+                    _ => {
+                        ce::out_str(o, "    /* N1: unsupported return expr */\n");
+                    }
+                }
+            }
+            _ => {
+                ce::out_str(o, "    /* N1: unsupported stmt */\n");
+            }
+        }
+        k = k + 1;
+    }
+    /* Epilogue: restore frame and return. `leave` == mov rsp, rbp; pop rbp. */
+    ce::out_str(o, "    leave\n");
+    ce::out_str(o, "    ret\n");
+}
+
+/* Emit the whole program: a `_start` trampoline followed by every function.
+ * Vatric requires exactly one `main`; _start calls it and exits with its value. */
+void emit_x86_program(ce::Out* o, ast::Program* prog) {
+    emit_start(o);
+    u64 i = 0;
+    while (i < prog->nfuncs) {
+        emit_x86_func(o, prog->funcs[i]);
+        i = i + 1;
+    }
+}

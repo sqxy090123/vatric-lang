@@ -191,10 +191,13 @@ void vatr_vm_free(VatrVm *vm) {
  * interpreter dereferences must lie inside one of these regions: the module's
  * string blob, the value stack, and each malloc'd block. Dereferencing outside
  * every region is a runtime error (never a host SEGV). */
-typedef struct {
-    uintptr_t base;
-    size_t size;
-} Region;
+ typedef struct {
+     uintptr_t base;
+     size_t size;
+     int heap_owned;   /* 1 = malloc'd block (free-able); 0 = interpreter-owned
+                        * (value stack / string blob) -- native_free must never
+                        * release these, or it frees memory still in use. */
+ } Region;
 
 static int vm_rt_err(VatrError *err, uint64_t *stack, Region *regs,
                      const char *fmt, ...) {
@@ -302,12 +305,16 @@ typedef struct {
 static int reg_contains(const NativeCtx *ctx, uintptr_t p, size_t sz) {
     for (size_t i = 0; i < ctx->nregs; i++) {
         const Region *r = &ctx->regs[i];
-        if (p >= r->base && p + sz <= r->base + r->size) return 1;
+        /* Overflow-safe containment: never compute p + sz (a crafted high p
+         * can wrap it back into range). Instead require the whole [p, p+sz)
+         * span to sit below the region end via subtraction. */
+        if (p >= r->base && p < r->base + r->size &&
+            sz <= (r->base + r->size) - p) return 1;
     }
     return 0;
 }
 
-static int reg_add(NativeCtx *ctx, uintptr_t base, size_t size) {
+static int reg_add(NativeCtx *ctx, uintptr_t base, size_t size, int heap_owned) {
     if (ctx->nregs == ctx->cap) {
         size_t nc = ctx->cap ? ctx->cap * 2 : 8;
         Region *nr = (Region *)realloc(ctx->regs, nc * sizeof(Region));
@@ -317,6 +324,7 @@ static int reg_add(NativeCtx *ctx, uintptr_t base, size_t size) {
     }
     ctx->regs[ctx->nregs].base = base;
     ctx->regs[ctx->nregs].size = size;
+    ctx->regs[ctx->nregs].heap_owned = heap_owned;
     ctx->nregs++;
     return 0;
 }
@@ -334,26 +342,57 @@ static void reg_remove(NativeCtx *ctx, uintptr_t base) {
 
 typedef uint64_t (*VatrNativeFn)(NativeCtx *ctx, uint64_t *args, int nargs);
 
-/* __vatr_print(byte*) / puts(byte*): print the NUL-terminated string. */
+/* Validate that p points at a NUL-terminated string lying wholly inside a
+ * registered region. Returns the string length (excluding NUL) via *out_len on
+ * success. This keeps the NUL scan bounded so a non-terminated pointer can't
+ * walk off the region (and confirms the whole string is in-bounds before any
+ * fputs/puts touches it). */
+static int native_string_ok(const NativeCtx *ctx, uintptr_t p, size_t *out_len) {
+    for (size_t i = 0; i < ctx->nregs; i++) {
+        const Region *r = &ctx->regs[i];
+        if (p >= r->base && p < r->base + r->size) {
+            size_t max = (r->base + r->size) - p;   /* bytes from p to region end */
+            const unsigned char *s = (const unsigned char *)p;
+            size_t n = 0;
+            /* Bounded NUL scan: never read past the region end. */
+            while (n < max && s[n] != 0) n++;
+            if (n == max) return 0;   /* no NUL terminator within the region */
+            *out_len = n;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* __vatr_print(byte*) / puts(byte*): print the NUL-terminated string. The
+ * pointer comes from untrusted bytecode, so it must be validated against the
+ * registered regions before any dereference (the VM's safety contract: never
+ * SEGV on malicious bytecode). */
 static uint64_t native_print(NativeCtx *ctx, uint64_t *args, int nargs) {
-    if (nargs < 1 || args[0] == 0) {
+    size_t slen;
+    if (nargs < 1 || args[0] == 0 ||
+        !native_string_ok(ctx, (uintptr_t)args[0], &slen)) {
         vatr_error_set(ctx->err, VATR_ERR_CODEGEN, 0, 0,
-                       "VM Runtime Error: null string pointer");
+                       "VM Runtime Error: string pointer out of bounds");
         ctx->failed = 1;
         return 0;
     }
-    fputs((const char *)(uintptr_t)args[0], stdout);
+    fwrite((const void *)(uintptr_t)args[0], 1, slen, stdout);
     fputc('\n', stdout);
     return 0;
 }
 static uint64_t native_puts(NativeCtx *ctx, uint64_t *args, int nargs) {
-    if (nargs < 1 || args[0] == 0) {
+    size_t slen;
+    if (nargs < 1 || args[0] == 0 ||
+        !native_string_ok(ctx, (uintptr_t)args[0], &slen)) {
         vatr_error_set(ctx->err, VATR_ERR_CODEGEN, 0, 0,
-                       "VM Runtime Error: null string pointer");
+                       "VM Runtime Error: string pointer out of bounds");
         ctx->failed = 1;
         return 0;
     }
-    return (uint64_t)puts((const char *)(uintptr_t)args[0]);
+    fwrite((const void *)(uintptr_t)args[0], 1, slen, stdout);
+    fputc('\n', stdout);
+    return 0;
 }
 static uint64_t native_malloc(NativeCtx *ctx, uint64_t *args, int nargs) {
     if (nargs < 1) return 0;
@@ -365,18 +404,21 @@ static uint64_t native_malloc(NativeCtx *ctx, uint64_t *args, int nargs) {
         ctx->failed = 1;
         return 0;
     }
-    reg_add(ctx, (uintptr_t)p, sz);
+    reg_add(ctx, (uintptr_t)p, sz, 1);
     return (uint64_t)(uintptr_t)p;
 }
 static uint64_t native_free(NativeCtx *ctx, uint64_t *args, int nargs) {
     if (nargs < 1 || args[0] == 0) return 0;
     uintptr_t p = (uintptr_t)args[0];
     int found = 0;
+    /* Only a malloc'd (heap-owned) block may be freed. Reject the interpreter's
+     * own regions (value stack, string blob): freeing those causes UAF and
+     * double-free of memory the interpreter is still using. */
     for (size_t i = 0; i < ctx->nregs; i++)
-        if (ctx->regs[i].base == p) { found = 1; break; }
+        if (ctx->regs[i].base == p) { found = ctx->regs[i].heap_owned; break; }
     if (!found) {
         vatr_error_set(ctx->err, VATR_ERR_CODEGEN, 0, 0,
-                       "VM Runtime Error: free of invalid pointer");
+                       "VM Runtime Error: free of invalid or non-heap pointer");
         ctx->failed = 1;
         return 0;
     }
@@ -425,8 +467,8 @@ int vatr_vm_run(const VatrVm *vm, int trace, int64_t *ret, VatrError *err) {
     ctx.str_blob = vm->str_blob;
     ctx.str_len = vm->str_len;
     ctx.err = err;
-    reg_add(&ctx, (uintptr_t)vm->str_blob, vm->str_len);
-    reg_add(&ctx, (uintptr_t)stack, VM_STACK_CAP * sizeof(uint64_t));
+    reg_add(&ctx, (uintptr_t)vm->str_blob, vm->str_len, 0);
+    reg_add(&ctx, (uintptr_t)stack, VM_STACK_CAP * sizeof(uint64_t), 0);
 
     /* helper macro: report a runtime error and unwind (never returns) */
 #define VM_FAIL(...) return vm_rt_err(err, stack, ctx.regs, __VA_ARGS__)
@@ -800,7 +842,7 @@ int vatr_vm_run(const VatrVm *vm, int trace, int64_t *ret, VatrError *err) {
             }
             uint64_t payloads[16];
             for (uint8_t i = 0; i < n; i++) payloads[n - 1 - i] = stack[--sp];
-            if (total == 0) VM_FAIL("enum ctor: zero size");
+            if (total < 4) VM_FAIL("enum ctor: size too small for 4-byte tag");
             uint8_t *p = (uint8_t *)malloc(total);
             if (!p) VM_FAIL("enum ctor: malloc failed");
             uint32_t t = (uint32_t)tag;
@@ -815,7 +857,7 @@ int vatr_vm_run(const VatrVm *vm, int trace, int64_t *ret, VatrError *err) {
                 }
                 memcpy(p + uoff + poff[i], &payloads[i], sz);
             }
-            reg_add(&ctx, (uintptr_t)p, total);
+            reg_add(&ctx, (uintptr_t)p, total, 1);
             PUSH((uint64_t)(uintptr_t)p);
             pc += 6 + 2 * n;
             break;

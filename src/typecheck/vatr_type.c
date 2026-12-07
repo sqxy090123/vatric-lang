@@ -333,7 +333,20 @@ static VatrType *resolve_type(TC *tc, const VatrNode *node) {
     }
     case VATR_NODE_TYPE_ARRAY: {
         VatrType *elem = resolve_type(tc, node->u.type_array.elem);
-        uint64_t len = tok_to_u64(&node->u.type_array.size->u.int_lit.tok);
+        /* The array length is read from the size node's int-lit token. The size
+         * node may be NULL (e.g. `[i32; ]`) or a non-int expression such as
+         * `m::N` (SCOPED_REF). Reading u.int_lit.tok on the wrong node kind
+         * would alias a different union member and yield a bogus pointer, so
+         * validate both the presence and the kind before reading. */
+        const VatrNode *sznode = node->u.type_array.size;
+        uint64_t len = 0;
+        if (!sznode) {
+            type_error(tc, node, "array type missing length");
+        } else if (sznode->kind != VATR_NODE_INT_LIT) {
+            type_error(tc, node, "array length must be an integer literal");
+        } else {
+            len = tok_to_u64(&sznode->u.int_lit.tok);
+        }
         VatrType *t = mk_type(tc, VATR_TYPE_ARRAY, 0, elem ? elem->align : 1);
         t->elem = elem;
         t->array_len = (size_t)len;
@@ -1655,6 +1668,19 @@ VatrTypeResult vatr_typecheck(const VatrNode *program, VatrArena *arena,
     for (size_t i = 0; i < items->count; i++) {
         const VatrNode *n = items->items[i];
         if (n->kind != VATR_NODE_FUNC && n->kind != VATR_NODE_KERNEL) continue;
+        /* Reject duplicate function/kernel names. Later, call resolution
+         * (find_func) and codegen resolve by NAME, always returning the FIRST
+         * same-name signature. If two same-name functions were both
+         * registered, a later one with fewer params would have its (shorter)
+         * param node list indexed against the first signature's param_count,
+         * reading past the end. Reject up front so codegen never runs. */
+        const VatrToken *dname = (n->kind == VATR_NODE_KERNEL)
+                                     ? &n->u.kernel.name : &n->u.func.name;
+        if (find_func(&tc, dname) != NULL) {
+            type_error(&tc, n, "duplicate function definition '%.*s'",
+                       (int)dname->length, dname->start);
+            continue;
+        }
         if (tc.func_count == tc.func_cap) {
             size_t nc = tc.func_cap ? tc.func_cap * 2 : 8;
             tc.funcs = (VatrFuncSig *)grow(&tc, tc.funcs, tc.func_count, nc,

@@ -264,11 +264,21 @@ static void ps_init(PtrSet *ps) {
 static void ps_ensure(PtrSet *ps) {
     if (ps->count < ps->cap) return;
     size_t nc = ps->cap ? ps->cap * 2 : 4;
+    /* Grow three parallel arrays. realloc frees the old block as soon as it
+     * succeeds, so a later failure must not leave the earlier results dangling.
+     * Commit each successful realloc to ps immediately (via a temp), and only
+     * set oom when one actually fails -- at that point the already-grown arrays
+     * are consistent and every ps-> pointer is valid (never the freed old one). */
     char *nn = (char *)realloc(ps->names, nc * 64);
+    if (!nn) { ps->oom = 1; return; }
+    ps->names = nn;
     int *nw = (int *)realloc(ps->written, nc * sizeof(int));
+    if (!nw) { ps->oom = 1; return; }
+    ps->written = nw;
     int *nr = (int *)realloc(ps->read, nc * sizeof(int));
-    if (!nn || !nw || !nr) { ps->oom = 1; return; }
-    ps->names = nn; ps->written = nw; ps->read = nr; ps->cap = nc;
+    if (!nr) { ps->oom = 1; return; }
+    ps->read = nr;
+    ps->cap = nc;
 }
 
 static int ps_add(PtrSet *ps, const VatrToken *name) {

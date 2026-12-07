@@ -12,6 +12,9 @@ typedef struct Parser {
     size_t error_count;
     size_t error_cap;
     int fatal;
+    /* Recursion depth of the expression parser. Guards against stack
+     * exhaustion from adversarially nested parentheses (e.g.((((...))))). */
+    size_t depth;
     /* Set of known type names: builtin scalars plus struct names. Used to
      * disambiguate `type name;` declarations from expression statements. */
     VatrToken *type_names;
@@ -536,7 +539,24 @@ static VatrNode *parse_assign(Parser *p) {
     return lhs;
 }
 
-static VatrNode *parse_expr(Parser *p) { return parse_assign(p); }
+/* Max expression nesting depth. A deeply-nested input like "((((...))))" makes
+ * the recursive-descent parser recurse once per paren; beyond this bound we
+ * report an error instead of exhausting the host stack (a crash). */
+#define VATR_PARSE_MAX_DEPTH 100
+
+static VatrNode *parse_expr(Parser *p) {
+    /* Depth guard: parse_expr is the entry to the whole expression grammar
+     * (parse_assign -> ... -> parse_primary -> parse_expr for nested parens).
+     * Counting here bounds the recursion regardless of which path recursed. */
+    if (p->depth >= VATR_PARSE_MAX_DEPTH) {
+        parse_error(p, cur(p), "expression nested too deeply");
+        return NULL;
+    }
+    p->depth++;
+    VatrNode *r = parse_assign(p);
+    p->depth--;
+    return r;
+}
 
 /* --- types ------------------------------------------------------------ */
 
@@ -1047,7 +1067,12 @@ static VatrNode *parse_enum(Parser *p) {
     while (cur_kind(p) != VATR_TOK_RBRACE && cur_kind(p) != VATR_TOK_EOF) {
         const VatrToken *vt = cur(p);
         VatrNode *v = new_node(p, VATR_NODE_ENUM_VARIANT, vt);
-        v->u.enum_variant.name = *expect(p, VATR_TOK_IDENTIFIER);
+        /* expect() can return NULL on a malformed enum (e.g. `enum E { , }`).
+         * Dereferencing it unconditionally would crash the compiler, so guard
+         * and fall back to an empty token (the parse error is already recorded
+         * by expect). */
+        const VatrToken *vname = expect(p, VATR_TOK_IDENTIFIER);
+        v->u.enum_variant.name = vname ? *vname : (VatrToken){0};
         v->u.enum_variant.payloads.count = 0;
         v->u.enum_variant.payloads.cap = 0;
         v->u.enum_variant.payloads.items = NULL;
@@ -1152,6 +1177,7 @@ VatrParseResult vatr_parse(const VatrToken *tokens, size_t token_count,
     p.error_count = 0;
     p.error_cap = 0;
     p.fatal = 0;
+    p.depth = 0;
     p.type_names = NULL;
     p.type_name_count = 0;
     p.type_name_cap = 0;

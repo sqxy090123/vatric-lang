@@ -2603,6 +2603,31 @@ i32 compile_program(ast::Program* prog, VecU8* code, VecFunc* funcs, byte** err_
     u64 i = 0;
     while (i < nf) {
         ast::FuncDecl* fd = prog->funcs[i];
+        /* Reject duplicate function names. CALL resolution (func_lookup) always
+         * returns the FIRST same-name function, so a later duplicate would be
+         * unreachable and its body indexed against the wrong signature.
+         * Reject up front. */
+        u64 dup = 0;
+        u64 k = 0;
+        while (k < i) {
+            if (lx::streq(fnames[k], fd->name) != 0) { dup = 1; }
+            k = k + 1;
+        }
+        if (dup != 0) {
+            if (sctx.has_error == 0) {
+                sctx.has_error = 1;
+                sctx.error_msg = "error: duplicate function definition";
+            }
+        }
+        /* The VM function record stores n_params as a single byte. A function
+         * with more than 255 parameters would truncate and mis-index the param
+         * types, so reject it as a codegen error instead. */
+        if (fd->nparams > 255) {
+            if (sctx.has_error == 0) {
+                sctx.has_error = 1;
+                sctx.error_msg = "error: function has more than 255 parameters";
+            }
+        }
         fnames[i] = fd->name;
         FuncRec r;
         r.name = fd->name;
@@ -2613,6 +2638,13 @@ i32 compile_program(ast::Program* prog, VecU8* code, VecFunc* funcs, byte** err_
         r.code_len = 0;
         vf_push(funcs, r);
         i = i + 1;
+    }
+    /* If pass 1 recorded a fatal error (duplicate name / too many params),
+     * abort before emitting any bodies so the driver reports it cleanly. */
+    if (sctx.has_error != 0) {
+        if (err_msg != 0) { *err_msg = sctx.error_msg; }
+        free(fnames);
+        return 1;
     }
 
     /* pass 2: emit bodies into the shared blob */

@@ -551,7 +551,7 @@ static LLVMValueRef gen_float_lit(CG *cg, const VatrNode *node) {
     /* strip an f32/f64 suffix for strtod */
     char buf[64];
     size_t n = tok->length;
-    if (n > 64) n = 64;
+    if (n > sizeof(buf) - 1) n = sizeof(buf) - 1;   /* leave room for buf[n]='\0' */
     memcpy(buf, tok->start, n);
     if (n >= 3 && (memcmp(buf + n - 3, "f32", 3) == 0 ||
                    memcmp(buf + n - 3, "F32", 3) == 0)) {
@@ -1819,7 +1819,15 @@ static void emit_default_return(CG *cg, const VatrType *ret) {
 }
 
 static void build_function(CG *cg, const VatrNode *fn, const VatrFuncSig *sig) {
-    size_t np = sig->param_count;
+    /* Bound the loop by the SMALLER of the node's own param count and the
+     * resolved signature's param_count. We index BOTH fn->u.func.params.items[]
+     * (for names) and sig->params[] (for types) in this loop, so np must stay
+     * within both arrays. Normally they are equal (the typechecker now rejects
+     * duplicate function names, so sig resolved by name IS this node's own
+     * signature); the min() is defense-in-depth so a mismatch can never read
+     * past either list. Do NOT derive the node-list bound from sig alone. */
+    size_t np = fn->u.func.params.count;
+    if (np > sig->param_count) np = sig->param_count;
     LLVMTypeRef *pt = (LLVMTypeRef *)vatr_arena_calloc(
         cg->scratch, np ? np : 1, sizeof(LLVMTypeRef));
     for (size_t i = 0; i < np; i++) pt[i] = type_of(cg, sig->params[i]);

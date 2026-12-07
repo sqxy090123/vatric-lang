@@ -194,8 +194,16 @@ static void load_one(Loader *L, const char *path, const char *prefix,
         return;
     }
     /* Token `start`/`str_value` pointers reference the source buffer, which
-     * must outlive the parsed AST, so copy it into the arena first. */
-    char *src_arena = arena_strdup(L->arena, src);
+     * must outlive the parsed AST, so copy it into the arena first. Copy by
+     * the actual read length `len`, NOT strlen: a source with an embedded NUL
+     * byte would make arena_strdup stop early, leaving the lexer's [start,len)
+     * span pointing past a shorter arena buffer (out-of-bounds read). The
+     * lexer validates raw bytes, so it will reject the NUL cleanly. */
+    char *src_arena = (char *)vatr_arena_alloc(L->arena, len + 1);
+    if (src_arena) {
+        memcpy(src_arena, src, len);
+        src_arena[len] = '\0';
+    }
     free(src);
     if (!src_arena) {
         err_put(L, VATR_ERR_IO_OPEN_FAILED, 0, 0,
