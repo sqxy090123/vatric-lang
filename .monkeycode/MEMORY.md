@@ -395,7 +395,12 @@ future interactions.
     "small-element arrays not supported"。修复:array_elem_size 加 u32/i32 → 8(VM 槽)。
     【SHA-256 u32 重写】手动 & 0xFFFFFFFF 从 19 处降到 0(仅注释 1 处)。双后端 H0&0xFF=191、全 8 字之和
     &0xFF=247(VM/C/Python 三方一致)。
-    【性能对比 20万次 SHA-256 压缩】VM:u32 12.19s vs i64手动 10.07s(u32 慢 21%,因自动掩码在每个位运算后
-    都插入,比手写掩码多);C -O0:u32 0.257s vs i64 0.294s(u32 快 13%,native uint32_t vs int64_t+掩码);
-    C -O1/-O3:gcc 常量折叠整个基准(~0s),无法测掩码差异。结论:u32 代码极干净,VM 略慢(过度掩码,可优化
-    为仅 ADD/SUB/MUL/SHL 后掩码),C 略快。
+    【性能对比 20万次 SHA-256 压缩(防 gcc -O3 常量折叠后)】防折叠手法:基准循环用 u64 seed = malloc(1) 的
+    运行时地址作种子,sha_once(seed+i) 让每次迭代数据不同 → gcc -O3 无法编译期算出(两次运行 exit 随机不同
+    即证明非折叠);VM 是解释器本就不折叠。真实耗时:C -O3 u32 0.055s vs i64手动 0.092s(u32 快 ~40%);
+    VM u32 10.08s vs i64 10.16s(持平);编译(Vatric→C)~0.06s 同量级。
+    【VM 精确掩码优化(消除 u32 的 21% 回退)】原 Binary 后对所有 u32 op 都插 AND 0xFFFFFFFF(含 AND/OR/XOR/
+    SHR 这些本不需掩码的),u32 比 i64 手写慢 21%(12.19s vs 10.07s)。新增 u32_op_needs_mask(bop),只在真正
+    溢出的 ADD(0x0A)/SUB(0x0B)/MUL(0x0C)/SHL(0x30) 后掩码,位运算 BITAND(0x32)/BITOR(0x37)/BITXOR(0x36)/
+    SHR(0x31) 跳过 → u32 VM 回退归零(10.08s,与 i64 持平)。BitNot(~)仍需掩码(~翻转全部 64 位)。
+    注:创始人明确 VM 仅开发迭代用,最终要 Raw(原生机器码)极致性能(挖矿在 Raw 跑),基准必附防优化真实耗时。

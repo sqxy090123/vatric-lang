@@ -902,6 +902,18 @@ u8 type_has_u32(byte* ty) {
 
 u8 op_call_native() { return 0x2C; }   /* CALL_NATIVE nid_lo nid_hi nargs rt */
 
+/* Does this binary opcode need a truncating AND 0xFFFFFFFF to keep a u32
+ * result in range? Only ops that can grow beyond 32 bits do: ADD/SUB/MUL/SHL.
+ * Bitwise AND/OR/XOR of two in-range u32 values stay in range, and SHR only
+ * shrinks, so masking those is wasted VM work. */
+u8 u32_op_needs_mask(u8 bop) {
+    if (bop == op_add()) { return 1; }
+    if (bop == op_sub()) { return 1; }
+    if (bop == op_mul()) { return 1; }
+    if (bop == op_shl()) { return 1; }
+    return 0;
+}
+
 /* Map a builtin/native function name to its VM native id, or 0xFFFF if the
  * name is not a registered native (then it is a normal Vatric function call). */
 u64 native_lookup(byte* name) {
@@ -1373,13 +1385,16 @@ void emit_expr(VecU8* c, Ctx* ctx, ast::Expr* e) {
             }
             emit_expr(c, ctx, lhs);
             emit_expr(c, ctx, rhs);
-            emit_u8(c, binop_opcode(op));
+            u8 bop = binop_opcode(op);
+            emit_u8(c, bop);
             /* u32 auto-truncation: the VM stores a u32 in an 8-byte slot as a
-             * masked i64, so after any arithmetic/bitwise/shift on u32 operands
-             * we AND with 0xFFFFFFFF to emulate 32-bit overflow. Bitwise
-             * AND/OR/XOR of two 32-bit values are already in range (the extra
-             * mask is harmless); ADD/SUB/MUL/SHL genuinely need it. */
-            if (expr_is_u32(ctx, lhs) != 0 || expr_is_u32(ctx, rhs) != 0) {
+             * masked i64, so after an arithmetic op that can exceed 32 bits we
+             * AND with 0xFFFFFFFF to emulate 32-bit overflow. Only ADD/SUB/MUL/
+             * SHL can overflow. Bitwise AND/OR/XOR of two 32-bit values stay in
+             * range, and SHR only shrinks -- masking those would be wasted VM
+             * work (it cost ~20% on the SHA-256 benchmark), so skip them. */
+            if ((expr_is_u32(ctx, lhs) != 0 || expr_is_u32(ctx, rhs) != 0)
+                && u32_op_needs_mask(bop) != 0) {
                 emit_u8(c, op_push_u64());
                 emit_u64(c, 0xFFFFFFFF);
                 emit_u8(c, op_bitand());

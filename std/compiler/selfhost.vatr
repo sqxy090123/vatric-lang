@@ -3391,6 +3391,18 @@ u8 op_call_native() { return 0x2C; }
 
 
 
+
+
+u8 u32_op_needs_mask(u8 bop) {
+    if (bop == op_add()) { return 1; }
+    if (bop == op_sub()) { return 1; }
+    if (bop == op_mul()) { return 1; }
+    if (bop == op_shl()) { return 1; }
+    return 0;
+}
+
+
+
 u64 native_lookup(byte* name) {
     if (streq(name, "malloc") != 0) { return 2; }   
     if (streq(name, "free") != 0) { return 3; }     
@@ -3860,13 +3872,16 @@ void emit_expr(VecU8* c, Ctx* ctx, Expr* e) {
             }
             emit_expr(c, ctx, lhs);
             emit_expr(c, ctx, rhs);
-            emit_u8(c, binop_opcode(op));
+            u8 bop = binop_opcode(op);
+            emit_u8(c, bop);
             
 
 
 
 
-            if (expr_is_u32(ctx, lhs) != 0 || expr_is_u32(ctx, rhs) != 0) {
+
+            if ((expr_is_u32(ctx, lhs) != 0 || expr_is_u32(ctx, rhs) != 0)
+                && u32_op_needs_mask(bop) != 0) {
                 emit_u8(c, op_push_u64());
                 emit_u64(c, 0xFFFFFFFF);
                 emit_u8(c, op_bitand());
