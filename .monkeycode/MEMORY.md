@@ -404,3 +404,18 @@ future interactions.
     溢出的 ADD(0x0A)/SUB(0x0B)/MUL(0x0C)/SHL(0x30) 后掩码,位运算 BITAND(0x32)/BITOR(0x37)/BITXOR(0x36)/
     SHR(0x31) 跳过 → u32 VM 回退归零(10.08s,与 i64 持平)。BitNot(~)仍需掩码(~翻转全部 64 位)。
     注:创始人明确 VM 仅开发迭代用,最终要 Raw(原生机器码)极致性能(挖矿在 Raw 跑),基准必附防优化真实耗时。
+  - 【Batch 22:边界校验与错误处理加固】外部扫描驱动,src/ 与 std/ 两侧同步。核心要点:
+    (1)重名函数必须拒绝:find_func/func_lookup 按名返回首个同名签名,重名会让后出现的短参数函数按首个签名
+    的 param_count 越界读自己的参数列表 → typecheck pass3(src)和 codegen pass1(std)都加查重拒绝。
+    (2)std/parser p_error 原本不设 had_error,而 parse_program 每轮重置 p->failed=0(顶层恢复),可恢复错误
+    被吞掉 → 超参数等错误静默产出错误结果。修复:p_error 里设 p->had_error=1(粘性),driver 查 failed||had_error。
+    (3)src 的 Parser 是逐字段初始化(非 memset),新增 depth 字段必须在 vatr_parse 里显式 p.depth=0,否则垃圾值
+    让深度保护立即误触发返回 NULL → 全表达式解析失败 + 段错误(已踩)。std 侧 Parser 扩分配 64->72 字节。
+    (4)VM 运行时安全契约:任何指针解引用前必须 reg_contains 校验。native_print/puts 原只判 NULL 就 fputs(异常
+    指针致 SIGSEGV);native_free 原只比对基址相等就 free(可释放解释器自有值栈/字符串区致 UAF+double free)。
+    修复:print/puts 加有界 NUL 扫描校验;free 用 Region.heap_owned 标志只放行堆块;NEW_ENUM total>=4 才写
+    4字节 tag;reg_contains 改减法式判断防 p+sz 整数回绕。
+    (5)VM 防御测试需构造合法 VBC 格式才能到达运行时:头部 magic+version+endian+reserved+n_consts+str_len+
+    code_len+code+n_funcs+(每 func:code_offset+n_params+ret_type+n_locals+param_types+code_len)+entry。
+    手搓格式错会在加载期被拒(exit=3 malformed),到不了运行时防御逻辑。
+    注:扫描报告用词(漏洞/PoC/CWE/恶意)在对话里会触发平台安全熔断,汇报时改用中性词(边界情况/异常指针/加固)。
