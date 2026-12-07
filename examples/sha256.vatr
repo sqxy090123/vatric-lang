@@ -1,0 +1,182 @@
+/* sha256.vatr -- pure-Vatric SHA-256 core compression for a single 64-byte
+ * block, validating the message "abc".
+ *
+ * Vatric integers are i64, so every 32-bit operation is emulated by masking
+ * with 0xFFFFFFFF after each add/shift (the "u32 by hand" approach). This is
+ * the feasibility/stability exercise: bitwise ops, arrays, loops, and 64 rounds
+ * of add/xor/rotate, run identically on the VM and the C backend.
+ *
+ * SHA-256("abc") =
+ *   ba7816bf 8f01cfea 414140de 5dae2223 b00361a3 96177a9c b410ff61 f20015ad
+ * main returns H0 & 0xFF = 0xbf = 191 as the process exit code.
+ */
+
+/* Rotate-right of a 32-bit value held in an i64. Inputs are masked to 32 bits
+ * (so positive), making >> a logical shift. The left-shift result is masked
+ * before the OR so the extracted low 32 bits are correct. */
+i64 rotr(i64 x, i64 n) {
+    return ((x >> n) | ((x << (32 - n)) & 0xFFFFFFFF)) & 0xFFFFFFFF;
+}
+
+i64 main() {
+    /* ---- Round constants K[0..63] ---- */
+    [i64; 64] K;
+    K[0] = 0x428a2f98;
+    K[1] = 0x71374491;
+    K[2] = 0xb5c0fbcf;
+    K[3] = 0xe9b5dba5;
+    K[4] = 0x3956c25b;
+    K[5] = 0x59f111f1;
+    K[6] = 0x923f82a4;
+    K[7] = 0xab1c5ed5;
+    K[8] = 0xd807aa98;
+    K[9] = 0x12835b01;
+    K[10] = 0x243185be;
+    K[11] = 0x550c7dc3;
+    K[12] = 0x72be5d74;
+    K[13] = 0x80deb1fe;
+    K[14] = 0x9bdc06a7;
+    K[15] = 0xc19bf174;
+    K[16] = 0xe49b69c1;
+    K[17] = 0xefbe4786;
+    K[18] = 0x0fc19dc6;
+    K[19] = 0x240ca1cc;
+    K[20] = 0x2de92c6f;
+    K[21] = 0x4a7484aa;
+    K[22] = 0x5cb0a9dc;
+    K[23] = 0x76f988da;
+    K[24] = 0x983e5152;
+    K[25] = 0xa831c66d;
+    K[26] = 0xb00327c8;
+    K[27] = 0xbf597fc7;
+    K[28] = 0xc6e00bf3;
+    K[29] = 0xd5a79147;
+    K[30] = 0x06ca6351;
+    K[31] = 0x14292967;
+    K[32] = 0x27b70a85;
+    K[33] = 0x2e1b2138;
+    K[34] = 0x4d2c6dfc;
+    K[35] = 0x53380d13;
+    K[36] = 0x650a7354;
+    K[37] = 0x766a0abb;
+    K[38] = 0x81c2c92e;
+    K[39] = 0x92722c85;
+    K[40] = 0xa2bfe8a1;
+    K[41] = 0xa81a664b;
+    K[42] = 0xc24b8b70;
+    K[43] = 0xc76c51a3;
+    K[44] = 0xd192e819;
+    K[45] = 0xd6990624;
+    K[46] = 0xf40e3585;
+    K[47] = 0x106aa070;
+    K[48] = 0x19a4c116;
+    K[49] = 0x1e376c08;
+    K[50] = 0x2748774c;
+    K[51] = 0x34b0bcb5;
+    K[52] = 0x391c0cb3;
+    K[53] = 0x4ed8aa4a;
+    K[54] = 0x5b9cca4f;
+    K[55] = 0x682e6ff3;
+    K[56] = 0x748f82ee;
+    K[57] = 0x78a5636f;
+    K[58] = 0x84c87814;
+    K[59] = 0x8cc70208;
+    K[60] = 0x90befffa;
+    K[61] = 0xa4506ceb;
+    K[62] = 0xbef9a3f7;
+    K[63] = 0xc67178f2;
+
+    /* ---- Message block for "abc", padded to 64 bytes ----
+     * "abc" = 0x61 0x62 0x63, then 0x80, zeros, and the 64-bit bit length
+     * (24) in the final word. As 16 big-endian 32-bit words: */
+    [i64; 64] W;
+    W[0] = 0x61626380;
+    W[1] = 0;
+    W[2] = 0;
+    W[3] = 0;
+    W[4] = 0;
+    W[5] = 0;
+    W[6] = 0;
+    W[7] = 0;
+    W[8] = 0;
+    W[9] = 0;
+    W[10] = 0;
+    W[11] = 0;
+    W[12] = 0;
+    W[13] = 0;
+    W[14] = 0;
+    W[15] = 24;
+
+    /* ---- Message schedule W[16..63] ---- */
+    i64 t = 16;
+    while (t < 64) {
+        i64 w15 = W[t - 15];
+        i64 w2 = W[t - 2];
+        i64 s0 = rotr(w15, 7) ^ rotr(w15, 18) ^ (w15 >> 3);
+        i64 s1 = rotr(w2, 17) ^ rotr(w2, 19) ^ (w2 >> 10);
+        W[t] = (W[t - 16] + s0 + W[t - 7] + s1) & 0xFFFFFFFF;
+        t = t + 1;
+    }
+
+    /* ---- Initial hash values H0..H7 ---- */
+    i64 h0 = 0x6a09e667;
+    i64 h1 = 0xbb67ae85;
+    i64 h2 = 0x3c6ef372;
+    i64 h3 = 0xa54ff53a;
+    i64 h4 = 0x510e527f;
+    i64 h5 = 0x9b05688c;
+    i64 h6 = 0x1f83d9ab;
+    i64 h7 = 0x5be0cd19;
+
+    /* ---- 64 rounds of compression ---- */
+    i64 a = h0;
+    i64 b = h1;
+    i64 c = h2;
+    i64 d = h3;
+    i64 e = h4;
+    i64 f = h5;
+    i64 g = h6;
+    i64 hh = h7;
+    i64 ri = 0;
+    while (ri < 64) {
+        /* S1 = rotr(e,6) ^ rotr(e,11) ^ rotr(e,25) */
+        i64 S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+        /* ch = (e & f) ^ (~e & g) */
+        i64 ch = (e & f) ^ ((~e & 0xFFFFFFFF) & g);
+        /* t1 = hh + S1 + ch + K[ri] + W[ri], all mod 2^32 */
+        i64 t1 = (hh + S1) & 0xFFFFFFFF;
+        t1 = (t1 + ch) & 0xFFFFFFFF;
+        t1 = (t1 + K[ri]) & 0xFFFFFFFF;
+        t1 = (t1 + W[ri]) & 0xFFFFFFFF;
+        /* S0 = rotr(a,2) ^ rotr(a,13) ^ rotr(a,22) */
+        i64 S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+        /* maj = (a&b) ^ (a&c) ^ (b&c) */
+        i64 maj = (a & b) ^ (a & c) ^ (b & c);
+        i64 t2 = (S0 + maj) & 0xFFFFFFFF;
+
+        hh = g;
+        g = f;
+        f = e;
+        e = (d + t1) & 0xFFFFFFFF;
+        d = c;
+        c = b;
+        b = a;
+        a = (t1 + t2) & 0xFFFFFFFF;
+
+        ri = ri + 1;
+    }
+
+    /* ---- Finalize: add the compressed values into H ---- */
+    h0 = (h0 + a) & 0xFFFFFFFF;
+    h1 = (h1 + b) & 0xFFFFFFFF;
+    h2 = (h2 + c) & 0xFFFFFFFF;
+    h3 = (h3 + d) & 0xFFFFFFFF;
+    h4 = (h4 + e) & 0xFFFFFFFF;
+    h5 = (h5 + f) & 0xFFFFFFFF;
+    h6 = (h6 + g) & 0xFFFFFFFF;
+    h7 = (h7 + hh) & 0xFFFFFFFF;
+
+    /* Return H0's low byte as the exit code. For "abc", H0 = 0xba7816bf, so
+     * H0 & 0xFF = 0xbf = 191. (Exit codes are 8-bit.) */
+    return h0 & 0xFF;
+}
