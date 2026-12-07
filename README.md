@@ -502,6 +502,19 @@ Vatric 的自举不仅是里程碑，更是持续的**自我优化与自我检�
 - **VM 字符串字面量支持**（任务 18.1 前置）：Vatric 的字符串字面量此前只在 C 后端可用（原生 C 字符串），VM 后端 `emit_expr` 无 `StrLit` case → 字面量不发射 → 变量得 0 → 空指针解引用。补齐：codegen 加字符串池（`strtab` 去重 + `intern_string`），`StrLit` 发射 `PUSH_STR <const_idx>`（opcode 0x05，VM 早已内置：按 const 索引查 string blob 压指针）；`assemble` 写入 const 表（tag=VBC_T_STR + blob offset）与 string blob。**关键坑**：最初用 `byte***` out-param 从 compile_program 传字符串表给 driver，而 **cemit 无法发射三级指针**（Batch 15 payload enum 同坑），导致编译器编译自身时整个 compile_program 函数体被丢到文件作用域、自举 C 编译失败。改用 `struct StrTab { byte** data; u64 n; }` 指针传递（cemit 安全）。**验收**：`my_strlen("hello")+my_strlen("")+my_strlen("Vatric systems language")` → **28**（VM/C 一致）。
 - **性能基准**（任务 18.3）：1000 万次斐波那契（mod 1e9+7）密集循环。**编译**（mother 生成 C）0.044s；**C 后端**（gcc -O3）执行 **0.044s**；**VM 后端**执行 **0.461s**。VM 约为 C -O3 的 **10 倍**耗时（栈式解释器 vs 原生码，符合预期量级），双后端结果一致（exit 182）。
 
+## Batch 19：原生 u32/i32 类型与自动截断
+
+- **u32/i32 类型**：类型系统是字符串制（"i64"/"u8"/"u32"），新增 u32/i32 只需：`size_of_type`/`array_elem_size` 把 u32/i32 当 8 字节（VM 槽，存掩码 i64）；`cemit.out_ctype_base` 加 `u32→uint32_t`（i32→int32_t 原有）；parser 的 `as` cast 加 u32。**VM codegen 自动截断**：新增 `expr_is_u32`/`type_has_u32`，在每个 Binary/BitNot/AssignStmt/IndexStore 发射后，若操作数或目标是 u32，自动插入 `AND 0xFFFFFFFF`（模拟 32 位溢出）。C 后端 uint32_t 原生截断，无需插入。
+- **SHA-256 用 u32 重写**（任务 18.2 重构）：`examples/sha256.vatr` 全部改用 u32，**手动 `& 0xFFFFFFFF` 从 19 处降到 0**（仅注释残留 1 处），代码像 C 一样干净。
+- **关键坑**：① cemit **无法发射函数体内的裸嵌套块 `{ byte* bt = ...; }`**（会把整个函数体丢到文件作用域，自举破裂）——IndexStore 掩码改用 `type_has_u32` helper 避免裸块；② 加 `expr_is_u32` 时误改了 `expr_is_float`（AsCast 查 u32、多了 Index case）→ 严格 float 检查误判，已修复并拆分两函数。
+- **验收**：u32 版 SHA-256 双后端 H0&0xFF=**191**、全 8 字之和&0xFF=**247**（VM/C/Python 三方一致）；定点自举 INTACT，CTest 5/5。
+- **性能对比（20 万次 SHA-256 压缩）**：
+  | 后端 | u32 原生 | i64 手动掩码 | 结论 |
+  |---|---|---|---|
+  | VM | 12.19s | 10.07s | u32 慢 ~21%（自动掩码在每个位运算后都插入，比手写更多） |
+  | C gcc -O0 | 0.257s | 0.294s | u32 快 ~13%（native uint32_t vs int64_t+掩码） |
+  | C gcc -O3 | ~0s | ~0s | gcc 常量折叠整个基准，无法测掩码差异 |
+
 ## Batch 15：match 的 payload 绑定（让 `INT(v) =>` 双端可用）
 
 - **f64 payload 报错调查**：`enum_match.vatr` 在三个编译器全挂，根因**与枚举无关**——是 **float 字面量 `2.5` 不被词法化**：`scan_digit` 遇 `.` 停止（`.` 被当作 DOT 成员访问），`2.5` → `2 . 5`。`f64` 作为**类型**是支持的（`f64 x = 5` 可编译）。补 float 字面量需 FLOAT token + 词法 + 解析 + f64 算术，是独立特性（暂缓）。

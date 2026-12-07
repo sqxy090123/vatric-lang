@@ -417,9 +417,10 @@ ast::Expr* parse_primary(Parser* p) {
                     if (lx::streq(ty.value, "i64") == 0 &&
                         lx::streq(ty.value, "i32") == 0 &&
                         lx::streq(ty.value, "u64") == 0 &&
+                        lx::streq(ty.value, "u32") == 0 &&
                         lx::streq(ty.value, "u8") == 0 &&
                         lx::streq(ty.value, "f64") == 0) {
-                        p_error(p, "'as' supports i64/i32/u64/u8/f64", ty);
+                        p_error(p, "'as' supports i64/i32/u64/u32/u8/f64", ty);
                         return 0;
                     }
                     e = ast::new_as_cast(p->a, e, ty.value);

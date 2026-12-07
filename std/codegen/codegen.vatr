@@ -435,6 +435,11 @@ u64 array_elem_size(Ctx* ctx, byte* ty) {
     /* i64 / u64 -> 8 bytes */
     if (en == 3 && ty[1] == 'i' && ty[2] == '6' && ty[3] == '4') { return 8; }
     if (en == 3 && ty[1] == 'u' && ty[2] == '6' && ty[3] == '4') { return 8; }
+    /* u32 / i32 -> 8 bytes in the VM (one slot, stored as a masked i64), even
+     * though the C backend emits a 4-byte uint32_t/int32_t. Each backend is
+     * self-consistent: the VM strides by one 8-byte slot, C by sizeof(u32). */
+    if (en == 3 && ty[1] == 'u' && ty[2] == '3' && ty[3] == '2') { return 8; }
+    if (en == 3 && ty[1] == 'i' && ty[2] == '3' && ty[3] == '2') { return 8; }
     /* struct element ("[Point; 5]") -> the struct's registered size. This lets
      * struct arrays map onto contiguous full-size elements, matching the C
      * backend's native layout (sizeof(elem) stride) bit-for-bit. */
@@ -838,6 +843,61 @@ u8 expr_is_float(Ctx* ctx, ast::Expr* e) {
         }
         _ => { return 0; }
     }
+}
+
+/* Is `e` a u32-typed expression? u32 arithmetic auto-truncates to 32 bits in
+ * the VM (an AND 0xFFFFFFFF is emitted after each op), so codegen must know
+ * which expressions carry the u32 type. Mirrors expr_is_float's structure:
+ * a comparison yields i64 (0/1), not u32; any arithmetic/bitwise op with a u32
+ * operand yields u32. */
+u8 expr_is_u32(Ctx* ctx, ast::Expr* e) {
+    if (e == 0) { return 0; }
+    match (*e) {
+        ast::Expr::Var(name) => {
+            u64 slot = ctx_lookup(ctx, name);
+            if (slot != 255) {
+                if (lx::streq(ctx_type_of(ctx, slot), "u32") != 0) { return 1; }
+                return 0;
+            }
+            u64 gi = ctx_global_index(ctx, name);
+            if (gi == 255) { return 0; }
+            if (lx::streq(ctx->gtypes[gi], "u32") != 0) { return 1; }
+            return 0;
+        }
+        ast::Expr::Binary(lhs, op, rhs) => {
+            if (op == ast::BinOp::OP_EQ || op == ast::BinOp::OP_NE ||
+                op == ast::BinOp::OP_LT || op == ast::BinOp::OP_LE ||
+                op == ast::BinOp::OP_GT || op == ast::BinOp::OP_GE) {
+                return 0;
+            }
+            if (expr_is_u32(ctx, lhs) != 0) { return 1; }
+            if (expr_is_u32(ctx, rhs) != 0) { return 1; }
+            return 0;
+        }
+        ast::Expr::AsCast(_, ty) => {
+            if (lx::streq(ty, "u32") != 0) { return 1; }
+            return 0;
+        }
+        ast::Expr::Index(base, idx) => {
+            /* An element of a u32 array/pointer is u32. The base's type string
+             * is "[u32; N]" (array) or "u32*" (pointer); check for "u32". */
+            return type_has_u32(expr_type(ctx, base));
+        }
+        _ => { return 0; }
+    }
+}
+
+/* Does a type string denote u32 elements? True for "u32", "u32*", and
+ * "[u32; N]". Used to decide whether u32 array element stores need the
+ * truncating AND 0xFFFFFFFF. */
+u8 type_has_u32(byte* ty) {
+    if (ty == 0) { return 0; }
+    u64 k = 0;
+    while (ty[k] != 0) {
+        if (ty[k] == 'u' && ty[k + 1] == '3' && ty[k + 2] == '2') { return 1; }
+        k = k + 1;
+    }
+    return 0;
 }
 
 u8 op_call_native() { return 0x2C; }   /* CALL_NATIVE nid_lo nid_hi nargs rt */
@@ -1314,6 +1374,16 @@ void emit_expr(VecU8* c, Ctx* ctx, ast::Expr* e) {
             emit_expr(c, ctx, lhs);
             emit_expr(c, ctx, rhs);
             emit_u8(c, binop_opcode(op));
+            /* u32 auto-truncation: the VM stores a u32 in an 8-byte slot as a
+             * masked i64, so after any arithmetic/bitwise/shift on u32 operands
+             * we AND with 0xFFFFFFFF to emulate 32-bit overflow. Bitwise
+             * AND/OR/XOR of two 32-bit values are already in range (the extra
+             * mask is harmless); ADD/SUB/MUL/SHL genuinely need it. */
+            if (expr_is_u32(ctx, lhs) != 0 || expr_is_u32(ctx, rhs) != 0) {
+                emit_u8(c, op_push_u64());
+                emit_u64(c, 0xFFFFFFFF);
+                emit_u8(c, op_bitand());
+            }
         }
         ast::Expr::Call(name, args, nargs) => {
             /* Externs (malloc/free) dispatch through the VM's native registry
@@ -1413,9 +1483,15 @@ void emit_expr(VecU8* c, Ctx* ctx, ast::Expr* e) {
             emit_u8(c, op_neg());
         }
         ast::Expr::BitNot(inner) => {
-            /* `~x`: evaluate x, then bitwise complement. */
+            /* `~x`: evaluate x, then bitwise complement. For u32 the complement
+             * flips all 64 bits, so AND 0xFFFFFFFF keeps it a 32-bit value. */
             emit_expr(c, ctx, inner);
             emit_u8(c, op_bitnot());
+            if (expr_is_u32(ctx, inner) != 0) {
+                emit_u8(c, op_push_u64());
+                emit_u64(c, 0xFFFFFFFF);
+                emit_u8(c, op_bitand());
+            }
         }
         ast::Expr::LogNot(inner) => {
             /* `!x`: evaluate x, then logical not (nonzero -> 0, zero -> 1). */
@@ -1537,7 +1613,14 @@ void emit_stmt(VecU8* c, Ctx* ctx, ast::Stmt* s) {
         ast::Stmt::AssignStmt(name, value) => {
             u64 slot = ctx_lookup(ctx, name);
             emit_expr(c, ctx, value);
+            /* Assigning to a u32 variable truncates the value to 32 bits (the
+             * VM slot holds a masked i64). */
             if (slot != 255) {
+                if (lx::streq(ctx_type_of(ctx, slot), "u32") != 0) {
+                    emit_u8(c, op_push_u64());
+                    emit_u64(c, 0xFFFFFFFF);
+                    emit_u8(c, op_bitand());
+                }
                 emit_u8(c, op_store());
                 emit_slot(c, slot);
             } else {
@@ -1597,7 +1680,14 @@ void emit_stmt(VecU8* c, Ctx* ctx, ast::Stmt* s) {
             emit_u8(c, op_mul());
             emit_u8(c, op_add());
              emit_expr(c, ctx, value);
-             emit_u8(c, op_storef());
+             /* Storing into a u32 array element truncates the value to 32 bits.
+              * Check the base's element type for "u32" ("[u32; N]" / "u32*"). */
+             if (type_has_u32(expr_type(ctx, base)) != 0) {
+                 emit_u8(c, op_push_u64());
+                 emit_u64(c, 0xFFFFFFFF);
+                 emit_u8(c, op_bitand());
+             }
+              emit_u8(c, op_storef());
              /* STOREF moves ONE ELEMENT (stride), not a fixed 8: byte* writes 1
               * byte, i64* writes 8. Hardcoding 8 made byte* stores overflow the
               * malloc'd block's registered bounds (and write wrong-width data). */

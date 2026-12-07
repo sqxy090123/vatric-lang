@@ -22,6 +22,15 @@ future interactions.
 
 ## Entries
 
+[User Instruction Summary]
+- Date: 2026-12-06
+- Context: 项目创始人强制要求(从 Batch 18 SHA-256/基准测试起生效)
+- Instructions:
+  - 凡涉及算法、基准测试或性能压测的报告,必须提供明确的"耗时数据"。
+  - 必含: 编译耗时(Vatric->C)、C 后端执行耗时(gcc -O3)、VM 后端执行耗时。
+  - 如有不同数据规模,给出时间对比。
+  - 这是为了量化 Vatric 与纯 C 的性能差距、追踪优化效果。
+
 [Project Knowledge Summary]
 - Date: 2026-12-02
 - Context: Task 16+ true self-hosting roadmap (Rust-style Stage 0/1/2)
@@ -370,3 +379,23 @@ future interactions.
     【18.3 性能基准】1000万次斐波那契(mod 1e9+7):编译(mother生成C)0.044s;C后端(gcc -O3)执行0.044s;
     VM后端执行0.461s。VM 约为 C -O3 的 10 倍(栈式解释器 vs 原生码)。双后端结果一致(exit 182)。
     注:环境无 /usr/bin/time,用 shell 内建 time;无 rsync 用 tar;无 gdb 用增量隔离+调试打印。
+  - 【Batch 19:原生 u32/i32 类型 + 自动截断】类型系统是字符串制(类型名如 "i64"/"u32" 是 byte*)。
+    加 u32/i32 最小实现:①size_of_type/array_elem_size 把 u32/i32 当 8 字节(VM 槽,存掩码 i64;C 后端
+    uint32_t 是 4 字节,各后端自洽);②cemit.out_ctype_base 加 u32→uint32_t(i32→int32_t 原有);③parser 的 as
+    cast 加 u32;④VM codegen 自动截断:新增 expr_is_u32(仿 expr_is_float)+type_has_u32,在每个
+    Binary/BitNot/AssignStmt/IndexStore 发射后,若操作数/目标是 u32 自动插 AND 0xFFFFFFFF。
+    【关键坑1:cemit 不支持函数体内裸嵌套块】IndexStore 的 u32 掩码最初写成裸块 `{ byte* bt=...; ... }`,
+    cemit 无法发射裸块内声明 → 整个 emit_stmt 函数体被丢到文件作用域(jz_pos/c/ctx 全在函数外)→ 自举破裂。
+    修复:改用 type_has_u32 helper 避免裸块。教训:cemit 函数体内不要用裸 `{ }` 块包声明,提取成 helper。
+    【关键坑2:加 expr_is_u32 时误改 expr_is_float】两者结尾结构相同(AsCast+_+}),编辑 oldString 误匹配
+    expr_is_float,把它的 AsCast 从查 f64 改成查 u32、还误加了 Index case → 严格 float 检查把 W[0](u32 数组
+    元素)误判为 float → "cannot assign f64 to i64"。修复:恢复 expr_is_float 的 AsCast 查 f64、删其 Index;
+    Index case 只放 expr_is_u32。教训:两个相似函数结尾相同时,编辑要带独特上下文,改完 diff 检查没误伤。
+    【关键坑3:u32 数组是 narrow-array】array_elem_size 不认 u32 → 返 0 → narrow-array guard 报
+    "small-element arrays not supported"。修复:array_elem_size 加 u32/i32 → 8(VM 槽)。
+    【SHA-256 u32 重写】手动 & 0xFFFFFFFF 从 19 处降到 0(仅注释 1 处)。双后端 H0&0xFF=191、全 8 字之和
+    &0xFF=247(VM/C/Python 三方一致)。
+    【性能对比 20万次 SHA-256 压缩】VM:u32 12.19s vs i64手动 10.07s(u32 慢 21%,因自动掩码在每个位运算后
+    都插入,比手写掩码多);C -O0:u32 0.257s vs i64 0.294s(u32 快 13%,native uint32_t vs int64_t+掩码);
+    C -O1/-O3:gcc 常量折叠整个基准(~0s),无法测掩码差异。结论:u32 代码极干净,VM 略慢(过度掩码,可优化
+    为仅 ADD/SUB/MUL/SHL 后掩码),C 略快。

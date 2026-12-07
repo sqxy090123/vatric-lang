@@ -1491,9 +1491,10 @@ Expr* parse_primary(Parser* p) {
                     if (streq(ty.value, "i64") == 0 &&
                         streq(ty.value, "i32") == 0 &&
                         streq(ty.value, "u64") == 0 &&
+                        streq(ty.value, "u32") == 0 &&
                         streq(ty.value, "u8") == 0 &&
                         streq(ty.value, "f64") == 0) {
-                        p_error(p, "'as' supports i64/i32/u64/u8/f64", ty);
+                        p_error(p, "'as' supports i64/i32/u64/u32/u8/f64", ty);
                         return 0;
                     }
                     e = new_as_cast(p->a, e, ty.value);
@@ -2924,6 +2925,11 @@ u64 array_elem_size(Ctx* ctx, byte* ty) {
     
 
 
+    if (en == 3 && ty[1] == 'u' && ty[2] == '3' && ty[3] == '2') { return 8; }
+    if (en == 3 && ty[1] == 'i' && ty[2] == '3' && ty[3] == '2') { return 8; }
+    
+
+
     u64 si = 0;
     while (si < ctx->nsizes) {
         byte* sn = ctx->snames[si];
@@ -3324,6 +3330,61 @@ u8 expr_is_float(Ctx* ctx, Expr* e) {
         }
         _ => { return 0; }
     }
+}
+
+
+
+
+
+
+u8 expr_is_u32(Ctx* ctx, Expr* e) {
+    if (e == 0) { return 0; }
+    match (*e) {
+        Expr::Var(name) => {
+            u64 slot = ctx_lookup(ctx, name);
+            if (slot != 255) {
+                if (streq(ctx_type_of(ctx, slot), "u32") != 0) { return 1; }
+                return 0;
+            }
+            u64 gi = ctx_global_index(ctx, name);
+            if (gi == 255) { return 0; }
+            if (streq(ctx->gtypes[gi], "u32") != 0) { return 1; }
+            return 0;
+        }
+        Expr::Binary(lhs, op, rhs) => {
+            if (op == BinOp::OP_EQ || op == BinOp::OP_NE ||
+                op == BinOp::OP_LT || op == BinOp::OP_LE ||
+                op == BinOp::OP_GT || op == BinOp::OP_GE) {
+                return 0;
+            }
+            if (expr_is_u32(ctx, lhs) != 0) { return 1; }
+            if (expr_is_u32(ctx, rhs) != 0) { return 1; }
+            return 0;
+        }
+        Expr::AsCast(_, ty) => {
+            if (streq(ty, "u32") != 0) { return 1; }
+            return 0;
+        }
+        Expr::Index(base, idx) => {
+            
+
+            return type_has_u32(expr_type(ctx, base));
+        }
+        _ => { return 0; }
+    }
+}
+
+
+
+
+u8 type_has_u32(byte* ty) {
+    if (ty == 0) { return 0; }
+    u64 k = 0;
+    while (ty[k] != 0) {
+        if (ty[k] == 'u' && ty[k + 1] == '3' && ty[k + 2] == '2') { return 1; }
+        k = k + 1;
+    }
+    return 0;
 }
 
 u8 op_call_native() { return 0x2C; }   
@@ -3800,6 +3861,16 @@ void emit_expr(VecU8* c, Ctx* ctx, Expr* e) {
             emit_expr(c, ctx, lhs);
             emit_expr(c, ctx, rhs);
             emit_u8(c, binop_opcode(op));
+            
+
+
+
+
+            if (expr_is_u32(ctx, lhs) != 0 || expr_is_u32(ctx, rhs) != 0) {
+                emit_u8(c, op_push_u64());
+                emit_u64(c, 0xFFFFFFFF);
+                emit_u8(c, op_bitand());
+            }
         }
         Expr::Call(name, args, nargs) => {
             
@@ -3900,8 +3971,14 @@ void emit_expr(VecU8* c, Ctx* ctx, Expr* e) {
         }
         Expr::BitNot(inner) => {
             
+
             emit_expr(c, ctx, inner);
             emit_u8(c, op_bitnot());
+            if (expr_is_u32(ctx, inner) != 0) {
+                emit_u8(c, op_push_u64());
+                emit_u64(c, 0xFFFFFFFF);
+                emit_u8(c, op_bitand());
+            }
         }
         Expr::LogNot(inner) => {
             
@@ -4023,7 +4100,14 @@ void emit_stmt(VecU8* c, Ctx* ctx, Stmt* s) {
         Stmt::AssignStmt(name, value) => {
             u64 slot = ctx_lookup(ctx, name);
             emit_expr(c, ctx, value);
+            
+
             if (slot != 255) {
+                if (streq(ctx_type_of(ctx, slot), "u32") != 0) {
+                    emit_u8(c, op_push_u64());
+                    emit_u64(c, 0xFFFFFFFF);
+                    emit_u8(c, op_bitand());
+                }
                 emit_u8(c, op_store());
                 emit_slot(c, slot);
             } else {
@@ -4083,7 +4167,14 @@ void emit_stmt(VecU8* c, Ctx* ctx, Stmt* s) {
             emit_u8(c, op_mul());
             emit_u8(c, op_add());
              emit_expr(c, ctx, value);
-             emit_u8(c, op_storef());
+             
+
+             if (type_has_u32(expr_type(ctx, base)) != 0) {
+                 emit_u8(c, op_push_u64());
+                 emit_u64(c, 0xFFFFFFFF);
+                 emit_u8(c, op_bitand());
+             }
+              emit_u8(c, op_storef());
              
 
 
@@ -5272,6 +5363,7 @@ void out_ctype_base(CEmitCtx* cx, Out* o, byte* ty, u64 n) {
     if (n == 4 && ty[0] == 'b' && ty[1] == 'y' && ty[2] == 't' && ty[3] == 'e') { out_str(o, "uint8_t"); return; }
     if (n == 2 && ty[0] == 'u' && ty[1] == '8') { out_str(o, "uint8_t"); return; }
     if (n == 3 && ty[0] == 'i' && ty[1] == '3' && ty[2] == '2') { out_str(o, "int32_t"); return; }
+    if (n == 3 && ty[0] == 'u' && ty[1] == '3' && ty[2] == '2') { out_str(o, "uint32_t"); return; }
     if (n == 4 && ty[0] == 'v' && ty[1] == 'o' && ty[2] == 'i' && ty[3] == 'd') { out_str(o, "void"); return; }
     
 
