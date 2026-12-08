@@ -248,10 +248,48 @@ void xtbl_register(XTbl* tb, byte* sname, ast::FieldDef* fields, u64 nfields) {
 /* Byte size of a value of type string `ty`. Pointers are 8; i64/u64/i32/u32
  * are 8 (one slot, matching the VM); byte/u8 are 1; a struct name is its
  * registered size; unknown falls back to 8. */
+/* Digit value of a decimal char, as u64 (avoids u8->u64 widening, which
+ * Vatric's strict typing rejects). Mirrors codegen's arr_digit. */
+u64 x_arr_digit(u8 c) {
+    if (c == '0') { return 0; }
+    if (c == '1') { return 1; }
+    if (c == '2') { return 2; }
+    if (c == '3') { return 3; }
+    if (c == '4') { return 4; }
+    if (c == '5') { return 5; }
+    if (c == '6') { return 6; }
+    if (c == '7') { return 7; }
+    if (c == '8') { return 8; }
+    return 9;
+}
+
+/* Element count N of an array type "[elem; N]". Returns 1 if not an array. */
+u64 x_array_count(byte* ty) {
+    if (ty[0] != '[') { return 1; }
+    u64 i = 0;
+    while (ty[i] != 0 && ty[i] != ';') { i = i + 1; }
+    if (ty[i] != ';') { return 1; }
+    i = i + 1;
+    while (ty[i] == ' ') { i = i + 1; }
+    u64 v = 0;
+    while (ty[i] != 0 && ty[i] != ']') {
+        v = v * 10 + x_arr_digit(ty[i]);
+        i = i + 1;
+    }
+    return v;
+}
+
 u64 x_sizeof(XTbl* tb, byte* ty) {
     u64 n = 0;
     while (ty[n] != 0) { n = n + 1; }
     if (n > 0 && ty[n - 1] == '*') { return 8; }
+    /* Array "[elem; N]": total size = N * sizeof(elem). This is what a local
+     * array declaration reserves on the stack, so a[i] stays in bounds. */
+    if (n > 0 && ty[0] == '[') {
+        u64 count = x_array_count(ty);
+        u64 esz = x_stride(tb, ty);
+        return count * esz;
+    }
     if (n == 3 && ty[0] == 'i' && ty[1] == '6' && ty[2] == '4') { return 8; }
     if (n == 3 && ty[0] == 'u' && ty[1] == '6' && ty[2] == '4') { return 8; }
     if (n == 3 && ty[0] == 'i' && ty[1] == '3' && ty[2] == '2') { return 8; }
@@ -474,6 +512,41 @@ void xloc_bind(XLocals* t, byte* name, u64 slot) {
     t->offsets[t->count] = slot;
     t->sizes[t->count] = 8;
     t->count = t->count + 1;
+}
+
+/* Recursively assign a stack slot to every VarDecl in `s`, descending into
+ * nested blocks (if/while/for bodies, BlockStmt, match arms). `for` lowers to
+ * BlockStmt[init, WhileStmt], so its init declaration is found here too. */
+void xloc_scan(XLocals* t, ast::Stmt* s) {
+    match (*s) {
+        ast::Stmt::VarDecl(name, ty, init) => {
+            xloc_add(t, name, ty);
+        }
+        ast::Stmt::BlockStmt(body, n) => {
+            u64 i = 0;
+            while (i < n) { xloc_scan(t, body[i]); i = i + 1; }
+        }
+        ast::Stmt::IfStmt(cond, then_body, nthen, else_body, nelse) => {
+            u64 i = 0;
+            while (i < nthen) { xloc_scan(t, then_body[i]); i = i + 1; }
+            i = 0;
+            while (i < nelse) { xloc_scan(t, else_body[i]); i = i + 1; }
+        }
+        ast::Stmt::WhileStmt(cond, body, nbody) => {
+            u64 i = 0;
+            while (i < nbody) { xloc_scan(t, body[i]); i = i + 1; }
+        }
+        ast::Stmt::MatchStmt(expr, arms, nargs) => {
+            u64 i = 0;
+            while (i < nargs) {
+                ast::MatchArm* arm = arms[i];
+                u64 b = 0;
+                while (b < arm->nbody) { xloc_scan(t, arm->body[b]); b = b + 1; }
+                i = i + 1;
+            }
+        }
+        _ => { }
+    }
 }
 
 /* Assign the next (variable-sized) stack slot to `name` with declared type
@@ -1100,12 +1173,17 @@ void emit_x86_stmt(ce::Out* o, XLocals* t, ast::Stmt* s, u64 nparams) {
          * rax. All jumps are rsp-neutral, so they never disturb the 16-byte
          * alignment the call sites rely on. Labels are globally unique. */
         ast::Stmt::IfStmt(cond, then_body, nthen, else_body, nelse) => {
-            u64 lab = x_next_label(o);
+            /* Mint two DISTINCT ids: else_lab (where the cond-false jump goes)
+             * and end_lab (where the then-branch falls through to). Using a
+             * single lab/lab+1 pair collides once a nested match consumes an
+             * odd number of ids. */
+            u64 else_lab = x_next_label(o);
+            u64 end_lab = x_next_label(o);
             u64 i = 0;
             emit_x86_expr(o, t, cond, nparams);
             ce::out_str(o, "    test rax, rax\n");
             ce::out_str(o, "    jz .L");
-            ce::out_u64(o, lab);
+            ce::out_u64(o, else_lab);
             ce::out_str(o, "\n");
             i = 0;
             while (i < nthen) {
@@ -1113,12 +1191,12 @@ void emit_x86_stmt(ce::Out* o, XLocals* t, ast::Stmt* s, u64 nparams) {
                 i = i + 1;
             }
             if (else_body != 0) {
-                /* then-branch jumps past the else-branch (.L<lab>+1). */
+                /* then-branch jumps past the else-branch to the end. */
                 ce::out_str(o, "    jmp .L");
-                ce::out_u64(o, lab);
+                ce::out_u64(o, end_lab);
                 ce::out_str(o, "\n");
                 ce::out_str(o, ".L");
-                ce::out_u64(o, lab);
+                ce::out_u64(o, else_lab);
                 ce::out_str(o, ":\n");
                 i = 0;
                 while (i < nelse) {
@@ -1126,28 +1204,30 @@ void emit_x86_stmt(ce::Out* o, XLocals* t, ast::Stmt* s, u64 nparams) {
                     i = i + 1;
                 }
                 ce::out_str(o, ".L");
-                ce::out_u64(o, lab + 1);
+                ce::out_u64(o, end_lab);
                 ce::out_str(o, ":\n");
             } else {
                 ce::out_str(o, ".L");
-                ce::out_u64(o, lab);
+                ce::out_u64(o, else_lab);
                 ce::out_str(o, ":\n");
             }
         }
         ast::Stmt::WhileStmt(cond, body, nbody) => {
-            u64 lab = x_next_label(o);
-            /* .L<lab>   = condition test (loop top) -- continue target
-             * .L<lab>+1 = loop exit -- break target */
-            t->brk_lab[t->loop_depth] = lab + 1;
-            t->cont_lab[t->loop_depth] = lab;
+            /* Two DISTINCT ids: cond_lab (loop top -- continue target) and
+             * end_lab (loop exit -- break target). A single lab/lab+1 pair
+             * collides once a nested match consumes an odd number of ids. */
+            u64 cond_lab = x_next_label(o);
+            u64 end_lab = x_next_label(o);
+            t->brk_lab[t->loop_depth] = end_lab;
+            t->cont_lab[t->loop_depth] = cond_lab;
             t->loop_depth = t->loop_depth + 1;
             ce::out_str(o, ".L");
-            ce::out_u64(o, lab);
+            ce::out_u64(o, cond_lab);
             ce::out_str(o, ":\n");
             emit_x86_expr(o, t, cond, nparams);
             ce::out_str(o, "    test rax, rax\n");
             ce::out_str(o, "    jz .L");
-            ce::out_u64(o, lab + 1);
+            ce::out_u64(o, end_lab);
             ce::out_str(o, "\n");
             u64 i = 0;
             while (i < nbody) {
@@ -1155,10 +1235,10 @@ void emit_x86_stmt(ce::Out* o, XLocals* t, ast::Stmt* s, u64 nparams) {
                 i = i + 1;
             }
             ce::out_str(o, "    jmp .L");
-            ce::out_u64(o, lab);
+            ce::out_u64(o, cond_lab);
             ce::out_str(o, "\n");
             ce::out_str(o, ".L");
-            ce::out_u64(o, lab + 1);
+            ce::out_u64(o, end_lab);
             ce::out_str(o, ":\n");
             t->loop_depth = t->loop_depth - 1;
         }
@@ -1173,6 +1253,25 @@ void emit_x86_stmt(ce::Out* o, XLocals* t, ast::Stmt* s, u64 nparams) {
             ce::out_str(o, "    jmp .L");
             ce::out_u64(o, t->cont_lab[t->loop_depth - 1]);
             ce::out_str(o, "\n");
+        }
+        ast::Stmt::ForContinue(step) => {
+            /* A `for` loop is sugar for `init; while(cond){ body; ForContinue(step) }`.
+             * The ForContinue carries the step: emit it, then jump back to the
+             * condition -- exactly what a `continue` must do (run the step,
+             * then re-test). Targets the same continue label as ContinueStmt. */
+            emit_x86_stmt(o, t, step, nparams);
+            ce::out_str(o, "    jmp .L");
+            ce::out_u64(o, t->cont_lab[t->loop_depth - 1]);
+            ce::out_str(o, "\n");
+        }
+        ast::Stmt::BlockStmt(body, n) => {
+            /* A bare block (e.g. the BlockStmt a `for` lowers to) just runs its
+             * statements in order. Slots were pre-assigned in pass 1. */
+            u64 i = 0;
+            while (i < n) {
+                emit_x86_stmt(o, t, body[i], nparams);
+                i = i + 1;
+            }
         }
         ast::Stmt::MatchStmt(expr, arms, nargs) => {
             emit_x86_match(o, t, expr, arms, nargs, nparams);
@@ -1334,15 +1433,14 @@ void emit_x86_func(ce::Out* o, ast::FuncDecl* fd, ast::Program* prog) {
         xloc_add(&locals, fd->params[i].name, fd->params[i].ty);
         i = i + 1;
     }
-    /* Pass 1b: assign a stack slot to every top-level local declaration. */
+    /* Pass 1b: assign a stack slot to every local declaration, recursing into
+     * nested blocks (if/while/for bodies and BlockStmt), so a var declared in
+     * a nested scope (e.g. a for-loop init) still gets a slot. Declaration
+     * order is preserved, and xloc_find walks high->low so an inner binding
+     * shadows an outer one. */
     i = 0;
     while (i < fd->nbody) {
-        match (*fd->body[i]) {
-            ast::Stmt::VarDecl(name, ty, init) => {
-                xloc_add(&locals, name, ty);
-            }
-            _ => { }
-        }
+        xloc_scan(&locals, fd->body[i]);
         i = i + 1;
     }
 
