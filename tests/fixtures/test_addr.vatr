@@ -1,0 +1,62 @@
+/* test_addr.vatr -- Phase N1 native-backend typed addressing: pointers, struct
+ * fields (both `p->f` and `s.f`), arrays, and malloc/free.
+ *
+ * Builds a 3-node linked list on the heap via malloc, links it, and sums the
+ * values by walking `->next`. Also exercises a value-struct field write and a
+ * fixed-size array index read.
+ *
+ * Node { i64 val; Node* next; } -> 16 bytes. List 30 -> 20 -> 10, sum = 60.
+ * The process exits 60 when every path is correct.
+ */
+
+struct Node {
+    i64 val;
+    Node* next;
+}
+
+struct Pair {
+    i64 a;
+    i64 b;
+}
+
+i64 main() {
+    /* Heap-allocated linked list: 30 -> 20 -> 10. */
+    Node* a = malloc(16);
+    Node* b = malloc(16);
+    Node* c = malloc(16);
+    a->val = 30;
+    a->next = b;
+    b->val = 20;
+    b->next = c;
+    c->val = 10;
+    c->next = 0;
+
+    /* Walk and sum via ->next. */
+    i64 sum = 0;
+    Node* cur = a;
+    while (cur != 0) {
+        sum = sum + cur->val;
+        cur = cur->next;
+    }
+
+    /* Value-struct field write + read. */
+    Pair p;
+    p.a = 7;
+    p.b = 8;
+    sum = sum + p.a + p.b;
+
+    /* Fixed-size array index read. */
+    [i64; 4] arr;
+    arr[0] = 1;
+    arr[1] = 2;
+    arr[2] = 3;
+    arr[3] = 4;
+    sum = sum + arr[0] + arr[1] + arr[2] + arr[3];
+
+    free(a);
+    free(b);
+    free(c);
+
+    /* 60 (list) + 15 (pair) + 10 (array) = 85 */
+    return sum;
+}

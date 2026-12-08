@@ -6474,18 +6474,15 @@ void emit_c_enum(CEmitCtx* cx, Out* o, EnumDef* ed) {
 
 
 
+
+
+
+
+
+
 void emit_start(Out* o) {
     out_str(o, ".intel_syntax noprefix\n");
     out_str(o, ".text\n");
-    out_str(o, ".global _start\n");
-    out_str(o, "_start:\n");
-    
-
-
-    out_str(o, "    call main\n");
-    out_str(o, "    mov rdi, rax\n");
-    out_str(o, "    mov rax, 60\n");
-    out_str(o, "    syscall\n");
 }
 
 
@@ -6497,15 +6494,236 @@ void emit_start(Out* o) {
 
 
 
+
+
+
+
+
+
+
+
+
+
+
+
+struct XTbl {
+    byte** snames;   
+    u64* ssizes;
+    u64 nsizes;
+    u64 s_cap;
+    byte** fowners;  
+    byte** fnames;
+    u64* foffs;
+    byte** ftypes;
+    u64 nf;
+    u64 f_cap;
+}
+
+u64 xtbl_scap() { return 64; }
+u64 xtbl_fcap() { return 512; }
+
+void xtbl_init(XTbl* tb) {
+    tb->snames = malloc(xtbl_scap() * 8);
+    tb->ssizes = malloc(xtbl_scap() * 8);
+    tb->nsizes = 0;
+    tb->s_cap = xtbl_scap();
+    tb->fowners = malloc(xtbl_fcap() * 8);
+    tb->fnames = malloc(xtbl_fcap() * 8);
+    tb->foffs = malloc(xtbl_fcap() * 8);
+    tb->ftypes = malloc(xtbl_fcap() * 8);
+    tb->nf = 0;
+    tb->f_cap = xtbl_fcap();
+}
+
+
+
+
+
+void xtbl_register(XTbl* tb, byte* sname, FieldDef* fields, u64 nfields) {
+    tb->snames[tb->nsizes] = sname;
+    tb->ssizes[tb->nsizes] = nfields * 8;
+    tb->nsizes = tb->nsizes + 1;
+    u64 off = 0;
+    u64 i = 0;
+    while (i < nfields) {
+        tb->fowners[tb->nf] = sname;
+        tb->fnames[tb->nf] = fields[i].name;
+        tb->foffs[tb->nf] = off;
+        tb->ftypes[tb->nf] = fields[i].ty;
+        tb->nf = tb->nf + 1;
+        off = off + 8;
+        i = i + 1;
+    }
+}
+
+
+
+
+u64 x_sizeof(XTbl* tb, byte* ty) {
+    u64 n = 0;
+    while (ty[n] != 0) { n = n + 1; }
+    if (n > 0 && ty[n - 1] == '*') { return 8; }
+    if (n == 3 && ty[0] == 'i' && ty[1] == '6' && ty[2] == '4') { return 8; }
+    if (n == 3 && ty[0] == 'u' && ty[1] == '6' && ty[2] == '4') { return 8; }
+    if (n == 3 && ty[0] == 'i' && ty[1] == '3' && ty[2] == '2') { return 8; }
+    if (n == 3 && ty[0] == 'u' && ty[1] == '3' && ty[2] == '2') { return 8; }
+    if (n == 4 && ty[0] == 'b' && ty[1] == 'y' && ty[2] == 't' && ty[3] == 'e') { return 1; }
+    if (n == 2 && ty[0] == 'u' && ty[1] == '8') { return 1; }
+    u64 i = 0;
+    while (i < tb->nsizes) {
+        u64 snl = 0;
+        while (tb->snames[i][snl] != 0) { snl = snl + 1; }
+        if (snl == n) {
+            u64 k = 0;
+            u8 same = 1;
+            while (k < n) { if (ty[k] != tb->snames[i][k]) { same = 0; } k = k + 1; }
+            if (same != 0) { return tb->ssizes[i]; }
+        }
+        i = i + 1;
+    }
+    return 8;
+}
+
+
+
+
+u64 x_stride(XTbl* tb, byte* ty) {
+    u64 n = 0;
+    while (ty[n] != 0) { n = n + 1; }
+    if (n > 0 && ty[n - 1] == '*') {
+        u64 pn = n - 1;
+        if (pn == 4 && ty[0] == 'b' && ty[1] == 'y' && ty[2] == 't' && ty[3] == 'e') { return 1; }
+        if (pn == 2 && ty[0] == 'u' && ty[1] == '8') { return 1; }
+        u64 i = 0;
+        while (i < tb->nsizes) {
+            u64 snl = 0;
+            while (tb->snames[i][snl] != 0) { snl = snl + 1; }
+            if (snl == pn) {
+                u64 k = 0;
+                u8 same = 1;
+                while (k < pn) { if (ty[k] != tb->snames[i][k]) { same = 0; } k = k + 1; }
+                if (same != 0) { return tb->ssizes[i]; }
+            }
+            i = i + 1;
+        }
+        return 8;
+    }
+    
+    if (n > 0 && ty[0] == '[') {
+        
+        u64 j = 1;
+        u64 en = 0;
+        while (ty[j] != 0 && ty[j] != ';') { en = en + 1; j = j + 1; }
+        if (en > 0 && ty[j - 1] == '*') { return 8; }
+        if (en == 3 && ty[1] == 'i' && ty[2] == '6' && ty[3] == '4') { return 8; }
+        if (en == 3 && ty[1] == 'u' && ty[2] == '6' && ty[3] == '4') { return 8; }
+        if (en == 4 && ty[1] == 'b' && ty[2] == 'y' && ty[3] == 't' && ty[4] == 'e') { return 1; }
+        if (en == 2 && ty[1] == 'u' && ty[2] == '8') { return 1; }
+        u64 i = 0;
+        while (i < tb->nsizes) {
+            u64 snl = 0;
+            while (tb->snames[i][snl] != 0) { snl = snl + 1; }
+            if (snl == en) {
+                u64 k = 0;
+                u8 same = 1;
+                while (k < en) { if (ty[1 + k] != tb->snames[i][k]) { same = 0; } k = k + 1; }
+                if (same != 0) { return tb->ssizes[i]; }
+            }
+            i = i + 1;
+        }
+        return 8;
+    }
+    return x_sizeof(tb, ty);
+}
+
+
+
+
+u64 x_field_off(XTbl* tb, byte* bty, byte* fname) {
+    
+    byte* base = bty;
+    u64 bn = 0;
+    while (base[bn] != 0) { bn = bn + 1; }
+    u64 eff = bn;
+    if (bn > 0 && base[bn - 1] == '*') { eff = bn - 1; }
+    else if (bn > 0 && base[0] == '[') {
+        eff = 0;
+        while (eff < bn && base[eff] != ';') { eff = eff + 1; }
+    }
+    u64 i = 0;
+    while (i < tb->nf) {
+        u64 onl = 0;
+        while (tb->fowners[i][onl] != 0) { onl = onl + 1; }
+        if (onl == eff) {
+            u64 k = 0;
+            u8 same = 1;
+            while (k < eff) { if (base[k] != tb->fowners[i][k]) { same = 0; } k = k + 1; }
+            if (same != 0 && streq(tb->fnames[i], fname) != 0) { return tb->foffs[i]; }
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+
+byte* x_field_ty(XTbl* tb, byte* bty, byte* fname) {
+    u64 off = x_field_off(tb, bty, fname);
+    u64 i = 0;
+    while (i < tb->nf) {
+        if (tb->foffs[i] == off && streq(tb->fnames[i], fname) != 0) {
+            
+            u64 bn = 0;
+            while (bty[bn] != 0) { bn = bn + 1; }
+            u64 eff = bn;
+            if (bn > 0 && bty[bn - 1] == '*') { eff = bn - 1; }
+            u64 onl = 0;
+            while (tb->fowners[i][onl] != 0) { onl = onl + 1; }
+            if (onl == eff) { return tb->ftypes[i]; }
+        }
+        i = i + 1;
+    }
+    return "i64";
+}
+
+
+
+byte* x_elem_ty(byte* ty) {
+    u64 n = 0;
+    while (ty[n] != 0) { n = n + 1; }
+    if (n > 0 && ty[0] == '[') {
+        u64 en = 0;
+        while (en + 1 < n && ty[1 + en] != ';') { en = en + 1; }
+        byte* et = malloc(en + 1);
+        u64 k = 0;
+        while (k < en) { et[k] = ty[1 + k]; k = k + 1; }
+        et[en] = 0;
+        return et;
+    }
+    if (n > 0 && ty[n - 1] == '*') {
+        byte* pt = malloc(n);
+        u64 k = 0;
+        while (k < n - 1) { pt[k] = ty[k]; k = k + 1; }
+        pt[n - 1] = 0;
+        return pt;
+    }
+    return "i64";
+}
+
 struct XLocals {
     byte** names;
+    byte** types;   
     u64* offsets;   
+    u64* sizes;     
     u64 count;
     u64 cap;
+    u64 cursor;       
     u64 nparams;      
     u64 scratch_base; 
     u64 save_rcx;     
+    u64 save_rax;     
+    u64 addr_slot;    
     u64 util_base;    
+    XTbl tb;          
 }
 
 u64 xloc_cap() { return 256; }   
@@ -6524,37 +6742,68 @@ u64 xloc_max_args() { return 6; }
 
 void xloc_init(XLocals* t) {
     t->names = malloc(xloc_cap() * 8);    
+    t->types = malloc(xloc_cap() * 8);
     t->offsets = malloc(xloc_cap() * 8);  
+    t->sizes = malloc(xloc_cap() * 8);
     t->count = 0;
     t->cap = xloc_cap();
+    t->cursor = 8;   
     t->nparams = 0;
     t->scratch_base = 0;
     t->save_rcx = 0;
+    t->save_rax = 0;
+    t->addr_slot = 0;
     t->util_base = 0;
+    xtbl_init(&t->tb);
 }
 
 
-u64 xloc_add(XLocals* t, byte* name) {
-    u64 off = 8 * (t->count + 1);
+
+
+
+
+u64 xloc_add(XLocals* t, byte* name, byte* ty) {
+    u64 sz = x_sizeof(&t->tb, ty);
+    if (sz < 8) { sz = 8; }
+    t->cursor = t->cursor + sz;
     t->names[t->count] = name;
-    t->offsets[t->count] = off;
+    t->types[t->count] = ty;
+    t->offsets[t->count] = t->cursor;
+    t->sizes[t->count] = sz;
     t->count = t->count + 1;
-    return off;
+    return t->cursor;
+}
+
+
+
+u64 xloc_idx(XLocals* t, byte* name) {
+    u64 i = t->count;
+    while (i > 0) {
+        i = i - 1;
+        if (streq(t->names[i], name) != 0) { return i; }
+    }
+    return t->count;
 }
 
 
 u64 xloc_find(XLocals* t, byte* name) {
-    u64 i = t->count;
-    while (i > 0) {
-        i = i - 1;
-        if (streq(t->names[i], name) != 0) { return t->offsets[i]; }
-    }
-    return 0;
+    u64 i = xloc_idx(t, name);
+    if (i == t->count) { return 0; }
+    return t->offsets[i];
+}
+
+
+byte* xloc_type(XLocals* t, byte* name) {
+    u64 i = xloc_idx(t, name);
+    if (i == t->count) { return ""; }
+    return t->types[i];
 }
 
 void xloc_free(XLocals* t) {
     free(t->names);
+    free(t->types);
     free(t->offsets);
+    free(t->sizes);
 }
 
 
@@ -6628,6 +6877,175 @@ u64 x_next_label(Out* o) {
 
 
 
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+byte* x_type_of(XLocals* t, Expr* e) {
+    match (*e) {
+        Expr::Var(name) => { return xloc_type(t, name); }
+        Expr::Member(base, field, is_dot) => {
+            byte* bt = x_type_of(t, base);
+            byte* ft = x_field_ty(&t->tb, bt, field);
+            return ft;
+        }
+        Expr::Index(base, idx) => {
+            byte* bt = x_type_of(t, base);
+            u64 n = 0;
+            while (bt[n] != 0) { n = n + 1; }
+            if (n > 0 && bt[n - 1] == '*') {
+                
+                return bt;   
+            }
+            if (n > 0 && bt[0] == '[') {
+                
+                u64 j = 1;
+                u64 en = 0;
+                while (bt[j] != 0 && bt[j] != ';') { en = en + 1; j = j + 1; }
+                byte* et = malloc(en + 1);
+                u64 k = 0;
+                while (k < en) { et[k] = bt[1 + k]; k = k + 1; }
+                et[en] = 0;
+                return et;
+            }
+            return "i64";
+        }
+        Expr::Deref(inner) => {
+            byte* it = x_type_of(t, inner);
+            u64 n = 0;
+            while (it[n] != 0) { n = n + 1; }
+            if (n > 0 && it[n - 1] == '*') {
+                u64 pn = n - 1;
+                byte* pt = malloc(pn + 1);
+                u64 k = 0;
+                while (k < pn) { pt[k] = it[k]; k = k + 1; }
+                pt[pn] = 0;
+                return pt;
+            }
+            return "i64";
+        }
+        Expr::AsCast(inner, ty) => { return ty; }
+        _ => { return "i64"; }
+    }
+}
+
+
+void emit_x86_load_at(Out* o, byte* ty) {
+    u64 sz = 8;
+    u64 n = 0;
+    while (ty[n] != 0) { n = n + 1; }
+    if (n == 4 && ty[0] == 'b' && ty[1] == 'y' && ty[2] == 't' && ty[3] == 'e') { sz = 1; }
+    if (n == 2 && ty[0] == 'u' && ty[1] == '8') { sz = 1; }
+    if (sz == 1) {
+        out_str(o, "    movzx rax, byte [rax]\n");
+    } else {
+        out_str(o, "    mov rax, [rax]\n");
+    }
+}
+
+
+void emit_x86_store_at(Out* o, byte* ty) {
+    u64 sz = 8;
+    u64 n = 0;
+    while (ty[n] != 0) { n = n + 1; }
+    if (n == 4 && ty[0] == 'b' && ty[1] == 'y' && ty[2] == 't' && ty[3] == 'e') { sz = 1; }
+    if (n == 2 && ty[0] == 'u' && ty[1] == '8') { sz = 1; }
+    if (sz == 1) {
+        out_str(o, "    mov [rcx], al\n");
+    } else {
+        out_str(o, "    mov [rcx], rax\n");
+    }
+}
+
+
+void emit_x86_addr(Out* o, XLocals* t, Expr* e, u64 nparams) {
+    match (*e) {
+        Expr::Var(name) => {
+            u64 off = xloc_find(t, name);
+            out_str(o, "    lea rax, [rbp - ");
+            out_u64(o, off);
+            out_str(o, "]\n");
+        }
+        Expr::Member(base, field, is_dot) => {
+            byte* bty = x_type_of(t, base);
+            u64 foff = x_field_off(&t->tb, bty, field);
+            if (is_dot != 0) {
+                
+                emit_x86_addr(o, t, base, nparams);
+            } else {
+                
+                emit_x86_expr(o, t, base, nparams);
+            }
+            if (foff != 0) {
+                out_str(o, "    add rax, ");
+                out_u64(o, foff);
+                out_str(o, "\n");
+            }
+        }
+        Expr::Index(base, idx) => {
+            byte* bty = x_type_of(t, base);
+            u64 stride = x_stride(&t->tb, bty);
+            u64 bn = 0;
+            while (bty[bn] != 0) { bn = bn + 1; }
+            u8 base_is_ptr = 0;
+            if (bn > 0 && bty[bn - 1] == '*') { base_is_ptr = 1; }
+            if (base_is_ptr != 0) {
+                
+                emit_x86_expr(o, t, base, nparams);
+            } else {
+                
+                emit_x86_addr(o, t, base, nparams);
+            }
+            out_str(o, "    push rax\n");
+            emit_x86_expr(o, t, idx, nparams);
+            if (stride != 1) {
+                out_str(o, "    imul rax, ");
+                out_u64(o, stride);
+                out_str(o, "\n");
+            }
+            out_str(o, "    pop rcx\n");
+            out_str(o, "    add rax, rcx\n");
+        }
+        Expr::Deref(inner) => {
+            emit_x86_expr(o, t, inner, nparams);
+        }
+        _ => {
+            out_str(o, "    \n");
+        }
+    }
+}
+
+
+
+
+void emit_x86_store_to(Out* o, XLocals* t, Expr* target,
+                       Expr* val, u64 nparams) {
+    emit_x86_addr(o, t, target, nparams);
+    out_str(o, "    mov [rbp - ");
+    out_u64(o, t->save_rcx);
+    out_str(o, "], rax\n");   
+    emit_x86_expr(o, t, val, nparams);
+    out_str(o, "    mov rcx, [rbp - ");
+    out_u64(o, t->save_rcx);
+    out_str(o, "]\n");
+    byte* ty = x_type_of(t, target);
+    emit_x86_store_at(o, ty);
+}
+
+
+
+
+
 void emit_x86_expr(Out* o, XLocals* t, Expr* e, u64 nparams) {
     match (*e) {
         Expr::IntLit(v) => {
@@ -6661,6 +7079,24 @@ void emit_x86_expr(Out* o, XLocals* t, Expr* e, u64 nparams) {
         Expr::BitNot(inner) => {
             emit_x86_expr(o, t, inner, nparams);
             out_str(o, "    not rax\n");
+        }
+        
+
+        Expr::Member(base, field, is_dot) => {
+            emit_x86_addr(o, t, e, nparams);
+            emit_x86_load_at(o, x_type_of(t, e));
+        }
+        Expr::Index(base, idx) => {
+            emit_x86_addr(o, t, e, nparams);
+            emit_x86_load_at(o, x_type_of(t, e));
+        }
+        Expr::Deref(inner) => {
+            emit_x86_addr(o, t, e, nparams);
+            emit_x86_load_at(o, x_type_of(t, e));
+        }
+        Expr::AddrOf(inner) => {
+            
+            emit_x86_addr(o, t, e, nparams);
         }
         _ => {
             out_str(o, "    \n");
@@ -6739,12 +7175,21 @@ void emit_x86_stmt(Out* o, XLocals* t, Stmt* s, u64 nparams) {
             u64 off = xloc_find(t, name);
             if (init != 0) {
                 emit_x86_expr(o, t, init, nparams);
+                out_str(o, "    mov [rbp - ");
+                out_u64(o, off);
+                out_str(o, "], rax\n");
             } else {
-                emit_x86_load_imm(o, 0);
+                
+                u64 i2 = xloc_idx(t, name);
+                u64 sz = t->sizes[i2];
+                u64 k = 0;
+                while (k < sz) {
+                    out_str(o, "    mov qword ptr [rbp - ");
+                    out_u64(o, off + k);
+                    out_str(o, "], 0\n");
+                    k = k + 8;
+                }
             }
-            out_str(o, "    mov [rbp - ");
-            out_u64(o, off);
-            out_str(o, "], rax\n");
         }
         Stmt::AssignStmt(name, value) => {
             emit_x86_expr(o, t, value, nparams);
@@ -6752,6 +7197,73 @@ void emit_x86_stmt(Out* o, XLocals* t, Stmt* s, u64 nparams) {
             out_str(o, "    mov [rbp - ");
             out_u64(o, off);
             out_str(o, "], rax\n");
+        }
+        
+
+
+
+        Stmt::MemberAssign(base, field, is_dot, value) => {
+            byte* bty = x_type_of(t, base);
+            u64 foff = x_field_off(&t->tb, bty, field);
+            if (is_dot != 0) {
+                emit_x86_addr(o, t, base, nparams);
+            } else {
+                emit_x86_expr(o, t, base, nparams);
+            }
+            if (foff != 0) {
+                out_str(o, "    add rax, ");
+                out_u64(o, foff);
+                out_str(o, "\n");
+            }
+            out_str(o, "    mov [rbp - ");
+            out_u64(o, t->save_rcx);
+            out_str(o, "], rax\n");
+            emit_x86_expr(o, t, value, nparams);
+            out_str(o, "    mov rcx, [rbp - ");
+            out_u64(o, t->save_rcx);
+            out_str(o, "]\n");
+            emit_x86_store_at(o, x_field_ty(&t->tb, bty, field));
+        }
+        Stmt::IndexStore(base, idx, value) => {
+            byte* bty = x_type_of(t, base);
+            u64 stride = x_stride(&t->tb, bty);
+            u64 bn = 0;
+            while (bty[bn] != 0) { bn = bn + 1; }
+            u8 base_is_ptr = 0;
+            if (bn > 0 && bty[bn - 1] == '*') { base_is_ptr = 1; }
+            if (base_is_ptr != 0) {
+                emit_x86_expr(o, t, base, nparams);
+            } else {
+                emit_x86_addr(o, t, base, nparams);
+            }
+            out_str(o, "    push rax\n");
+            emit_x86_expr(o, t, idx, nparams);
+            if (stride != 1) {
+                out_str(o, "    imul rax, ");
+                out_u64(o, stride);
+                out_str(o, "\n");
+            }
+            out_str(o, "    pop rcx\n");
+            out_str(o, "    add rax, rcx\n");
+            out_str(o, "    mov [rbp - ");
+            out_u64(o, t->save_rcx);
+            out_str(o, "], rax\n");
+            emit_x86_expr(o, t, value, nparams);
+            out_str(o, "    mov rcx, [rbp - ");
+            out_u64(o, t->save_rcx);
+            out_str(o, "]\n");
+            emit_x86_store_at(o, x_elem_ty(bty));
+        }
+        Stmt::DerefAssign(target, value) => {
+            emit_x86_addr(o, t, target, nparams);
+            out_str(o, "    mov [rbp - ");
+            out_u64(o, t->save_rcx);
+            out_str(o, "], rax\n");
+            emit_x86_expr(o, t, value, nparams);
+            out_str(o, "    mov rcx, [rbp - ");
+            out_u64(o, t->save_rcx);
+            out_str(o, "]\n");
+            emit_x86_store_at(o, x_type_of(t, target));
         }
         Stmt::ReturnStmt(value) => {
             emit_x86_expr(o, t, value, nparams);
@@ -6837,7 +7349,7 @@ void emit_x86_stmt(Out* o, XLocals* t, Stmt* s, u64 nparams) {
 
 
 
-void emit_x86_func(Out* o, FuncDecl* fd) {
+void emit_x86_func(Out* o, FuncDecl* fd, Program* prog) {
     out_str(o, ".global ");
     out_str(o, fd->name);
     out_str(o, "\n");
@@ -6848,10 +7360,18 @@ void emit_x86_func(Out* o, FuncDecl* fd) {
 
     XLocals locals;
     xloc_init(&locals);
+    
+
+    u64 si = 0;
+    while (si < prog->nstructs) {
+        xtbl_register(&locals.tb, prog->structs[si]->name,
+                      prog->structs[si]->fields, prog->structs[si]->nfields);
+        si = si + 1;
+    }
     locals.nparams = fd->nparams;
     u64 i = 0;
     while (i < fd->nparams) {
-        xloc_add(&locals, fd->params[i].name);
+        xloc_add(&locals, fd->params[i].name, fd->params[i].ty);
         i = i + 1;
     }
     
@@ -6859,7 +7379,7 @@ void emit_x86_func(Out* o, FuncDecl* fd) {
     while (i < fd->nbody) {
         match (*fd->body[i]) {
             Stmt::VarDecl(name, ty, init) => {
-                xloc_add(&locals, name);
+                xloc_add(&locals, name, ty);
             }
             _ => { }
         }
@@ -6871,7 +7391,8 @@ void emit_x86_func(Out* o, FuncDecl* fd) {
 
 
 
-    u64 ub = 8 * locals.count + 8;
+
+    u64 ub = locals.cursor + 8;
     u64 ubrem = ub % 16;
     if (ubrem != 0) { ub = ub + (16 - ubrem); }
     locals.util_base = ub;
@@ -6920,7 +7441,7 @@ void emit_x86_program(Out* o, Program* prog) {
     emit_start(o);
     u64 i = 0;
     while (i < prog->nfuncs) {
-        emit_x86_func(o, prog->funcs[i]);
+        emit_x86_func(o, prog->funcs[i], prog);
         i = i + 1;
     }
 }
@@ -7127,6 +7648,9 @@ i32 run_x86_target(Program* prog, byte* out_path) {
     
 
 
+
+
+
     byte* cmd = malloc(4096);
     u64 ci = 0;
     
@@ -7152,10 +7676,11 @@ i32 run_x86_target(Program* prog, byte* out_path) {
     if (rc != 0) { free(cmd); return 5; }
 
     
+
     ci = 0;
-    byte* ld_p = "ld -o ";
+    byte* gcc_p = "gcc -no-pie -o ";
     u64 ln = 0;
-    while (ld_p[ln] != 0) { cmd[ci] = ld_p[ln]; ci = ci + 1; ln = ln + 1; }
+    while (gcc_p[ln] != 0) { cmd[ci] = gcc_p[ln]; ci = ci + 1; ln = ln + 1; }
     bi = 0;
     while (bi < basen) { cmd[ci] = out_path[bi]; ci = ci + 1; bi = bi + 1; }
     byte* sp = " ";

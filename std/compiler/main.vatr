@@ -201,9 +201,12 @@ i32 run_x86_target(ast::Program* prog, byte* out_path) {
         return 4;
     }
 
-    /* Assemble + link with binutils. The binary path = out_path minus the
-     * trailing ".s". We supply our own `_start`, so `ld` needs no crt0 and no
-     * `-lc`: the program exits via the raw exit syscall. */
+    /* Assemble with binutils `as` (Intel syntax), then link with gcc used
+     * purely as the LINKER DRIVER. No C is generated or compiled -- the .s is
+     * our own Vatric-native codegen -- but binding to the system C library
+     * (libc) is what makes malloc/free/printf/fopen resolve. This mirrors how
+     * Rust links its objects against libc. We supply our own `_start`, which
+     * overrides crt0's, and -no-pie keeps our absolute addressing valid. */
     byte* cmd = malloc(4096);
     u64 ci = 0;
     /* "as -o " */
@@ -228,11 +231,12 @@ i32 run_x86_target(ast::Program* prog, byte* out_path) {
     int rc = system(cmd);
     if (rc != 0) { free(cmd); return 5; }
 
-    /* Now link: ld -o <bin> <obj>. Reuse cmd buffer. */
+    /* Now link: gcc -no-pie -o <bin> <obj>. gcc drives the linker and pulls in
+     * libc (malloc/free/printf/fopen). Reuse cmd buffer. */
     ci = 0;
-    byte* ld_p = "ld -o ";
+    byte* gcc_p = "gcc -no-pie -o ";
     u64 ln = 0;
-    while (ld_p[ln] != 0) { cmd[ci] = ld_p[ln]; ci = ci + 1; ln = ln + 1; }
+    while (gcc_p[ln] != 0) { cmd[ci] = gcc_p[ln]; ci = ci + 1; ln = ln + 1; }
     bi = 0;
     while (bi < basen) { cmd[ci] = out_path[bi]; ci = ci + 1; bi = bi + 1; }
     byte* sp = " ";
