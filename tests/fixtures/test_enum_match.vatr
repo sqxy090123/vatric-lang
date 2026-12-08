@@ -1,0 +1,18 @@
+enum Color { Red, Green, Blue }
+enum Opt { Some(i64), None }
+i64 main() {
+    Color c = Color::Green;
+    i64 r = 0;
+    match (c) {
+        Color::Red => { r = 1; }
+        Color::Green => { r = 2; }
+        Color::Blue => { r = 3; }
+    }
+    Opt o = Opt::Some(40);
+    i64 v = 0;
+    match (o) {
+        Opt::Some(x) => { v = x; }
+        Opt::None => { v = -1; }
+    }
+    return r * 100 + v + 1;
+}
