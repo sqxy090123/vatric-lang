@@ -36,6 +36,13 @@ struct Out {
      * labels (.L0, .L1, ...). Vatric has no module-level mutable globals, so
      * the counter rides on the shared emit buffer. Unused by the C backend. */
     u64 label_n;
+    /* Native-backend string-literal table (deduped). Each StrLit interns its
+     * text here and evaluates to its .rodata label; the section itself is
+     * emitted once at the end of the program. Unused by the C backend. */
+    byte** sstrs;
+    u64* slens;
+    u64 nstrs;
+    u64 str_cap;
 }
 
 u64 out_reserve(Out* o, u64 extra) {
@@ -90,6 +97,18 @@ void out_u64(Out* o, u64 v) {
         out_ch(o, buf[i]);
     }
     free(buf);
+}
+
+/* Append a byte value (u8) as a decimal number. Takes u8 directly so callers
+ * holding a byte (e.g. a string-literal char) need no widening, which Vatric's
+ * strict typing rejects. Used by the native backend's .rodata emitter. */
+void out_u8_dec(Out* o, u8 b) {
+    u8 d100 = b / 100;
+    u8 d10 = (b - d100 * 100) / 10;
+    u8 d1 = b - d100 * 100 - d10 * 10;
+    if (d100 > 0) { out_ch(o, '0' + d100); }
+    if (d100 > 0 || d10 > 0) { out_ch(o, '0' + d10); }
+    out_ch(o, '0' + d1);
 }
 
 /* Append a signed decimal integer (i64). Works directly on the i64 (Vatric

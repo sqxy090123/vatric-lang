@@ -44,6 +44,40 @@ void emit_start(ce::Out* o) {
     ce::out_str(o, ".text\n");
 }
 
+/* ---- string-literal table (.rodata) ----
+ *
+ * A StrLit evaluates to the address of its text in a read-only data section.
+ * Each distinct string is interned once (deduped by text) and assigned a
+ * stable label (.LC<n>); the .rodata section itself is emitted once at the end
+ * of the program by emit_x86_rodata, after every function's .text. Bytes are
+ * emitted numerically (.byte N) so quotes, backslashes, and newlines need no
+ * assembler escaping. */
+u64 x_str_cap() { return 1024; }
+
+/* Intern `sv` (length `n`, excludes quotes); returns its .LC label index. */
+u64 x_intern_str(ce::Out* o, byte* sv, u64 n) {
+    u64 i = 0;
+    while (i < o->nstrs) {
+        if (o->slens[i] == n) {
+            u64 k = 0;
+            u8 same = 1;
+            while (k < n) { if (sv[k] != o->sstrs[i][k]) { same = 0; break; } k = k + 1; }
+            if (same != 0) { return i; }
+        }
+        i = i + 1;
+    }
+    u64 n1 = n;
+    n1 = n1 + 1;
+    byte* copy = malloc(n1);
+    u64 k = 0;
+    while (k < n) { copy[k] = sv[k]; k = k + 1; }
+    copy[n] = 0;
+    o->sstrs[o->nstrs] = copy;
+    o->slens[o->nstrs] = n;
+    o->nstrs = o->nstrs + 1;
+    return o->nstrs - 1;
+}
+
 /* ---- local variable table (full stack-spill, step 2) ----
  *
  * Maps a variable name to its positive rbp-relative frame offset. Slot i
@@ -348,7 +382,9 @@ byte* x_elem_ty(byte* ty) {
     if (n > 0 && ty[0] == '[') {
         u64 en = 0;
         while (en + 1 < n && ty[1 + en] != ';') { en = en + 1; }
-        byte* et = malloc(en + 1);
+        u64 en1 = en;
+        en1 = en1 + 1;
+        byte* et = malloc(en1);
         u64 k = 0;
         while (k < en) { et[k] = ty[1 + k]; k = k + 1; }
         et[en] = 0;
@@ -605,7 +641,9 @@ byte* x_type_of(XLocals* t, ast::Expr* e) {
                 u64 j = 1;
                 u64 en = 0;
                 while (bt[j] != 0 && bt[j] != ';') { en = en + 1; j = j + 1; }
-                byte* et = malloc(en + 1);
+                u64 en1 = en;
+                en1 = en1 + 1;
+                byte* et = malloc(en1);
                 u64 k = 0;
                 while (k < en) { et[k] = bt[1 + k]; k = k + 1; }
                 et[en] = 0;
@@ -619,7 +657,9 @@ byte* x_type_of(XLocals* t, ast::Expr* e) {
             while (it[n] != 0) { n = n + 1; }
             if (n > 0 && it[n - 1] == '*') {
                 u64 pn = n - 1;
-                byte* pt = malloc(pn + 1);
+                u64 pn1 = pn;
+                pn1 = pn1 + 1;
+                byte* pt = malloc(pn1);
                 u64 k = 0;
                 while (k < pn) { pt[k] = it[k]; k = k + 1; }
                 pt[pn] = 0;
@@ -791,6 +831,17 @@ void emit_x86_expr(ce::Out* o, XLocals* t, ast::Expr* e, u64 nparams) {
         ast::Expr::AddrOf(inner) => {
             /* &x yields the address itself (no load). */
             emit_x86_addr(o, t, e, nparams);
+        }
+        ast::Expr::StrLit(sv) => {
+            /* A string literal evaluates to the address of its text in
+             * .rodata. Intern it (deduped) and load its label address with a
+             * RIP-relative lea (valid in the -no-pie code model). */
+            u64 n = 0;
+            while (sv[n] != 0) { n = n + 1; }
+            u64 idx = x_intern_str(o, sv, n);
+            ce::out_str(o, "    lea rax, [rip + .LC");
+            ce::out_u64(o, idx);
+            ce::out_str(o, "]\n");
         }
         ast::Expr::EnumConstruct(ename, vname, args, nargs) => {
             /* A payload-less enum value IS its integer tag. A payload enum is a
@@ -1323,6 +1374,36 @@ void emit_x86_program(ce::Out* o, ast::Program* prog) {
     u64 i = 0;
     while (i < prog->nfuncs) {
         emit_x86_func(o, prog->funcs[i], prog);
+        i = i + 1;
+    }
+    emit_x86_rodata(o);
+}
+
+/* Emit the .rodata section holding every interned string literal. Bytes are
+ * written numerically (.byte N) so quotes, backslashes, and newlines need no
+ * assembler escaping; each string is NUL-terminated. Must run AFTER all
+ * functions, since StrLit interning happens during function emission. */
+void emit_x86_rodata(ce::Out* o) {
+    if (o->nstrs == 0) { return; }
+    ce::out_str(o, ".section .rodata\n");
+    u64 i = 0;
+    while (i < o->nstrs) {
+        ce::out_str(o, ".LC");
+        ce::out_u64(o, i);
+        ce::out_str(o, ":\n");
+        u64 n = o->slens[i];
+        byte* s = o->sstrs[i];
+        u64 k = 0;
+        while (k < n) {
+            /* Emit the byte as a decimal number via out_u8_dec (takes u8, so no
+             * widening of the byte is needed -- Vatric's strict typing rejects
+             * byte->u64). Handles quotes, backslashes, and newlines safely. */
+            ce::out_str(o, "    .byte ");
+            ce::out_u8_dec(o, s[k]);
+            ce::out_str(o, "\n");
+            k = k + 1;
+        }
+        ce::out_str(o, "    .byte 0\n");
         i = i + 1;
     }
 }
