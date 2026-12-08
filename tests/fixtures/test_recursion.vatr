@@ -1,0 +1,20 @@
+/* test_recursion.vatr -- Phase N1 step 3: recursive calls on the native
+ * x86-64 backend, verifying each invocation gets its own frame and that the
+ * caller's pending values survive the call.
+ *
+ * fact(n) = n * fact(n-1) puts the recursive call on the RIGHT of a multiply,
+ * so the left operand (n) must stay live across the call. The call machinery
+ * spills a pending binary-op lhs with `push rax` and preserves rcx in a frame
+ * save-slot, so n is not clobbered by the callee.
+ *
+ * fact(5) = 120, returned directly as the process exit code.
+ */
+
+i64 fact(i64 n) {
+    if (n <= 1) { return 1; }
+    return n * fact(n - 1);
+}
+
+i64 main() {
+    return fact(5);
+}

@@ -183,6 +183,7 @@ i32 run_x86_target(ast::Program* prog, byte* out_path) {
     out.len = 0;
     out.cap = 65536;
     out.has_narrow_err = 0;
+    out.label_n = 0;
     x86::emit_x86_program(&out, prog);
 
     /* Write the .s file. out_path already ends in ".s" (the shell sets it). */

@@ -1,0 +1,20 @@
+/* test_fib.vatr -- Phase N1 step 3: doubly-recursive calls (two call sites in
+ * one expression) on the native x86-64 backend.
+ *
+ * fib(n) = fib(n-1) + fib(n-2) evaluates two recursive calls as the operands
+ * of a single `+`. The left call's result must survive while the right call
+ * runs: the binary-op path pushes the lhs (fib(n-1)) before evaluating the
+ * rhs (fib(n-2)), and the call path preserves rcx across each call, so neither
+ * partial result is lost.
+ *
+ * fib(10) = 55, returned directly as the process exit code.
+ */
+
+i64 fib(i64 n) {
+    if (n < 2) { return n; }
+    return fib(n - 1) + fib(n - 2);
+}
+
+i64 main() {
+    return fib(10);
+}

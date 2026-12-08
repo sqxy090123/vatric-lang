@@ -5303,6 +5303,10 @@ struct Out {
 
 
     u8 has_narrow_err;
+    
+
+
+    u64 label_n;
 }
 
 u64 out_reserve(Out* o, u64 extra) {
@@ -6498,15 +6502,35 @@ struct XLocals {
     u64* offsets;   
     u64 count;
     u64 cap;
+    u64 nparams;      
+    u64 scratch_base; 
+    u64 save_rcx;     
+    u64 util_base;    
 }
 
 u64 xloc_cap() { return 256; }   
+
+
+byte* X_ARGREG(u64 i) {
+    if (i == 0) { return "rdi"; }
+    if (i == 1) { return "rsi"; }
+    if (i == 2) { return "rdx"; }
+    if (i == 3) { return "rcx"; }
+    if (i == 4) { return "r8"; }
+    return "r9";
+}
+
+u64 xloc_max_args() { return 6; }   
 
 void xloc_init(XLocals* t) {
     t->names = malloc(xloc_cap() * 8);    
     t->offsets = malloc(xloc_cap() * 8);  
     t->count = 0;
     t->cap = xloc_cap();
+    t->nparams = 0;
+    t->scratch_base = 0;
+    t->save_rcx = 0;
+    t->util_base = 0;
 }
 
 
@@ -6578,6 +6602,15 @@ void emit_x86_binop(Out* o, BinOp op) {
         BinOp::OP_BITXOR  => { out_str(o, "    xor rax, rcx\n"); }
         BinOp::OP_SHL     => { out_str(o, "    shl rax, cl\n"); }
         BinOp::OP_SHR     => { out_str(o, "    sar rax, cl\n"); }
+        
+
+
+        BinOp::OP_EQ      => { out_str(o, "    cmp rax, rcx\n    sete al\n    movzx rax, al\n"); }
+        BinOp::OP_NE      => { out_str(o, "    cmp rax, rcx\n    setne al\n    movzx rax, al\n"); }
+        BinOp::OP_LT      => { out_str(o, "    cmp rax, rcx\n    setl al\n    movzx rax, al\n"); }
+        BinOp::OP_LE      => { out_str(o, "    cmp rax, rcx\n    setle al\n    movzx rax, al\n"); }
+        BinOp::OP_GT      => { out_str(o, "    cmp rax, rcx\n    setg al\n    movzx rax, al\n"); }
+        BinOp::OP_GE      => { out_str(o, "    cmp rax, rcx\n    setge al\n    movzx rax, al\n"); }
         _ => { out_str(o, "    \n"); }
     }
 }
@@ -6585,8 +6618,17 @@ void emit_x86_binop(Out* o, BinOp op) {
 
 
 
+u64 x_next_label(Out* o) {
+    u64 v = o->label_n;
+    o->label_n = o->label_n + 1;
+    return v;
+}
 
-void emit_x86_expr(Out* o, XLocals* t, Expr* e) {
+
+
+
+
+void emit_x86_expr(Out* o, XLocals* t, Expr* e, u64 nparams) {
     match (*e) {
         Expr::IntLit(v) => {
             emit_x86_load_imm(o, v);
@@ -6601,20 +6643,23 @@ void emit_x86_expr(Out* o, XLocals* t, Expr* e) {
                 out_str(o, "]\n");
             }
         }
+        Expr::Call(name, args, nargs) => {
+            emit_x86_call(o, t, name, args, nargs, nparams);
+        }
         Expr::Binary(lhs, op, rhs) => {
-            emit_x86_expr(o, t, lhs);
+            emit_x86_expr(o, t, lhs, nparams);
             out_str(o, "    push rax\n");
-            emit_x86_expr(o, t, rhs);
+            emit_x86_expr(o, t, rhs, nparams);
             out_str(o, "    mov rcx, rax\n");
             out_str(o, "    pop rax\n");
             emit_x86_binop(o, op);
         }
         Expr::Neg(inner) => {
-            emit_x86_expr(o, t, inner);
+            emit_x86_expr(o, t, inner, nparams);
             out_str(o, "    neg rax\n");
         }
         Expr::BitNot(inner) => {
-            emit_x86_expr(o, t, inner);
+            emit_x86_expr(o, t, inner, nparams);
             out_str(o, "    not rax\n");
         }
         _ => {
@@ -6625,12 +6670,75 @@ void emit_x86_expr(Out* o, XLocals* t, Expr* e) {
 
 
 
-void emit_x86_stmt(Out* o, XLocals* t, Stmt* s) {
+
+
+
+
+
+
+
+
+
+
+
+
+void emit_x86_call(Out* o, XLocals* t, byte* name, Expr** args,
+                   u64 nargs, u64 nparams) {
+    if (nargs > xloc_max_args()) {
+        out_str(o, "    \n");
+    }
+    u64 n = nargs;
+    if (n > xloc_max_args()) { n = xloc_max_args(); }
+
+    
+
+
+    u64 i = 0;
+    while (i < n) {
+        emit_x86_expr(o, t, args[i], nparams);
+        out_str(o, "    mov [rbp - ");
+        out_u64(o, t->scratch_base + 8 * i);
+        out_str(o, "], rax\n");
+        i = i + 1;
+    }
+
+    
+    i = 0;
+    while (i < n) {
+        out_str(o, "    mov ");
+        out_str(o, X_ARGREG(i));
+        out_str(o, ", [rbp - ");
+        out_u64(o, t->scratch_base + 8 * i);
+        out_str(o, "]\n");
+        i = i + 1;
+    }
+
+    
+
+    out_str(o, "    mov [rbp - ");
+    out_u64(o, t->save_rcx);
+    out_str(o, "], rcx\n");
+
+    
+
+    out_str(o, "    call ");
+    out_str(o, name);
+    out_str(o, "\n");
+
+    
+    out_str(o, "    mov rcx, [rbp - ");
+    out_u64(o, t->save_rcx);
+    out_str(o, "]\n");
+}
+
+
+
+void emit_x86_stmt(Out* o, XLocals* t, Stmt* s, u64 nparams) {
     match (*s) {
         Stmt::VarDecl(name, ty, init) => {
             u64 off = xloc_find(t, name);
             if (init != 0) {
-                emit_x86_expr(o, t, init);
+                emit_x86_expr(o, t, init, nparams);
             } else {
                 emit_x86_load_imm(o, 0);
             }
@@ -6639,27 +6747,91 @@ void emit_x86_stmt(Out* o, XLocals* t, Stmt* s) {
             out_str(o, "], rax\n");
         }
         Stmt::AssignStmt(name, value) => {
-            emit_x86_expr(o, t, value);
+            emit_x86_expr(o, t, value, nparams);
             u64 off = xloc_find(t, name);
             out_str(o, "    mov [rbp - ");
             out_u64(o, off);
             out_str(o, "], rax\n");
         }
         Stmt::ReturnStmt(value) => {
-            emit_x86_expr(o, t, value);
+            emit_x86_expr(o, t, value, nparams);
             
 
             out_str(o, "    leave\n");
             out_str(o, "    ret\n");
         }
         Stmt::ExprStmt(expr) => {
-            emit_x86_expr(o, t, expr);
+            emit_x86_expr(o, t, expr, nparams);
+        }
+        
+
+
+
+        Stmt::IfStmt(cond, then_body, nthen, else_body, nelse) => {
+            u64 lab = x_next_label(o);
+            u64 i = 0;
+            emit_x86_expr(o, t, cond, nparams);
+            out_str(o, "    test rax, rax\n");
+            out_str(o, "    jz .L");
+            out_u64(o, lab);
+            out_str(o, "\n");
+            i = 0;
+            while (i < nthen) {
+                emit_x86_stmt(o, t, then_body[i], nparams);
+                i = i + 1;
+            }
+            if (else_body != 0) {
+                
+                out_str(o, "    jmp .L");
+                out_u64(o, lab);
+                out_str(o, "\n");
+                out_str(o, ".L");
+                out_u64(o, lab);
+                out_str(o, ":\n");
+                i = 0;
+                while (i < nelse) {
+                    emit_x86_stmt(o, t, else_body[i], nparams);
+                    i = i + 1;
+                }
+                out_str(o, ".L");
+                out_u64(o, lab + 1);
+                out_str(o, ":\n");
+            } else {
+                out_str(o, ".L");
+                out_u64(o, lab);
+                out_str(o, ":\n");
+            }
+        }
+        Stmt::WhileStmt(cond, body, nbody) => {
+            u64 lab = x_next_label(o);
+            
+
+            out_str(o, ".L");
+            out_u64(o, lab);
+            out_str(o, ":\n");
+            emit_x86_expr(o, t, cond, nparams);
+            out_str(o, "    test rax, rax\n");
+            out_str(o, "    jz .L");
+            out_u64(o, lab + 1);
+            out_str(o, "\n");
+            u64 i = 0;
+            while (i < nbody) {
+                emit_x86_stmt(o, t, body[i], nparams);
+                i = i + 1;
+            }
+            out_str(o, "    jmp .L");
+            out_u64(o, lab);
+            out_str(o, "\n");
+            out_str(o, ".L");
+            out_u64(o, lab + 1);
+            out_str(o, ":\n");
         }
         _ => {
             out_str(o, "    \n");
         }
     }
 }
+
 
 
 
@@ -6673,9 +6845,17 @@ void emit_x86_func(Out* o, FuncDecl* fd) {
     out_str(o, ":\n");
 
     
+
     XLocals locals;
     xloc_init(&locals);
+    locals.nparams = fd->nparams;
     u64 i = 0;
+    while (i < fd->nparams) {
+        xloc_add(&locals, fd->params[i].name);
+        i = i + 1;
+    }
+    
+    i = 0;
     while (i < fd->nbody) {
         match (*fd->body[i]) {
             Stmt::VarDecl(name, ty, init) => {
@@ -6689,20 +6869,42 @@ void emit_x86_func(Out* o, FuncDecl* fd) {
     
 
 
+
+
+    u64 ub = 8 * locals.count + 8;
+    u64 ubrem = ub % 16;
+    if (ubrem != 0) { ub = ub + (16 - ubrem); }
+    locals.util_base = ub;
+    locals.scratch_base = ub;
+    locals.save_rcx = ub + 48;
+
+    
+
+
+
     out_str(o, "    push rbp\n");
     out_str(o, "    mov rbp, rsp\n");
-    u64 frame = 8 * locals.count;
-    u64 rem = frame % 16;
-    if (rem != 0) { frame = frame + (16 - rem); }
-    if (frame == 0) { frame = 16; }
+    u64 frame = locals.util_base + 64;
     out_str(o, "    sub rsp, ");
     out_u64(o, frame);
     out_str(o, "\n");
 
     
+
+    i = 0;
+    while (i < fd->nparams && i < xloc_max_args()) {
+        out_str(o, "    mov [rbp - ");
+        out_u64(o, locals.offsets[i]);
+        out_str(o, "], ");
+        out_str(o, X_ARGREG(i));
+        out_str(o, "\n");
+        i = i + 1;
+    }
+
+    
     i = 0;
     while (i < fd->nbody) {
-        emit_x86_stmt(o, &locals, fd->body[i]);
+        emit_x86_stmt(o, &locals, fd->body[i], fd->nparams);
         i = i + 1;
     }
 
@@ -6904,6 +7106,7 @@ i32 run_x86_target(Program* prog, byte* out_path) {
     out.len = 0;
     out.cap = 65536;
     out.has_narrow_err = 0;
+    out.label_n = 0;
     emit_x86_program(&out, prog);
 
     

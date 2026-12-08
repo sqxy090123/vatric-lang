@@ -1,0 +1,17 @@
+/* test_call.vatr -- Phase N1 step 3: function calls over the System V AMD64
+ * ABI on the native x86-64 backend.
+ *
+ * muladd takes two arguments (a, b), both passed in registers (rdi, rsi), and
+ * returns a * b + a. main calls it and returns the result as the exit code.
+ *
+ * muladd(7, 6) = 7*6 + 7 = 49, so the process exits 49.
+ */
+
+i64 muladd(i64 a, i64 b) {
+    return a * b + a;
+}
+
+i64 main() {
+    i64 r = muladd(7, 6);
+    return r;
+}

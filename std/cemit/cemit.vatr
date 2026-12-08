@@ -32,6 +32,10 @@ struct Out {
      * backend cannot pack them consistently, so the language rejects them on
      * both paths. run_c_target checks this and aborts before gcc. */
     u8 has_narrow_err;
+    /* Monotonic counter the native backend uses to mint unique control-flow
+     * labels (.L0, .L1, ...). Vatric has no module-level mutable globals, so
+     * the counter rides on the shared emit buffer. Unused by the C backend. */
+    u64 label_n;
 }
 
 u64 out_reserve(Out* o, u64 extra) {
