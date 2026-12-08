@@ -1,0 +1,49 @@
+/* test_math.vatr -- Phase N1 step 2 native-backend validation.
+ *
+ * Exercises full stack-spill expression evaluation and local-variable
+ * management on the x86-64 native backend: every local lives at a fixed
+ * [rbp - offset] slot, and each binary op (+ - * / % & | ^ << >>) is
+ * generated with the lhs in rax and the rhs in rcx. Signed / and % use
+ * `cqo` before `idiv`.
+ *
+ * Step 2 covers declarations, assignments, and expressions only (control
+ * flow lands in a later step), so this test is self-verifying through pure
+ * arithmetic: every sub-check contributes 0 when it passes and a nonzero
+ * delta when it fails. main returns 100 only if ALL checks pass, making the
+ * 8-bit process exit code a single pass/fail signal.
+ */
+
+i64 main() {
+    i64 a = 20;
+    i64 b = 6;
+
+    i64 add = a + b;     /* 26 */
+    i64 sub = a - b;     /* 14 */
+    i64 mul = a * b;     /* 120 */
+    i64 div = a / b;     /* 3  (signed idiv, truncated toward zero) */
+    i64 mod = a % b;     /* 2  (signed remainder) */
+    i64 bwand = a & b;   /* 4  (20=0b10100, 6=0b00110 -> 0b00100) */
+    i64 bwor = a | b;    /* 22 (0b10110) */
+    i64 bwxor = a ^ b;   /* 18 (0b10010) */
+    i64 shl = a << 2;    /* 80 */
+    i64 shr = a >> 2;    /* 5  (arithmetic shift right) */
+
+    /* Nested expressions force the push/pop spill path in emit_x86_expr. */
+    i64 nested = (a + b) * (a - b) - (a / b + a % b);  /* 26*14 - 5 = 359 */
+
+    /* Accumulate a penalty for each failing check; stays 0 when all pass. */
+    i64 bad = 0;
+    bad = bad + (add - 26) * (add - 26);
+    bad = bad + (sub - 14) * (sub - 14);
+    bad = bad + (mul - 120) * (mul - 120);
+    bad = bad + (div - 3) * (div - 3);
+    bad = bad + (mod - 2) * (mod - 2);
+    bad = bad + (bwand - 4) * (bwand - 4);
+    bad = bad + (bwor - 22) * (bwor - 22);
+    bad = bad + (bwxor - 18) * (bwxor - 18);
+    bad = bad + (shl - 80) * (shl - 80);
+    bad = bad + (shr - 5) * (shr - 5);
+    bad = bad + (nested - 359) * (nested - 359);
+
+    return 100 - bad;
+}

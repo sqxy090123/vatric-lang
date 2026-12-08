@@ -5,23 +5,29 @@
  * executable. This is the first step off the C/GCC crutch: Vatric -> asm ->
  * machine code with no C compiler in the loop.
  *
- * Phase N1 scope (milestone): a minimal closed loop.
+ * Phase N1 scope:
  *   - Emit a `_start` trampoline that calls `main`, then exits via the
  *     Linux `exit` syscall (rax=60) with main's return value (rdi). This
  *     preserves Vatric's "main returns its exit code" semantics WITHOUT
  *     needing libc or crt0 -- so `as` + `ld` alone produce a runnable binary.
- *   - Function prologue/epilogue: push rbp / mov rbp, rsp ... leave / ret.
- *   - Expression evaluation: Phase N1 step 2 adds full stack-spilling
- *     (every local at [rbp - offset]); this skeleton handles `return <int>`.
+ *   - Function prologue/epilogue: push rbp / mov rbp, rsp / sub rsp, frame
+ *     ... leave / ret.
+ *   - Step 2: FULL STACK-SPILL expression evaluation. Every local lives at a
+ *     fixed [rbp - offset]; every expression's result lands in rax. Binary
+ *     ops spill the lhs with `push rax`, evaluate the rhs, move it to rcx,
+ *     pop the lhs back, then combine. No register allocation -- correct but
+ *     slow. Register allocation is deferred to N3.
  *
- * Register conventions (System V AMD64, needed from step 3 onward):
- *   args: rdi, rsi, rdx, rcx, r8, r9   (rest pushed on stack)
+ * Register conventions (System V AMD64):
+ *   args: rdi, rsi, rdx, rcx, r8, r9   (rest pushed on stack -- step 3)
  *   return: rax
  *   callee-saved: rbx, rbp, r12-r15
  *   rsp must be 16-byte aligned immediately before a `call`.
+ *   Scratch used here: rax (result), rcx (rhs), rdx (idiv remainder).
  */
 
 use "../cemit/cemit.vatr" as ce;
+use "../lexer/lexer.vatr" as lx;
 use "../parser/ast.vatr" as ast;
 
 /* Emit the `_start` trampoline. ld defaults its entry to `_start`, which libc
@@ -41,47 +47,232 @@ void emit_start(ce::Out* o) {
     ce::out_str(o, "    syscall\n");
 }
 
-/* Emit one function's prologue and body. Phase N1 handles only a top-level
- * `return <int literal>`; steps 2-4 extend this to full stack-spilled
- * expressions and control flow. */
+/* ---- local variable table (full stack-spill, step 2) ----
+ *
+ * Maps a variable name to its positive rbp-relative frame offset. Slot i
+ * lives at [rbp - offsets[i]] where offsets[i] = 8 * (i + 1), so the first
+ * local is [rbp - 8], the second [rbp - 16], and so on. Offsets are assigned
+ * in declaration order by a pre-pass over the function body (pass 1), before
+ * the prologue reserves the frame; the body is then emitted against the
+ * finished table (pass 2). */
+
+struct XLocals {
+    byte** names;
+    u64* offsets;   /* positive rbp-relative magnitude per slot */
+    u64 count;
+    u64 cap;
+}
+
+u64 xloc_cap() { return 256; }   /* max locals per function (step 2 subset) */
+
+void xloc_init(XLocals* t) {
+    t->names = malloc(xloc_cap() * 8);    /* one byte* slot = 8 bytes */
+    t->offsets = malloc(xloc_cap() * 8);  /* one u64 slot = 8 bytes */
+    t->count = 0;
+    t->cap = xloc_cap();
+}
+
+/* Assign the next stack slot to `name`; returns its positive rbp offset. */
+u64 xloc_add(XLocals* t, byte* name) {
+    u64 off = 8 * (t->count + 1);
+    t->names[t->count] = name;
+    t->offsets[t->count] = off;
+    t->count = t->count + 1;
+    return off;
+}
+
+/* Resolve `name` to its positive rbp offset; returns 0 if not found. */
+u64 xloc_find(XLocals* t, byte* name) {
+    u64 i = t->count;
+    while (i > 0) {
+        i = i - 1;
+        if (lx::streq(t->names[i], name) != 0) { return t->offsets[i]; }
+    }
+    return 0;
+}
+
+void xloc_free(XLocals* t) {
+    free(t->names);
+    free(t->offsets);
+}
+
+/* Emit `mov rax, <imm>`, choosing `movabs` when the immediate does not fit in
+ * a sign-extended 32-bit immediate (plain `mov` with a 64-bit immediate is
+ * rejected by `as`). */
+void emit_x86_load_imm(ce::Out* o, i64 v) {
+    /* Bounds of the sign-extended-i32 immediate range, as i64. Written with
+     * hex literals (the self-hosting parser rejects the `i64` numeric suffix,
+     * and a negated decimal like -2147483648 types as unsigned), then `lo` is
+     * negated via `0 - lo` to reach -2147483648 while staying in i64. */
+    i64 lo = 0x80000000;
+    i64 hi = 0x7FFFFFFF;
+    lo = 0 - lo;
+    if (v >= lo && v <= hi) {
+        ce::out_str(o, "    mov rax, ");
+        ce::out_i64(o, v);
+        ce::out_str(o, "\n");
+    } else {
+        ce::out_str(o, "    movabs rax, ");
+        ce::out_i64(o, v);
+        ce::out_str(o, "\n");
+    }
+}
+
+/* Emit one binary op combining rax (lhs) with rcx (rhs); result stays in rax.
+ * Division/modulo sign-extend rax into rdx:rax with `cqo` then `idiv rcx`
+ * (signed division, as Vatric's `/` and `%` are signed). Shifts take their
+ * count in cl (low byte of rcx), which is where the rhs already sits. */
+void emit_x86_binop(ce::Out* o, ast::BinOp op) {
+    match (op) {
+        ast::BinOp::OP_ADD     => { ce::out_str(o, "    add rax, rcx\n"); }
+        ast::BinOp::OP_SUB     => { ce::out_str(o, "    sub rax, rcx\n"); }
+        ast::BinOp::OP_MUL     => { ce::out_str(o, "    imul rax, rcx\n"); }
+        ast::BinOp::OP_DIV     => {
+            ce::out_str(o, "    cqo\n");
+            ce::out_str(o, "    idiv rcx\n");
+        }
+        ast::BinOp::OP_MOD     => {
+            ce::out_str(o, "    cqo\n");
+            ce::out_str(o, "    idiv rcx\n");
+            ce::out_str(o, "    mov rax, rdx\n");
+        }
+        ast::BinOp::OP_BITAND  => { ce::out_str(o, "    and rax, rcx\n"); }
+        ast::BinOp::OP_BITOR   => { ce::out_str(o, "    or rax, rcx\n"); }
+        ast::BinOp::OP_BITXOR  => { ce::out_str(o, "    xor rax, rcx\n"); }
+        ast::BinOp::OP_SHL     => { ce::out_str(o, "    shl rax, cl\n"); }
+        ast::BinOp::OP_SHR     => { ce::out_str(o, "    sar rax, cl\n"); }
+        _ => { ce::out_str(o, "    /* N1: unsupported binop */\n"); }
+    }
+}
+
+/* Emit an expression whose result lands in rax. Binary operands are fully
+ * spilled: lhs -> rax, `push rax`, rhs -> rax, `mov rcx, rax`, `pop rax`, so
+ * arbitrary nesting depth works with no register allocation (each level's lhs
+ * is saved on the machine stack while its rhs is computed). */
+void emit_x86_expr(ce::Out* o, XLocals* t, ast::Expr* e) {
+    match (*e) {
+        ast::Expr::IntLit(v) => {
+            emit_x86_load_imm(o, v);
+        }
+        ast::Expr::Var(name) => {
+            u64 off = xloc_find(t, name);
+            if (off == 0) {
+                ce::out_str(o, "    /* N1: unknown var */\n");
+            } else {
+                ce::out_str(o, "    mov rax, [rbp - ");
+                ce::out_u64(o, off);
+                ce::out_str(o, "]\n");
+            }
+        }
+        ast::Expr::Binary(lhs, op, rhs) => {
+            emit_x86_expr(o, t, lhs);
+            ce::out_str(o, "    push rax\n");
+            emit_x86_expr(o, t, rhs);
+            ce::out_str(o, "    mov rcx, rax\n");
+            ce::out_str(o, "    pop rax\n");
+            emit_x86_binop(o, op);
+        }
+        ast::Expr::Neg(inner) => {
+            emit_x86_expr(o, t, inner);
+            ce::out_str(o, "    neg rax\n");
+        }
+        ast::Expr::BitNot(inner) => {
+            emit_x86_expr(o, t, inner);
+            ce::out_str(o, "    not rax\n");
+        }
+        _ => {
+            ce::out_str(o, "    /* N1: unsupported expr */\n");
+        }
+    }
+}
+
+/* Emit one statement of a function body. VarDecl slots were pre-assigned in
+ * pass 1, so here we only resolve the offset and store the value. */
+void emit_x86_stmt(ce::Out* o, XLocals* t, ast::Stmt* s) {
+    match (*s) {
+        ast::Stmt::VarDecl(name, ty, init) => {
+            u64 off = xloc_find(t, name);
+            if (init != 0) {
+                emit_x86_expr(o, t, init);
+            } else {
+                emit_x86_load_imm(o, 0);
+            }
+            ce::out_str(o, "    mov [rbp - ");
+            ce::out_u64(o, off);
+            ce::out_str(o, "], rax\n");
+        }
+        ast::Stmt::AssignStmt(name, value) => {
+            emit_x86_expr(o, t, value);
+            u64 off = xloc_find(t, name);
+            ce::out_str(o, "    mov [rbp - ");
+            ce::out_u64(o, off);
+            ce::out_str(o, "], rax\n");
+        }
+        ast::Stmt::ReturnStmt(value) => {
+            emit_x86_expr(o, t, value);
+            /* Return value is in rax; restore the frame and return now so an
+             * early `return` skips any trailing statements. */
+            ce::out_str(o, "    leave\n");
+            ce::out_str(o, "    ret\n");
+        }
+        ast::Stmt::ExprStmt(expr) => {
+            emit_x86_expr(o, t, expr);
+        }
+        _ => {
+            ce::out_str(o, "    /* N1: unsupported stmt */\n");
+        }
+    }
+}
+
+/* Emit one function: build the local table (pass 1), emit prologue + frame
+ * reservation, emit the body (pass 2), then a fall-through epilogue. Each
+ * `return` also emits its own leave/ret inline, so this trailing epilogue is
+ * only reached by void / no-explicit-return functions. */
 void emit_x86_func(ce::Out* o, ast::FuncDecl* fd) {
     ce::out_str(o, ".global ");
     ce::out_str(o, fd->name);
     ce::out_str(o, "\n");
     ce::out_str(o, fd->name);
     ce::out_str(o, ":\n");
-    /* Prologue: save caller's frame pointer and set up our frame. */
+
+    /* Pass 1: assign a stack slot to every top-level local declaration. */
+    XLocals locals;
+    xloc_init(&locals);
+    u64 i = 0;
+    while (i < fd->nbody) {
+        match (*fd->body[i]) {
+            ast::Stmt::VarDecl(name, ty, init) => {
+                xloc_add(&locals, name);
+            }
+            _ => { }
+        }
+        i = i + 1;
+    }
+
+    /* Prologue: save the caller's frame pointer, set up ours, reserve the
+     * frame. Frame size = 8 bytes per local rounded up to a 16-byte multiple
+     * (keeps rsp 16-aligned; matters once step 3 adds calls). */
     ce::out_str(o, "    push rbp\n");
     ce::out_str(o, "    mov rbp, rsp\n");
-    /* Body: for now only a direct `return <int>`. */
-    u64 k = 0;
-    while (k < fd->nbody) {
-        ast::Stmt* s = fd->body[k];
-        match (*s) {
-            ast::Stmt::ReturnStmt(value) => {
-                match (*value) {
-                    ast::Expr::IntLit(v) => {
-                        /* Return value goes in rax (System V). `mov rax, imm`
-                         * covers immediates that fit in 32 bits; movabs is only
-                         * needed for full 64-bit immediates (rare in tests). */
-                        ce::out_str(o, "    mov rax, ");
-                        ce::out_i64(o, v);
-                        ce::out_str(o, "\n");
-                    }
-                    _ => {
-                        ce::out_str(o, "    /* N1: unsupported return expr */\n");
-                    }
-                }
-            }
-            _ => {
-                ce::out_str(o, "    /* N1: unsupported stmt */\n");
-            }
-        }
-        k = k + 1;
+    u64 frame = 8 * locals.count;
+    u64 rem = frame % 16;
+    if (rem != 0) { frame = frame + (16 - rem); }
+    if (frame == 0) { frame = 16; }
+    ce::out_str(o, "    sub rsp, ");
+    ce::out_u64(o, frame);
+    ce::out_str(o, "\n");
+
+    /* Pass 2: emit the body against the finished table. */
+    i = 0;
+    while (i < fd->nbody) {
+        emit_x86_stmt(o, &locals, fd->body[i]);
+        i = i + 1;
     }
-    /* Epilogue: restore frame and return. `leave` == mov rsp, rbp; pop rbp. */
+
+    /* Fall-through epilogue: restore the frame and return. */
     ce::out_str(o, "    leave\n");
     ce::out_str(o, "    ret\n");
+    xloc_free(&locals);
 }
 
 /* Emit the whole program: a `_start` trampoline followed by every function.
