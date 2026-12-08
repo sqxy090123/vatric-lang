@@ -799,12 +799,55 @@ void emit_x86_expr(ce::Out* o, XLocals* t, ast::Expr* e, u64 nparams) {
             emit_x86_call(o, t, name, args, nargs, nparams);
         }
         ast::Expr::Binary(lhs, op, rhs) => {
-            emit_x86_expr(o, t, lhs, nparams);
-            ce::out_str(o, "    push rax\n");
-            emit_x86_expr(o, t, rhs, nparams);
-            ce::out_str(o, "    mov rcx, rax\n");
-            ce::out_str(o, "    pop rax\n");
-            emit_x86_binop(o, op);
+            /* && and || need SHORT-CIRCUIT evaluation (the rhs must not run
+             * when the lhs already decides the result), so they get control
+             * flow here rather than the linear emit_x86_binop path. Both
+             * produce a strict 0/1 in rax. Jumps are rsp-neutral, so the
+             * 16-byte alignment the call sites rely on is unaffected. */
+            u8 is_and = 0;
+            if (op == ast::BinOp::OP_AND) { is_and = 1; }
+            if (op == ast::BinOp::OP_AND || op == ast::BinOp::OP_OR) {
+                u64 rhs_lab = x_next_label(o);
+                u64 end_lab = x_next_label(o);
+                emit_x86_expr(o, t, lhs, nparams);
+                ce::out_str(o, "    test rax, rax\n");
+                if (is_and != 0) {
+                    /* lhs falsy => result 0, skip rhs */
+                    ce::out_str(o, "    jz .L");
+                    ce::out_u64(o, rhs_lab);
+                    ce::out_str(o, "\n");
+                } else {
+                    /* lhs truthy => result 1, skip rhs */
+                    ce::out_str(o, "    jnz .L");
+                    ce::out_u64(o, rhs_lab);
+                    ce::out_str(o, "\n");
+                }
+                emit_x86_expr(o, t, rhs, nparams);
+                ce::out_str(o, "    test rax, rax\n");
+                ce::out_str(o, "    setne al\n");
+                ce::out_str(o, "    movzx rax, al\n");
+                ce::out_str(o, "    jmp .L");
+                ce::out_u64(o, end_lab);
+                ce::out_str(o, "\n");
+                ce::out_str(o, ".L");
+                ce::out_u64(o, rhs_lab);
+                ce::out_str(o, ":\n");
+                if (is_and != 0) {
+                    ce::out_str(o, "    xor rax, rax\n");
+                } else {
+                    ce::out_str(o, "    mov rax, 1\n");
+                }
+                ce::out_str(o, ".L");
+                ce::out_u64(o, end_lab);
+                ce::out_str(o, ":\n");
+            } else {
+                emit_x86_expr(o, t, lhs, nparams);
+                ce::out_str(o, "    push rax\n");
+                emit_x86_expr(o, t, rhs, nparams);
+                ce::out_str(o, "    mov rcx, rax\n");
+                ce::out_str(o, "    pop rax\n");
+                emit_x86_binop(o, op);
+            }
         }
         ast::Expr::Neg(inner) => {
             emit_x86_expr(o, t, inner, nparams);

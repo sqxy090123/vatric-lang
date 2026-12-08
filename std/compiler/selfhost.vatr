@@ -7259,12 +7259,55 @@ void emit_x86_expr(Out* o, XLocals* t, Expr* e, u64 nparams) {
             emit_x86_call(o, t, name, args, nargs, nparams);
         }
         Expr::Binary(lhs, op, rhs) => {
-            emit_x86_expr(o, t, lhs, nparams);
-            out_str(o, "    push rax\n");
-            emit_x86_expr(o, t, rhs, nparams);
-            out_str(o, "    mov rcx, rax\n");
-            out_str(o, "    pop rax\n");
-            emit_x86_binop(o, op);
+            
+
+
+
+
+            u8 is_and = 0;
+            if (op == BinOp::OP_AND) { is_and = 1; }
+            if (op == BinOp::OP_AND || op == BinOp::OP_OR) {
+                u64 rhs_lab = x_next_label(o);
+                u64 end_lab = x_next_label(o);
+                emit_x86_expr(o, t, lhs, nparams);
+                out_str(o, "    test rax, rax\n");
+                if (is_and != 0) {
+                    
+                    out_str(o, "    jz .L");
+                    out_u64(o, rhs_lab);
+                    out_str(o, "\n");
+                } else {
+                    
+                    out_str(o, "    jnz .L");
+                    out_u64(o, rhs_lab);
+                    out_str(o, "\n");
+                }
+                emit_x86_expr(o, t, rhs, nparams);
+                out_str(o, "    test rax, rax\n");
+                out_str(o, "    setne al\n");
+                out_str(o, "    movzx rax, al\n");
+                out_str(o, "    jmp .L");
+                out_u64(o, end_lab);
+                out_str(o, "\n");
+                out_str(o, ".L");
+                out_u64(o, rhs_lab);
+                out_str(o, ":\n");
+                if (is_and != 0) {
+                    out_str(o, "    xor rax, rax\n");
+                } else {
+                    out_str(o, "    mov rax, 1\n");
+                }
+                out_str(o, ".L");
+                out_u64(o, end_lab);
+                out_str(o, ":\n");
+            } else {
+                emit_x86_expr(o, t, lhs, nparams);
+                out_str(o, "    push rax\n");
+                emit_x86_expr(o, t, rhs, nparams);
+                out_str(o, "    mov rcx, rax\n");
+                out_str(o, "    pop rax\n");
+                emit_x86_binop(o, op);
+            }
         }
         Expr::Neg(inner) => {
             emit_x86_expr(o, t, inner, nparams);
