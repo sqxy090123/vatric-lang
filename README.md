@@ -529,6 +529,17 @@ Vatric 的自举不仅是里程碑，更是持续的**自我优化与自我检�
 - **CUDA 后端**：`ps_ensure` 立即提交每次成功的 realloc（原部分失败留悬空指针）。
 - **验收**：重名函数/256 参数/超长浮点/深度嵌套/异常指针/非堆释放等边界情况均返回明确错误；合法程序与自举不受影响。定点自举 INTACT，CTest 5/5。
 
+## Phase N1：脱离 C/GCC 的原生 x86-64 后端（binutils 直出机器码）
+
+`std/backend/x86_64.vatr` 直接从共享 AST 发射 GNU as（Intel 语法）汇编，驱动再调 `as` + `ld`（binutils，**不经 gcc**）产出原生可执行文件。这是甩掉 C 编译器拐杖的第一步：Vatric → 汇编 → 机器码，全程无 C 编译器在环。
+
+- **`_start` 蹦床**：自供入口（无需 libc/crt0）——`call main` 后用 Linux `exit` syscall（rax=60，rdi=main 返回值）退出，保留 "main 返回退出码" 语义，`as`+`ld` 即可出可运行二进制。
+- **全栈溢出求值（step 2）**：每个局部变量落在固定 `[rbp - 8k]` 槽（序言 `push rbp`/`mov rbp,rsp`/`sub rsp,N`，N=8×槽数向上取整到 16 倍数）；二元运算把 lhs 压栈、求 rhs、`mov rcx,rax`、`pop rax` 再合并，任意嵌套深度无需寄存器分配；有符号 `/`、`%` 用 `cqo`+`idiv rcx`；立即数超有符号 32 位范围时用 `movabs`（边界用十六进制字面量 + `0 - x` 算术取负，绕开自举解析器拒绝数值后缀/负十进制判为无符号的坑）。
+- **函数调用 + System V AMD64（step 3）**：参数按序进 `rdi,rsi,rdx,rcx,r8,r9`（>6 暂报错，压栈留后续）；被调方序言把传入寄存器实参存进参数槽，函数体读参数与读局部完全一致。**核心坑**：call 期间 rsp 纹丝不动——参数用固定栈帧 scratch 槽（非 push）、待存 rcx 也落固定槽，故到达每个 `call` 时 rsp 恒 16 对齐，无需 call 前补齐。**踩到并修掉的真实 bug**：rax 承载 call 返回值，call 后任何 `pop rax`/恢复 rax 都会用陈旧预存值覆盖它（曾致 `add2(2,3)`=3、`muladd`=6）——改为只保存 rcx、rax 不保存，返回值原样留存。
+- **最小控制流（支撑递归）**：`if`/`while` 条件求值到 rax → `test rax,rax` → rsp 中性跳转到全局唯一 `.L` 标签；比较运算 `cmp`+`setcc`+`movzx` 产 0/1。标签计数器挂在共享 `ce::Out`（`label_n` 字段），因 Vatric 无模块级可变全局变量。本 codegen 仅用 rax/rcx/rdx（皆 caller-saved）作 scratch、rbp 作帧指针，不用 rbx/r12-r15，故无需 callee 保存。
+- **验收（原生 as+ld 直出，无 gcc）**：`test_call` muladd(7,6)=49、`test_recursion` fact(5)=120、`test_fib` fib(10)=55（双递归）、`test_math`=100（十种运算自校验）。定点自举 INTACT，CTest 5/5。
+- **自举后自举（bootstrap-after-bootstrap）验证**：`scripts/test_bootstrap.sh` 7 阶段全过（含固定点比对）之外，额外把自举产物再迭代一代——`vatricc_bootstrapped` 重新编译 `selfhost.vatr` 产出 `vatricc_bootstrapped2`，两代 C 输出**逐字节一致**（stage2==stage3，且 mother==stage2，整条链不动点），且第二代编译器走**原生 x86 后端**编译 `test_call`/`test_fib` 并运行，退出码 49/55 正确。证明自举产物自身是完整的、可继续自举的编译器。
+
 ## Batch 15：match 的 payload 绑定（让 `INT(v) =>` 双端可用）
 
 - **f64 payload 报错调查**：`enum_match.vatr` 在三个编译器全挂，根因**与枚举无关**——是 **float 字面量 `2.5` 不被词法化**：`scan_digit` 遇 `.` 停止（`.` 被当作 DOT 成员访问），`2.5` → `2 . 5`。`f64` 作为**类型**是支持的（`f64 x = 5` 可编译）。补 float 字面量需 FLOAT token + 词法 + 解析 + f64 算术，是独立特性（暂缓）。

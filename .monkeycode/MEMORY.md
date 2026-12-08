@@ -419,3 +419,31 @@ future interactions.
     code_len+code+n_funcs+(每 func:code_offset+n_params+ret_type+n_locals+param_types+code_len)+entry。
     手搓格式错会在加载期被拒(exit=3 malformed),到不了运行时防御逻辑。
     注:扫描报告用词(漏洞/PoC/CWE/恶意)在对话里会触发平台安全熔断,汇报时改用中性词(边界情况/异常指针/加固)。
+  - 【Phase N1:原生 x86-64 后端(脱离 C/GCC)】std/backend/x86_64.vatr 直接从共享 AST 发射 GNU as(Intel 语法)
+    汇编,driver 再调 as+ld(binutils,非 gcc)出可执行文件。已打通 step1(_start 蹦床+exit syscall)、
+    step2(全栈溢出求值:局部变量固定 [rbp-8k]、二元运算 push/pop spill、有符号 /% 用 cqo+idiv)、
+    step3(System V AMD64 调用约定 + 递归 + 最小 if/while)。
+    【核心坑1:call 返回值被 pop 覆盖】call 返回值在 rax,call 后任何 pop rax/恢复 rax 都会用陈旧预存值
+    覆盖它(症状 add2(2,3)=3、muladd=6,全等于 call 前的 rax)。修正:只保存 rcx(用固定栈帧槽 save_rcx 非 push,
+    因为单个 push rcx 会让 rsp 在 call 处偏 8 破坏 16 对齐),rax 绝不保存——外层二元 lhs 早已 push rax 存过,
+    而 call 结果就落在 rax。教训:SysV 下 rax 是返回值寄存器,call 后绝不能写 rax。
+    【核心坑2:栈对齐靠"call 期间 rsp 不动"结构性保证】参数用固定栈帧 scratch 槽(非 push)、rcx 落固定槽,
+    从函数体到 call 指令 rsp 恒定;序言 push rbp(8)+sub rsp,frame(16 倍数)后 rsp%16==0;跳转 jz/jmp 不改 rsp;
+    二元运算 push/pop 成对 → 到达每个 call 时 rsp 恒 16 对齐,无需 call 前补齐 sub rsp,8。
+    【核心坑3:数值后缀/负十进制的类型坑】i32 边界比较不能写 v>=-2147483648(十进制 2147483648 溢出 i32
+    判为 u32、取负仍 u32,与 i64 比较报类型错),也不能写 2147483648i64(自举解析器拒绝数值后缀)。解法:
+    i64 lo=0x80000000; lo=0-lo;(十六进制 + 算术取负,留在 i64)。
+    【核心坑4:Vatric 无模块级可变全局】控制流标签计数器不能放模块全局(裸 u64 g_n; 和 u64 g_n=0; 都解析错),
+    也不能用 C 风格 static 局部。解法:计数器挂在共享 ce::Out 结构体(label_n 字段),每个 emit 函数本就传递 Out*。
+    【核心坑5:cemit 不支持函数体内裸嵌套块/中途声明】if 臂里写 byte* lbuf=...; 中途声明 + 裸块会破坏 cemit
+    发射。声明要提到块顶、用 helper 替代裸块(与 Batch 19 u32 掩码同坑)。比较 if 条件用 else_body!=0(非 nel>0)。
+    【原生后端寄存器约定】只用 rax(结果)/rcx(rhs)/rdx(idiv 余数)作 scratch(皆 caller-saved)、rbp 作帧指针,
+    不用 rbx/r12-r15 → 无需 callee 保存。跳转标签全局唯一(共享 label_n)。>6 参数暂报错拒绝(压栈留后续)。
+    【舍弃 C 后端的条件】C 后端目前是自举链承重墙(每代都 gcc selfhost.c 出编译器)。舍弃条件=原生后端能自举
+    编译器本身,需补:>6 参数压栈、数据结构寻址(struct/数组/指针/malloc 的 IndexStore/MemberAssign/DerefAssign)、
+    libc FFI(fopen/fread 等 extern 调用,寄存器传参已通)、字符串字面量+全局数据段(.data/.rodata)、struct 按值
+    传参/f64 SSE/match 长尾。里程碑:vatricc_native 能编 main.vatr 出可运行编译器且语义等价 gcc 链路。
+    【自举后自举验证法】标准 test_bootstrap.sh 之外,把自举产物再迭代一代(vatricc_bootstrapped 重编 selfhost.vatr
+    出第二代),两代 C 输出逐字节比对(stage2==stage3 且 mother==stage2),且第二代走原生后端编测试程序运行验证。
+    证明自举产物自身是完整可继续自举的编译器。fixture:test_call(muladd=49)/test_recursion(fact(5)=120)/
+    test_fib(fib(10)=55 双递归)/test_math(十运算自校验=100)。
