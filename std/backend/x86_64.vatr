@@ -1114,12 +1114,19 @@ void emit_x86_stmt(ce::Out* o, XLocals* t, ast::Stmt* s, u64 nparams) {
                 ce::out_u64(o, foff);
                 ce::out_str(o, "\n");
             }
+            /* Spill the target address into the DEDICATED addr_slot, NOT
+             * save_rcx: when `value` is a call (e.g. `out.data = malloc(n)`),
+             * emit_x86_call spills the live rcx into save_rcx across the call,
+             * which would clobber a save_rcx-stashed address and make the
+             * restore below load garbage -> `mov [rcx], rax` -> SIGSEGV.
+             * addr_slot is reserved for this spill and never touched by the
+             * call path. */
             ce::out_str(o, "    mov [rbp - ");
-            ce::out_u64(o, t->save_rcx);
+            ce::out_u64(o, t->addr_slot);
             ce::out_str(o, "], rax\n");
             emit_x86_expr(o, t, value, nparams);
             ce::out_str(o, "    mov rcx, [rbp - ");
-            ce::out_u64(o, t->save_rcx);
+            ce::out_u64(o, t->addr_slot);
             ce::out_str(o, "]\n");
             emit_x86_store_at(o, x_field_ty(&t->tb, bty, field));
         }
@@ -1144,23 +1151,27 @@ void emit_x86_stmt(ce::Out* o, XLocals* t, ast::Stmt* s, u64 nparams) {
             }
             ce::out_str(o, "    pop rcx\n");
             ce::out_str(o, "    add rax, rcx\n");
+            /* Spill to addr_slot, not save_rcx -- see MemberAssign. When value
+             * is a call, emit_x86_call reuses save_rcx and would clobber the
+             * stashed element address. */
             ce::out_str(o, "    mov [rbp - ");
-            ce::out_u64(o, t->save_rcx);
+            ce::out_u64(o, t->addr_slot);
             ce::out_str(o, "], rax\n");
             emit_x86_expr(o, t, value, nparams);
             ce::out_str(o, "    mov rcx, [rbp - ");
-            ce::out_u64(o, t->save_rcx);
+            ce::out_u64(o, t->addr_slot);
             ce::out_str(o, "]\n");
             emit_x86_store_at(o, x_elem_ty(bty));
         }
         ast::Stmt::DerefAssign(target, value) => {
             emit_x86_addr(o, t, target, nparams);
+            /* addr_slot, not save_rcx -- same call-clobber rationale. */
             ce::out_str(o, "    mov [rbp - ");
-            ce::out_u64(o, t->save_rcx);
+            ce::out_u64(o, t->addr_slot);
             ce::out_str(o, "], rax\n");
             emit_x86_expr(o, t, value, nparams);
             ce::out_str(o, "    mov rcx, [rbp - ");
-            ce::out_u64(o, t->save_rcx);
+            ce::out_u64(o, t->addr_slot);
             ce::out_str(o, "]\n");
             emit_x86_store_at(o, x_type_of(t, target));
         }

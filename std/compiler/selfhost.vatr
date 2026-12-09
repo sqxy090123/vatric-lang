@@ -7744,12 +7744,19 @@ void emit_x86_stmt(Out* o, XLocals* t, Stmt* s, u64 nparams) {
                 out_u64(o, foff);
                 out_str(o, "\n");
             }
+            
+
+
+
+
+
+
             out_str(o, "    mov [rbp - ");
-            out_u64(o, t->save_rcx);
+            out_u64(o, t->addr_slot);
             out_str(o, "], rax\n");
             emit_x86_expr(o, t, value, nparams);
             out_str(o, "    mov rcx, [rbp - ");
-            out_u64(o, t->save_rcx);
+            out_u64(o, t->addr_slot);
             out_str(o, "]\n");
             emit_x86_store_at(o, x_field_ty(&t->tb, bty, field));
         }
@@ -7774,23 +7781,27 @@ void emit_x86_stmt(Out* o, XLocals* t, Stmt* s, u64 nparams) {
             }
             out_str(o, "    pop rcx\n");
             out_str(o, "    add rax, rcx\n");
+            
+
+
             out_str(o, "    mov [rbp - ");
-            out_u64(o, t->save_rcx);
+            out_u64(o, t->addr_slot);
             out_str(o, "], rax\n");
             emit_x86_expr(o, t, value, nparams);
             out_str(o, "    mov rcx, [rbp - ");
-            out_u64(o, t->save_rcx);
+            out_u64(o, t->addr_slot);
             out_str(o, "]\n");
             emit_x86_store_at(o, x_elem_ty(bty));
         }
         Stmt::DerefAssign(target, value) => {
             emit_x86_addr(o, t, target, nparams);
+            
             out_str(o, "    mov [rbp - ");
-            out_u64(o, t->save_rcx);
+            out_u64(o, t->addr_slot);
             out_str(o, "], rax\n");
             emit_x86_expr(o, t, value, nparams);
             out_str(o, "    mov rcx, [rbp - ");
-            out_u64(o, t->save_rcx);
+            out_u64(o, t->addr_slot);
             out_str(o, "]\n");
             emit_x86_store_at(o, x_type_of(t, target));
         }
