@@ -826,6 +826,12 @@ void emit_x86_addr(ce::Out* o, XLocals* t, ast::Expr* e, u64 nparams) {
         ast::Expr::Deref(inner) => {
             emit_x86_expr(o, t, inner, nparams);
         }
+        ast::Expr::AddrOf(inner) => {
+            /* &x IS the address of x -- exactly what emit_x86_addr computes.
+             * This is how a local struct is passed by reference to a helper
+             * (e.g. emit_c_program(&out, prog)), so it must yield &out. */
+            emit_x86_addr(o, t, inner, nparams);
+        }
         _ => {
             ce::out_str(o, "    /* N1: unsupported addr */\n");
         }
@@ -1474,11 +1480,22 @@ void emit_x86_func(ce::Out* o, ast::FuncDecl* fd, ast::Program* prog) {
     /* Prologue: save the caller's frame pointer, set up ours, store the
      * incoming SysV register args into their parameter slots, then reserve the
      * frame. Frame size = utility region (80 bytes) + match-binding region
-     * (16 slots * 8 = 128 bytes) past util_base; ub is already a 16 multiple
-     * and 80+128=208 is a multiple of 16, so rsp stays 16-aligned at calls. */
+     * (16 slots * 8 = 128 bytes) past util_base.
+     *
+     * STACK ALIGNMENT: the System V AMD64 ABI requires rsp % 16 == 0 at the
+     * `call` instruction (the callee then sees rsp % 16 == 8 once its return
+     * address is pushed, which is what glibc's aligned-SSE paths assume). The
+     * prologue's `push rbp` leaves rsp % 16 == 8, so the frame size must be
+     * == 8 (mod 16) to bring rsp back to % 16 == 0 at each call. util_base is
+     * 16-aligned and 80 + maxbind*8 is a multiple of 16, so the raw sum is a
+     * multiple of 16; round it UP to the next value == 8 (mod 16). Args use
+     * fixed frame slots (never pushes), so rsp stays put through the body. */
     ce::out_str(o, "    push rbp\n");
     ce::out_str(o, "    mov rbp, rsp\n");
     u64 frame = locals.util_base + 80 + locals.maxbind * 8;
+    u64 frem = frame % 16;
+    u64 target = 8;
+    if (frem != target) { frame = frame + ((target + 16 - frem) % 16); }
     ce::out_str(o, "    sub rsp, ");
     ce::out_u64(o, frame);
     ce::out_str(o, "\n");
@@ -1517,7 +1534,43 @@ void emit_x86_program(ce::Out* o, ast::Program* prog) {
         emit_x86_func(o, prog->funcs[i], prog);
         i = i + 1;
     }
+    emit_x86_print_runtime(o);
     emit_x86_rodata(o);
+}
+
+/* Emit the Vatric runtime's print primitive as a real x86-64 function, so a
+ * natively-compiled program that calls __vatr_print (the compiler driver does,
+ * for every diagnostic) links and runs. This mirrors the C backend's inline
+ * runtime (cemit's `void __vatr_print(const char* s)`): given a NUL-terminated
+ * string in rdi, measure its length, then issue the Linux write(2) syscall
+ * (rax=1, fd=1) to emit the bytes to stdout. Null pointers return immediately.
+ * A raw syscall keeps the runtime self-contained -- no libc symbol needed for
+ * printing, so the native link only depends on libc for heap/stdio
+ * (malloc/fopen), exactly like the C backend's `extern long write(...)` route
+ * but without pulling in the write symbol at link time. */
+void emit_x86_print_runtime(ce::Out* o) {
+    ce::out_str(o, "    .text\n");
+    ce::out_str(o, "    .global __vatr_print\n");
+    ce::out_str(o, "__vatr_print:\n");
+    /* if (s == 0) return */
+    ce::out_str(o, "    test rdi, rdi\n");
+    ce::out_str(o, "    jz .VPdone\n");
+    /* rsi = s (write's 2nd arg), rdx = strlen(s) (3rd arg) */
+    ce::out_str(o, "    mov rsi, rdi\n");
+    ce::out_str(o, "    mov rdx, 0\n");
+    ce::out_str(o, ".VPlen:\n");
+    ce::out_str(o, "    cmp byte ptr [rsi + rdx], 0\n");
+    ce::out_str(o, "    je .VPhave\n");
+    /* advance length by 1 */
+    ce::out_str(o, "    lea rdx, [rdx + 1]\n");
+    ce::out_str(o, "    jmp .VPlen\n");
+    ce::out_str(o, ".VPhave:\n");
+    /* write(1, s, n): rax=1 (SYS_write), rdi=1 (fd), rsi/rdx already set */
+    ce::out_str(o, "    mov rax, 1\n");
+    ce::out_str(o, "    mov rdi, 1\n");
+    ce::out_str(o, "    syscall\n");
+    ce::out_str(o, ".VPdone:\n");
+    ce::out_str(o, "    ret\n");
 }
 
 /* Emit the .rodata section holding every interned string literal. Bytes are
