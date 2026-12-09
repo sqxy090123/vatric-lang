@@ -1375,6 +1375,12 @@ ast::StructDef* parse_struct(Parser* p) {
     u64 nfields = 0;
     while (p_check(p, lx::TokenKind::RBRACE) == 0 &&
            p_check(p, lx::TokenKind::EOF) == 0) {
+        /* Optional access modifier: `public` / `private` before the field type.
+         * These are contextual keywords in the struct body (they lex as
+         * KEYWORD); the C reference parser accepts and discards them, defaulting
+         * to public. The native backend uses uniform field offsets, so access
+         * has no layout effect here -- we just skip the token. */
+        if (p_kw(p, "public") != 0 || p_kw(p, "private") != 0) { p_advance(p); }
         /* type: IDENT optionally followed by '*'s (pointer type; MatchArm** etc.) */
         byte* fty = p_tyref(p);
         lx::Token fname = p_expect(p, lx::TokenKind::IDENT, "expected field name");

@@ -2450,6 +2450,12 @@ StructDef* parse_struct(Parser* p) {
     while (p_check(p, TokenKind::RBRACE) == 0 &&
            p_check(p, TokenKind::EOF) == 0) {
         
+
+
+
+
+        if (p_kw(p, "public") != 0 || p_kw(p, "private") != 0) { p_advance(p); }
+        
         byte* fty = p_tyref(p);
         Token fname = p_expect(p, TokenKind::IDENT, "expected field name");
         p_expect(p, TokenKind::SEMI, "expected ';' after field");
@@ -7450,6 +7456,12 @@ void emit_x86_addr(Out* o, XLocals* t, Expr* e, u64 nparams) {
         Expr::Deref(inner) => {
             emit_x86_expr(o, t, inner, nparams);
         }
+        Expr::AddrOf(inner) => {
+            
+
+
+            emit_x86_addr(o, t, inner, nparams);
+        }
         _ => {
             out_str(o, "    \n");
         }
@@ -8100,9 +8112,20 @@ void emit_x86_func(Out* o, FuncDecl* fd, Program* prog) {
 
 
 
+
+
+
+
+
+
+
+
     out_str(o, "    push rbp\n");
     out_str(o, "    mov rbp, rsp\n");
     u64 frame = locals.util_base + 80 + locals.maxbind * 8;
+    u64 frem = frame % 16;
+    u64 target = 8;
+    if (frem != target) { frame = frame + ((target + 16 - frem) % 16); }
     out_str(o, "    sub rsp, ");
     out_u64(o, frame);
     out_str(o, "\n");
@@ -8141,7 +8164,43 @@ void emit_x86_program(Out* o, Program* prog) {
         emit_x86_func(o, prog->funcs[i], prog);
         i = i + 1;
     }
+    emit_x86_print_runtime(o);
     emit_x86_rodata(o);
+}
+
+
+
+
+
+
+
+
+
+
+
+void emit_x86_print_runtime(Out* o) {
+    out_str(o, "    .text\n");
+    out_str(o, "    .global __vatr_print\n");
+    out_str(o, "__vatr_print:\n");
+    
+    out_str(o, "    test rdi, rdi\n");
+    out_str(o, "    jz .VPdone\n");
+    
+    out_str(o, "    mov rsi, rdi\n");
+    out_str(o, "    mov rdx, 0\n");
+    out_str(o, ".VPlen:\n");
+    out_str(o, "    cmp byte ptr [rsi + rdx], 0\n");
+    out_str(o, "    je .VPhave\n");
+    
+    out_str(o, "    lea rdx, [rdx + 1]\n");
+    out_str(o, "    jmp .VPlen\n");
+    out_str(o, ".VPhave:\n");
+    
+    out_str(o, "    mov rax, 1\n");
+    out_str(o, "    mov rdi, 1\n");
+    out_str(o, "    syscall\n");
+    out_str(o, ".VPdone:\n");
+    out_str(o, "    ret\n");
 }
 
 
