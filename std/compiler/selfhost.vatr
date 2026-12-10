@@ -7601,6 +7601,19 @@ void emit_x86_expr(Out* o, XLocals* t, Expr* e, u64 nparams) {
 
 
             u64 tag = x_variant_tag(&t->tb, ename, vname);
+            
+
+
+
+
+
+
+
+
+            if (tag == 255 && nargs > 0) {
+                emit_x86_call(o, t, vname, args, nargs, nparams);
+                return;
+            }
             u8 is_pe = x_is_payload_enum(&t->tb, ename);
             if (is_pe == 0) {
                 emit_x86_load_u64(o, tag);

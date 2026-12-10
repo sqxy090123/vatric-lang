@@ -971,6 +971,19 @@ void emit_x86_expr(ce::Out* o, XLocals* t, ast::Expr* e, u64 nparams) {
              * it, store the tag at offset 0 and each payload at 8+i*8, and leave
              * the block POINTER in rax as the value. Matches the VM/C layout. */
             u64 tag = x_variant_tag(&t->tb, ename, vname);
+            /* MODULE-CALL FALLBACK: the frontend parses `A::B(args)` as an
+             * EnumConstruct whether `A` is an enum OR a module alias. When the
+             * enum is unknown (variant-tag sentinel 255) but arguments are
+             * present, this is really a cross-module FUNCTION CALL
+             * (`ps::parser_new(&a, &toks)`), so emit `call B(...)` using the
+             * bare function name (matches emit_x86_func's `.global name`).
+             * Without this, the unknown-enum tag 255 is stored in the target
+             * var and later dereferenced -> SIGSEGV. The C backend already
+             * works because cemit's Call case emits the name directly. */
+            if (tag == 255 && nargs > 0) {
+                emit_x86_call(o, t, vname, args, nargs, nparams);
+                return;
+            }
             u8 is_pe = x_is_payload_enum(&t->tb, ename);
             if (is_pe == 0) {
                 emit_x86_load_u64(o, tag);
