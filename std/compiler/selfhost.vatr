@@ -7490,6 +7490,13 @@ void emit_x86_store_to(Out* o, XLocals* t, Expr* target,
 
 
 void emit_x86_expr(Out* o, XLocals* t, Expr* e, u64 nparams) {
+    
+
+
+
+
+
+    if (e == 0) { return; }
     match (*e) {
         Expr::IntLit(v) => {
             emit_x86_load_imm(o, v);

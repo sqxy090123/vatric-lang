@@ -860,6 +860,13 @@ void emit_x86_store_to(ce::Out* o, XLocals* t, ast::Expr* target,
  * arbitrary nesting depth works with no register allocation (each level's lhs
  * is saved on the machine stack while its rhs is computed). */
 void emit_x86_expr(ce::Out* o, XLocals* t, ast::Expr* e, u64 nparams) {
+    /* Null-expression guard: statements like `return;` (no value) and some
+     * statement forms carry a null Expr*. The C backend guards `if (e == 0)`
+     * at every entry; without this the native backend dereferences the null
+     * tag at `match (*e)` and SIGSEGVs on sources the small fixtures never
+     * exercised (the merged selfhost.vatr does). A null expression produces
+     * no code -- the caller decides what the absent value means. */
+    if (e == 0) { return; }
     match (*e) {
         ast::Expr::IntLit(v) => {
             emit_x86_load_imm(o, v);
