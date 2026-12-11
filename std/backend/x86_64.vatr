@@ -872,13 +872,26 @@ void emit_x86_expr(ce::Out* o, XLocals* t, ast::Expr* e, u64 nparams) {
             emit_x86_load_imm(o, v);
         }
         ast::Expr::Var(name) => {
-            u64 off = xloc_find(t, name);
-            if (off == 0) {
-                ce::out_str(o, "    /* N1: unknown var */\n");
+            /* `true` / `false` are parsed as Var but are boolean literals, not
+             * locals. Lower them to 1 / 0 here exactly as the C backend does
+             * (cemit.vatr emits "1"/"0"); otherwise xloc_find misses them and
+             * the conditional that guards them tests a stale rax and branches
+             * unpredictably (the selfhost.vatr SIGSEGV). */
+            if (name[0] == 't' && name[1] == 'r' && name[2] == 'u' && name[3] == 'e' && name[4] == 0) {
+                emit_x86_load_imm(o, 1);
             } else {
-                ce::out_str(o, "    mov rax, [rbp - ");
-                ce::out_u64(o, off);
-                ce::out_str(o, "]\n");
+                if (name[0] == 'f' && name[1] == 'a' && name[2] == 'l' && name[3] == 's' && name[4] == 'e' && name[5] == 0) {
+                    emit_x86_load_imm(o, 0);
+                } else {
+                    u64 off = xloc_find(t, name);
+                    if (off == 0) {
+                        ce::out_str(o, "    /* N1: unknown var */\n");
+                    } else {
+                        ce::out_str(o, "    mov rax, [rbp - ");
+                        ce::out_u64(o, off);
+                        ce::out_str(o, "]\n");
+                    }
+                }
             }
         }
         ast::Expr::Call(name, args, nargs) => {
