@@ -7691,31 +7691,37 @@ void emit_x86_call(Out* o, XLocals* t, byte* name, Expr** args,
     
 
 
-    u64 i = 0;
-    while (i < n) {
-        emit_x86_expr(o, t, args[i], nparams);
-        out_str(o, "    mov [rbp - ");
-        out_u64(o, t->scratch_base + 8 * i);
-        out_str(o, "], rax\n");
-        i = i + 1;
-    }
-
-    
-    i = 0;
-    while (i < n) {
-        out_str(o, "    mov ");
-        out_str(o, X_ARGREG(i));
-        out_str(o, ", [rbp - ");
-        out_u64(o, t->scratch_base + 8 * i);
-        out_str(o, "]\n");
-        i = i + 1;
-    }
-
-    
 
     out_str(o, "    mov [rbp - ");
     out_u64(o, t->save_rcx);
     out_str(o, "], rcx\n");
+
+    
+
+
+
+
+
+
+
+
+    u64 i = 0;
+    while (i < n) {
+        emit_x86_expr(o, t, args[i], nparams);
+        out_str(o, "    push rax\n");
+        i = i + 1;
+    }
+
+    
+
+
+    i = n;
+    while (i > 0) {
+        i = i - 1;
+        out_str(o, "    pop ");
+        out_str(o, X_ARGREG(i));
+        out_str(o, "\n");
+    }
 
     
 
