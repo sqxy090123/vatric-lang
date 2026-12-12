@@ -334,13 +334,27 @@ ast::Expr* parse_primary(Parser* p) {
                 /* `Enum::Variant(args)` -- enum construction. Vatric's `&&`/`||`
                  * do not short-circuit, but here we use nested ifs anyway. */
                 if (p_check(p, lx::TokenKind::SCOPE) != 0) {
-                    p_advance(p); /* '::' */
-                    lx::Token variant = p_expect(p, lx::TokenKind::IDENT, "expected variant name after '::'");
+                    /* Qualified path `A::B[::C...][(args)]`: collect EVERY
+                     * segment + optional args and defer call-vs-enum to
+                     * resolve_paths. */
+                    u64 seg_cap = 16;
+                    byte** segs = ast::new_name_array(p->a, seg_cap);
+                    u64 nsegs = 0;
+                    segs[nsegs] = t.value;
+                    nsegs = nsegs + 1;
+                    while (p_check(p, lx::TokenKind::SCOPE) != 0) {
+                        p_advance(p); /* '::' */
+                        lx::Token seg = p_expect(p, lx::TokenKind::IDENT, "expected name after '::'");
+                        if (p->failed != 0) { return 0; }
+                        if (nsegs >= seg_cap) {
+                            p_error(p, "path has too many '::' segments", seg);
+                            return 0;
+                        }
+                        segs[nsegs] = seg.value;
+                        nsegs = nsegs + 1;
+                    }
                     ast::Expr** args = ast::new_expr_array(p->a, call_arg_cap());
                     u64 nargs = 0;
-                    /* Payload parens are optional: `Shape::Circle(5)` carries a
-                     * payload while `TokenKind::LPAREN` is a bare zero-payload
-                     * variant used as a value. */
                     if (p_check(p, lx::TokenKind::LPAREN) != 0) {
                         p_advance(p); /* '(' */
                         if (p_check(p, lx::TokenKind::RPAREN) == 0) {
@@ -353,10 +367,10 @@ ast::Expr* parse_primary(Parser* p) {
                                 break;
                             }
                         }
-                        p_expect(p, lx::TokenKind::RPAREN, "expected ')' after payload");
+                        p_expect(p, lx::TokenKind::RPAREN, "expected ')' after arguments");
                         if (p->failed != 0) { return 0; }
                     }
-                    e = ast::new_enum_construct(p->a, t.value, variant.value, args, nargs);
+                    e = ast::new_path(p->a, segs, nsegs, args, nargs);
                 } else {
                     if (p_check(p, lx::TokenKind::LPAREN) == 0) {
                         e = ast::new_var(p->a, t.value);
@@ -1164,7 +1178,7 @@ u64 param_sz() { return 16; }   /* ast::Param = byte* + byte* */
 u64 body_cap() { return 1024; }   /* max statements per function body (must fit low8/low8_i's ~256 if-branches) */
 u64 ptr_sz() { return 8; }      /* one ast::Stmt* slot */
 u64 funcdecl_sz() { return 48; }/* ast::FuncDecl = 5 words */
-u64 program_sz() { return 48; } /* ast::Program = funcs+nfuncs+structs+nstructs+enums+nenums */
+u64 program_sz() { return 64; } /* ast::Program = funcs+nfuncs+structs+nstructs+enums+nenums+globals+nglobals (8*8) */
 
 /* func IDENT '(' params? ')' '{' stmt* '}'  (params: `type name` comma-list) */
 /* Shared tail of both function forms: `( params ) { body }` -> FuncDecl.

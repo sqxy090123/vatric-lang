@@ -642,7 +642,8 @@ enum Expr {
     EnumConstruct(byte*, byte*, Expr**, u64),
     EnumAsInt(Expr*),
     AsCast(Expr*, byte*)   
-
+,
+    Path(byte**, u64, Expr**, u64)
 }
 
 
@@ -801,6 +802,11 @@ Expr* new_call(Arena* a, byte* name, Expr** args, u64 nargs) {
     return e;
 }
 
+
+byte** new_name_array(Arena* a, u64 cap) {
+    return arena_alloc(a, cap * 8);
+}
+
 Expr* new_addr_of(Arena* a, Expr* inner) {
     Expr* e = arena_alloc(a, node_sz());
     *e = Expr::AddrOf(inner);
@@ -854,6 +860,13 @@ Expr* new_enum_construct(Arena* a, byte* enum_name, byte* variant_name,
                          Expr** args, u64 nargs) {
     Expr* e = arena_alloc(a, node_sz());
     *e = Expr::EnumConstruct(enum_name, variant_name, args, nargs);
+    return e;
+}
+
+
+Expr* new_path(Arena* a, byte** segs, u64 nsegs, Expr** args, u64 nargs) {
+    Expr* e = arena_alloc(a, node_sz());
+    *e = Expr::Path(segs, nsegs, args, nargs);
     return e;
 }
 
@@ -1070,6 +1083,127 @@ Stmt* new_for_continue(Arena* a, Stmt* step) {
     Stmt* s = arena_alloc(a, node_sz());
     *s = Stmt::ForContinue(step);
     return s;
+}
+
+
+i64 ast_name_eq(byte* a, byte* b) {
+    u64 i = 0;
+    while (a[i] != 0 && b[i] != 0) {
+        if (a[i] != b[i]) { return 0; }
+        i = i + 1;
+    }
+    if (a[i] == 0 && b[i] == 0) { return 1; }
+    return 0;
+}
+
+i64 ast_is_enum_name(Program* p, byte* name) {
+    u64 i = 0;
+    while (i < p->nenums) {
+        if (ast_name_eq(p->enums[i]->name, name) != 0) { return 1; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+Expr* resolve_expr(Arena* a, Program* p, Expr* e) {
+    if (e == 0) { return 0; }
+    match (*e) {
+        Expr::Path(segs, nsegs, args, nargs) => {
+            u64 i = 0;
+            while (i < nargs) { args[i] = resolve_expr(a, p, args[i]); i = i + 1; }
+            if (nsegs >= 2) {
+                if (ast_is_enum_name(p, segs[nsegs - 2]) != 0) {
+                    return new_enum_construct(a, segs[nsegs - 2], segs[nsegs - 1], args, nargs);
+                }
+                return new_call(a, segs[nsegs - 1], args, nargs);
+            }
+            return e;
+        }
+        Expr::Binary(l, op, r) => { return new_binary(a, resolve_expr(a, p, l), op, resolve_expr(a, p, r)); }
+        Expr::Call(name, args, n) => {
+            u64 i = 0;
+            while (i < n) { args[i] = resolve_expr(a, p, args[i]); i = i + 1; }
+            return new_call(a, name, args, n);
+        }
+        Expr::AddrOf(inner) => { return new_addr_of(a, resolve_expr(a, p, inner)); }
+        Expr::Deref(inner) => { return new_deref(a, resolve_expr(a, p, inner)); }
+        Expr::Neg(inner) => { return new_neg(a, resolve_expr(a, p, inner)); }
+        Expr::BitNot(inner) => { return new_bitnot(a, resolve_expr(a, p, inner)); }
+        Expr::LogNot(inner) => { return new_lognot(a, resolve_expr(a, p, inner)); }
+        Expr::Member(base, field, is_dot) => { return new_member(a, resolve_expr(a, p, base), field, is_dot); }
+        Expr::Index(base, idx) => { return new_index(a, resolve_expr(a, p, base), resolve_expr(a, p, idx)); }
+        Expr::EnumConstruct(en, vn, args, n) => {
+            u64 i = 0;
+            while (i < n) { args[i] = resolve_expr(a, p, args[i]); i = i + 1; }
+            return new_enum_construct(a, en, vn, args, n);
+        }
+        Expr::EnumAsInt(inner) => { return new_enum_as_int(a, resolve_expr(a, p, inner)); }
+        Expr::AsCast(inner, ty) => { return new_as_cast(a, resolve_expr(a, p, inner), ty); }
+        _ => { return e; }
+    }
+}
+
+Stmt* resolve_stmt(Arena* a, Program* p, Stmt* s) {
+    if (s == 0) { return 0; }
+    match (*s) {
+        Stmt::VarDecl(name, ty, init) => { return new_var_decl(a, name, ty, resolve_expr(a, p, init)); }
+        Stmt::AssignStmt(name, value) => { return new_assign(a, name, resolve_expr(a, p, value)); }
+        Stmt::ReturnStmt(value) => { return new_return(a, resolve_expr(a, p, value)); }
+        Stmt::ExprStmt(expr) => { return new_expr_stmt(a, resolve_expr(a, p, expr)); }
+        Stmt::IfStmt(cond, tb, ntb, eb, neb) => {
+            Stmt** ntb2 = resolve_block(a, p, tb, ntb);
+            Stmt** neb2 = resolve_block(a, p, eb, neb);
+            return new_if(a, resolve_expr(a, p, cond), ntb2, ntb, neb2, neb);
+        }
+        Stmt::WhileStmt(cond, body, nbody) => {
+            return new_while(a, resolve_expr(a, p, cond), resolve_block(a, p, body, nbody), nbody);
+        }
+        Stmt::ForContinue(step) => { return new_for_continue(a, resolve_stmt(a, p, step)); }
+        Stmt::DerefAssign(target, value) => {
+            return new_deref_assign(a, resolve_expr(a, p, target), resolve_expr(a, p, value));
+        }
+        Stmt::MemberAssign(base, field, is_dot, value) => {
+            return new_member_assign(a, resolve_expr(a, p, base), field, is_dot, resolve_expr(a, p, value));
+        }
+        Stmt::IndexStore(base, idx, value) => {
+            return new_index_store(a, resolve_expr(a, p, base), resolve_expr(a, p, idx), resolve_expr(a, p, value));
+        }
+        Stmt::MatchStmt(expr, arms, nargs) => {
+            MatchArm** na = new_match_arm_array(a, nargs);
+            u64 i = 0;
+            while (i < nargs) {
+                MatchArm* arm = arms[i];
+                na[i] = new_match_arm(a, arm->variant_name, arm->bindings, arm->nbindings,
+                                      resolve_block(a, p, arm->body, arm->nbody), arm->nbody);
+                i = i + 1;
+            }
+            return new_match(a, resolve_expr(a, p, expr), na, nargs);
+        }
+        Stmt::BlockStmt(body, n) => { return new_block(a, resolve_block(a, p, body, n), n); }
+        _ => { return s; }
+    }
+}
+
+Stmt** resolve_block(Arena* a, Program* p, Stmt** body, u64 n) {
+    Stmt** nb = new_stmt_array(a, n);
+    u64 i = 0;
+    while (i < n) { nb[i] = resolve_stmt(a, p, body[i]); i = i + 1; }
+    return nb;
+}
+
+void resolve_paths(Arena* a, Program* p) {
+    u64 i = 0;
+    while (i < p->nfuncs) {
+        FuncDecl* fd = p->funcs[i];
+        fd->body = resolve_block(a, p, fd->body, fd->nbody);
+        i = i + 1;
+    }
+    u64 g = 0;
+    while (g < p->nglobals) {
+        GlobalVar* gv = p->globals[g];
+        gv->init = resolve_expr(a, p, gv->init);
+        g = g + 1;
+    }
 }
 
 /* ==== end ast ==== */
@@ -1408,13 +1542,27 @@ Expr* parse_primary(Parser* p) {
                 
 
                 if (p_check(p, TokenKind::SCOPE) != 0) {
-                    p_advance(p); 
-                    Token variant = p_expect(p, TokenKind::IDENT, "expected variant name after '::'");
-                    Expr** args = new_expr_array(p->a, call_arg_cap());
-                    u64 nargs = 0;
                     
 
 
+                    u64 seg_cap = 16;
+                    byte** segs = new_name_array(p->a, seg_cap);
+                    u64 nsegs = 0;
+                    segs[nsegs] = t.value;
+                    nsegs = nsegs + 1;
+                    while (p_check(p, TokenKind::SCOPE) != 0) {
+                        p_advance(p); 
+                        Token seg = p_expect(p, TokenKind::IDENT, "expected name after '::'");
+                        if (p->failed != 0) { return 0; }
+                        if (nsegs >= seg_cap) {
+                            p_error(p, "path has too many '::' segments", seg);
+                            return 0;
+                        }
+                        segs[nsegs] = seg.value;
+                        nsegs = nsegs + 1;
+                    }
+                    Expr** args = new_expr_array(p->a, call_arg_cap());
+                    u64 nargs = 0;
                     if (p_check(p, TokenKind::LPAREN) != 0) {
                         p_advance(p); 
                         if (p_check(p, TokenKind::RPAREN) == 0) {
@@ -1427,10 +1575,10 @@ Expr* parse_primary(Parser* p) {
                                 break;
                             }
                         }
-                        p_expect(p, TokenKind::RPAREN, "expected ')' after payload");
+                        p_expect(p, TokenKind::RPAREN, "expected ')' after arguments");
                         if (p->failed != 0) { return 0; }
                     }
-                    e = new_enum_construct(p->a, t.value, variant.value, args, nargs);
+                    e = new_path(p->a, segs, nsegs, args, nargs);
                 } else {
                     if (p_check(p, TokenKind::LPAREN) == 0) {
                         e = new_var(p->a, t.value);
@@ -2238,7 +2386,7 @@ u64 param_sz() { return 16; }
 u64 body_cap() { return 1024; }   
 u64 ptr_sz() { return 8; }      
 u64 funcdecl_sz() { return 48; }
-u64 program_sz() { return 48; } 
+u64 program_sz() { return 64; } 
 
 
 
@@ -7890,15 +8038,6 @@ void emit_x86_expr(Out* o, XLocals* t, Expr* e, u64 nparams) {
 
 
 
-
-
-
-
-
-            if (tag == 255 && nargs > 0) {
-                emit_x86_call(o, t, vname, args, nargs, nparams);
-                return;
-            }
             u8 is_pe = x_is_payload_enum(&t->tb, ename);
             if (is_pe == 0) {
                 emit_x86_load_u64(o, tag);
@@ -8970,6 +9109,9 @@ i32 main() {
         free(toks.data);
         return 1;
     }
+
+    
+    resolve_paths(&a, prog);
 
     
 

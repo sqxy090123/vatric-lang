@@ -41,7 +41,8 @@ enum Expr {
     EnumConstruct(byte*, byte*, Expr**, u64),
     EnumAsInt(Expr*),
     AsCast(Expr*, byte*)   /* `expr as ty` -- carries the target type; codegen
-                            * lowers f64<->i64 (F2I/I2F) or pass-through */
+                            * lowers f64<->i64 (F2I/I2F) or pass-through */,
+    Path(byte**, u64, Expr**, u64)
 }
 
 /* Statements. */
@@ -200,6 +201,11 @@ Expr* new_call(mem::Arena* a, byte* name, Expr** args, u64 nargs) {
     return e;
 }
 
+/* Allocate a byte* array from the arena (for path segment names). */
+byte** new_name_array(mem::Arena* a, u64 cap) {
+    return mem::arena_alloc(a, cap * 8);
+}
+
 Expr* new_addr_of(mem::Arena* a, Expr* inner) {
     Expr* e = mem::arena_alloc(a, node_sz());
     *e = Expr::AddrOf(inner);
@@ -253,6 +259,13 @@ Expr* new_enum_construct(mem::Arena* a, byte* enum_name, byte* variant_name,
                          Expr** args, u64 nargs) {
     Expr* e = mem::arena_alloc(a, node_sz());
     *e = Expr::EnumConstruct(enum_name, variant_name, args, nargs);
+    return e;
+}
+
+/* `A::B[::C...][(args)]` -- a qualified reference; resolved later. */
+Expr* new_path(mem::Arena* a, byte** segs, u64 nsegs, Expr** args, u64 nargs) {
+    Expr* e = mem::arena_alloc(a, node_sz());
+    *e = Expr::Path(segs, nsegs, args, nargs);
     return e;
 }
 
@@ -469,4 +482,125 @@ Stmt* new_for_continue(mem::Arena* a, Stmt* step) {
     Stmt* s = mem::arena_alloc(a, node_sz());
     *s = Stmt::ForContinue(step);
     return s;
+}
+
+/* ---- resolve_paths (return-based AST rebuild) ---- */
+i64 ast_name_eq(byte* a, byte* b) {
+    u64 i = 0;
+    while (a[i] != 0 && b[i] != 0) {
+        if (a[i] != b[i]) { return 0; }
+        i = i + 1;
+    }
+    if (a[i] == 0 && b[i] == 0) { return 1; }
+    return 0;
+}
+
+i64 ast_is_enum_name(Program* p, byte* name) {
+    u64 i = 0;
+    while (i < p->nenums) {
+        if (ast_name_eq(p->enums[i]->name, name) != 0) { return 1; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+Expr* resolve_expr(mem::Arena* a, Program* p, Expr* e) {
+    if (e == 0) { return 0; }
+    match (*e) {
+        Expr::Path(segs, nsegs, args, nargs) => {
+            u64 i = 0;
+            while (i < nargs) { args[i] = resolve_expr(a, p, args[i]); i = i + 1; }
+            if (nsegs >= 2) {
+                if (ast_is_enum_name(p, segs[nsegs - 2]) != 0) {
+                    return new_enum_construct(a, segs[nsegs - 2], segs[nsegs - 1], args, nargs);
+                }
+                return new_call(a, segs[nsegs - 1], args, nargs);
+            }
+            return e;
+        }
+        Expr::Binary(l, op, r) => { return new_binary(a, resolve_expr(a, p, l), op, resolve_expr(a, p, r)); }
+        Expr::Call(name, args, n) => {
+            u64 i = 0;
+            while (i < n) { args[i] = resolve_expr(a, p, args[i]); i = i + 1; }
+            return new_call(a, name, args, n);
+        }
+        Expr::AddrOf(inner) => { return new_addr_of(a, resolve_expr(a, p, inner)); }
+        Expr::Deref(inner) => { return new_deref(a, resolve_expr(a, p, inner)); }
+        Expr::Neg(inner) => { return new_neg(a, resolve_expr(a, p, inner)); }
+        Expr::BitNot(inner) => { return new_bitnot(a, resolve_expr(a, p, inner)); }
+        Expr::LogNot(inner) => { return new_lognot(a, resolve_expr(a, p, inner)); }
+        Expr::Member(base, field, is_dot) => { return new_member(a, resolve_expr(a, p, base), field, is_dot); }
+        Expr::Index(base, idx) => { return new_index(a, resolve_expr(a, p, base), resolve_expr(a, p, idx)); }
+        Expr::EnumConstruct(en, vn, args, n) => {
+            u64 i = 0;
+            while (i < n) { args[i] = resolve_expr(a, p, args[i]); i = i + 1; }
+            return new_enum_construct(a, en, vn, args, n);
+        }
+        Expr::EnumAsInt(inner) => { return new_enum_as_int(a, resolve_expr(a, p, inner)); }
+        Expr::AsCast(inner, ty) => { return new_as_cast(a, resolve_expr(a, p, inner), ty); }
+        _ => { return e; }
+    }
+}
+
+Stmt* resolve_stmt(mem::Arena* a, Program* p, Stmt* s) {
+    if (s == 0) { return 0; }
+    match (*s) {
+        Stmt::VarDecl(name, ty, init) => { return new_var_decl(a, name, ty, resolve_expr(a, p, init)); }
+        Stmt::AssignStmt(name, value) => { return new_assign(a, name, resolve_expr(a, p, value)); }
+        Stmt::ReturnStmt(value) => { return new_return(a, resolve_expr(a, p, value)); }
+        Stmt::ExprStmt(expr) => { return new_expr_stmt(a, resolve_expr(a, p, expr)); }
+        Stmt::IfStmt(cond, tb, ntb, eb, neb) => {
+            Stmt** ntb2 = resolve_block(a, p, tb, ntb);
+            Stmt** neb2 = resolve_block(a, p, eb, neb);
+            return new_if(a, resolve_expr(a, p, cond), ntb2, ntb, neb2, neb);
+        }
+        Stmt::WhileStmt(cond, body, nbody) => {
+            return new_while(a, resolve_expr(a, p, cond), resolve_block(a, p, body, nbody), nbody);
+        }
+        Stmt::ForContinue(step) => { return new_for_continue(a, resolve_stmt(a, p, step)); }
+        Stmt::DerefAssign(target, value) => {
+            return new_deref_assign(a, resolve_expr(a, p, target), resolve_expr(a, p, value));
+        }
+        Stmt::MemberAssign(base, field, is_dot, value) => {
+            return new_member_assign(a, resolve_expr(a, p, base), field, is_dot, resolve_expr(a, p, value));
+        }
+        Stmt::IndexStore(base, idx, value) => {
+            return new_index_store(a, resolve_expr(a, p, base), resolve_expr(a, p, idx), resolve_expr(a, p, value));
+        }
+        Stmt::MatchStmt(expr, arms, nargs) => {
+            MatchArm** na = new_match_arm_array(a, nargs);
+            u64 i = 0;
+            while (i < nargs) {
+                MatchArm* arm = arms[i];
+                na[i] = new_match_arm(a, arm->variant_name, arm->bindings, arm->nbindings,
+                                      resolve_block(a, p, arm->body, arm->nbody), arm->nbody);
+                i = i + 1;
+            }
+            return new_match(a, resolve_expr(a, p, expr), na, nargs);
+        }
+        Stmt::BlockStmt(body, n) => { return new_block(a, resolve_block(a, p, body, n), n); }
+        _ => { return s; }
+    }
+}
+
+Stmt** resolve_block(mem::Arena* a, Program* p, Stmt** body, u64 n) {
+    Stmt** nb = new_stmt_array(a, n);
+    u64 i = 0;
+    while (i < n) { nb[i] = resolve_stmt(a, p, body[i]); i = i + 1; }
+    return nb;
+}
+
+void resolve_paths(mem::Arena* a, Program* p) {
+    u64 i = 0;
+    while (i < p->nfuncs) {
+        FuncDecl* fd = p->funcs[i];
+        fd->body = resolve_block(a, p, fd->body, fd->nbody);
+        i = i + 1;
+    }
+    u64 g = 0;
+    while (g < p->nglobals) {
+        GlobalVar* gv = p->globals[g];
+        gv->init = resolve_expr(a, p, gv->init);
+        g = g + 1;
+    }
 }
