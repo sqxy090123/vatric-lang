@@ -883,6 +883,68 @@ byte* x_type_of(XLocals* t, ast::Expr* e) {
     }
 }
 
+/* ---- u32 auto-truncation (native parity with the VM/C backends) ----
+ *
+ * The VM stores a u32 in an 8-byte slot as a masked i64 (AND 0xFFFFFFFF after
+ * each overflowing op); the C backend uses native uint32_t. The native backend
+ * also keeps u32 in an 8-byte slot, so it must clear the high 32 bits after the
+ * ops that can grow past 32 bits (ADD/SUB/MUL/SHL), after ~, and on u32 array
+ * stores. Without this, u32 arithmetic does not wrap and SHA-256 computes a
+ * wrong digest. `mov eax, eax` writes a 32-bit register, which zero-extends into
+ * rax (clears bits 32..63) -- the cheapest equivalent of AND 0xFFFFFFFF. */
+
+/* Does a type string denote u32 elements? True for "u32", "u32*", "[u32; N]". */
+u8 x_type_has_u32(byte* ty) {
+    if (ty == 0) { return 0; }
+    u64 k = 0;
+    while (ty[k] != 0) {
+        if (ty[k] == 'u' && ty[k + 1] == '3' && ty[k + 2] == '2') { return 1; }
+        k = k + 1;
+    }
+    return 0;
+}
+
+/* Is `e` a u32-typed expression? Mirrors codegen's expr_is_u32: comparisons
+ * yield i64 (0/1), any other arithmetic/bitwise op with a u32 operand yields
+ * u32. Used to decide where the truncating `mov eax, eax` goes. */
+u8 x_expr_is_u32(XLocals* t, ast::Expr* e) {
+    if (e == 0) { return 0; }
+    match (*e) {
+        ast::Expr::Var(name) => {
+            if (lx::streq(xloc_type(t, name), "u32") != 0) { return 1; }
+            return 0;
+        }
+        ast::Expr::Binary(lhs, op, rhs) => {
+            if (op == ast::BinOp::OP_EQ || op == ast::BinOp::OP_NE ||
+                op == ast::BinOp::OP_LT || op == ast::BinOp::OP_LE ||
+                op == ast::BinOp::OP_GT || op == ast::BinOp::OP_GE) {
+                return 0;
+            }
+            if (x_expr_is_u32(t, lhs) != 0) { return 1; }
+            if (x_expr_is_u32(t, rhs) != 0) { return 1; }
+            return 0;
+        }
+        ast::Expr::AsCast(inner, ty) => {
+            if (lx::streq(ty, "u32") != 0) { return 1; }
+            return 0;
+        }
+        ast::Expr::Index(base, idx) => {
+            return x_type_has_u32(x_type_of(t, base));
+        }
+        _ => { return 0; }
+    }
+}
+
+/* Only ops that can grow a 32-bit value past 32 bits need truncation. Bitwise
+ * AND/OR/XOR of in-range u32 stay in range; SHR only shrinks. */
+u8 x_u32_op_needs_mask(ast::BinOp op) {
+    if (op == ast::BinOp::OP_ADD) { return 1; }
+    if (op == ast::BinOp::OP_SUB) { return 1; }
+    if (op == ast::BinOp::OP_MUL) { return 1; }
+    if (op == ast::BinOp::OP_SHL) { return 1; }
+    return 0;
+}
+
 /* Load the value at address rax into rax, width from the value type `ty`. */
 void emit_x86_load_at(ce::Out* o, byte* ty) {
     u64 sz = 8;
@@ -1019,9 +1081,13 @@ void emit_x86_copy(ce::Out* o, u64 size) {
 
 /* Store `value` into the destination whose address is already in addr_slot.
  * For a struct-typed destination, copy `sizeof` bytes from the value's address
- * (address model); otherwise store a single scalar at the type's width. */
-void emit_x86_store_value(ce::Out* o, XLocals* t, ast::Expr* value, u64 nparams, byte* ty) {
+ * (address model); otherwise store a single scalar at the type's width. When
+ * `mask32` is set the value is truncated to 32 bits first (u32 array stores). */
+void emit_x86_store_value(ce::Out* o, XLocals* t, ast::Expr* value, u64 nparams, byte* ty, u8 mask32) {
     emit_x86_expr(o, t, value, nparams);
+    if (mask32 != 0) {
+        ce::out_str(o, "    mov eax, eax\n");
+    }
     ce::out_str(o, "    mov rcx, [rbp - ");
     ce::out_u64(o, t->addr_slot);
     ce::out_str(o, "]\n");
@@ -1137,6 +1203,13 @@ void emit_x86_expr(ce::Out* o, XLocals* t, ast::Expr* e, u64 nparams) {
                 ce::out_str(o, "    mov rcx, rax\n");
                 ce::out_str(o, "    pop rax\n");
                 emit_x86_binop(o, op);
+                /* u32 auto-truncation: clear the high 32 bits after an op that
+                 * can overflow (ADD/SUB/MUL/SHL) when an operand is u32, so the
+                 * result wraps like the VM/C backends. */
+                if ((x_expr_is_u32(t, lhs) != 0 || x_expr_is_u32(t, rhs) != 0)
+                    && x_u32_op_needs_mask(op) != 0) {
+                    ce::out_str(o, "    mov eax, eax\n");
+                }
             }
         }
         ast::Expr::Neg(inner) => {
@@ -1146,6 +1219,10 @@ void emit_x86_expr(ce::Out* o, XLocals* t, ast::Expr* e, u64 nparams) {
         ast::Expr::BitNot(inner) => {
             emit_x86_expr(o, t, inner, nparams);
             ce::out_str(o, "    not rax\n");
+            /* ~u32 flips all 64 bits; keep it a 32-bit value. */
+            if (x_expr_is_u32(t, inner) != 0) {
+                ce::out_str(o, "    mov eax, eax\n");
+            }
         }
         /* Typed addressing loads: compute the effective address, then load the
          * value with the access's type-determined width. */
@@ -1329,7 +1406,7 @@ void emit_x86_stmt(ce::Out* o, XLocals* t, ast::Stmt* s, u64 nparams) {
                     ce::out_str(o, "    mov [rbp - ");
                     ce::out_u64(o, t->addr_slot);
                     ce::out_str(o, "], rax\n");
-                    emit_x86_store_value(o, t, init, nparams, ty);
+                    emit_x86_store_value(o, t, init, nparams, ty, 0);
                 } else {
                     emit_x86_expr(o, t, init, nparams);
                     ce::out_str(o, "    mov [rbp - ");
@@ -1359,7 +1436,7 @@ void emit_x86_stmt(ce::Out* o, XLocals* t, ast::Stmt* s, u64 nparams) {
                 ce::out_str(o, "    mov [rbp - ");
                 ce::out_u64(o, t->addr_slot);
                 ce::out_str(o, "], rax\n");
-                emit_x86_store_value(o, t, value, nparams, aty);
+                emit_x86_store_value(o, t, value, nparams, aty, 0);
             } else {
                 emit_x86_expr(o, t, value, nparams);
                 ce::out_str(o, "    mov [rbp - ");
@@ -1394,7 +1471,7 @@ void emit_x86_stmt(ce::Out* o, XLocals* t, ast::Stmt* s, u64 nparams) {
             ce::out_str(o, "    mov [rbp - ");
             ce::out_u64(o, t->addr_slot);
             ce::out_str(o, "], rax\n");
-            emit_x86_store_value(o, t, value, nparams, x_field_ty(&t->tb, bty, field));
+            emit_x86_store_value(o, t, value, nparams, x_field_ty(&t->tb, bty, field), 0);
         }
         ast::Stmt::IndexStore(base, idx, value) => {
             byte* bty = x_type_of(t, base);
@@ -1423,7 +1500,8 @@ void emit_x86_stmt(ce::Out* o, XLocals* t, ast::Stmt* s, u64 nparams) {
             ce::out_str(o, "    mov [rbp - ");
             ce::out_u64(o, t->addr_slot);
             ce::out_str(o, "], rax\n");
-            emit_x86_store_value(o, t, value, nparams, x_elem_ty(bty));
+            /* u32 array element store: truncate the value to 32 bits. */
+            emit_x86_store_value(o, t, value, nparams, x_elem_ty(bty), x_type_has_u32(bty));
         }
         ast::Stmt::DerefAssign(target, value) => {
             emit_x86_addr(o, t, target, nparams);
@@ -1431,7 +1509,7 @@ void emit_x86_stmt(ce::Out* o, XLocals* t, ast::Stmt* s, u64 nparams) {
             ce::out_str(o, "    mov [rbp - ");
             ce::out_u64(o, t->addr_slot);
             ce::out_str(o, "], rax\n");
-            emit_x86_store_value(o, t, value, nparams, x_type_of(t, target));
+            emit_x86_store_value(o, t, value, nparams, x_type_of(t, target), 0);
         }
         ast::Stmt::ReturnStmt(value) => {
             if (t->ret_sz != 0) {

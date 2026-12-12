@@ -7514,6 +7514,68 @@ byte* x_type_of(XLocals* t, Expr* e) {
 }
 
 
+
+
+
+
+
+
+
+
+
+
+u8 x_type_has_u32(byte* ty) {
+    if (ty == 0) { return 0; }
+    u64 k = 0;
+    while (ty[k] != 0) {
+        if (ty[k] == 'u' && ty[k + 1] == '3' && ty[k + 2] == '2') { return 1; }
+        k = k + 1;
+    }
+    return 0;
+}
+
+
+
+
+u8 x_expr_is_u32(XLocals* t, Expr* e) {
+    if (e == 0) { return 0; }
+    match (*e) {
+        Expr::Var(name) => {
+            if (streq(xloc_type(t, name), "u32") != 0) { return 1; }
+            return 0;
+        }
+        Expr::Binary(lhs, op, rhs) => {
+            if (op == BinOp::OP_EQ || op == BinOp::OP_NE ||
+                op == BinOp::OP_LT || op == BinOp::OP_LE ||
+                op == BinOp::OP_GT || op == BinOp::OP_GE) {
+                return 0;
+            }
+            if (x_expr_is_u32(t, lhs) != 0) { return 1; }
+            if (x_expr_is_u32(t, rhs) != 0) { return 1; }
+            return 0;
+        }
+        Expr::AsCast(inner, ty) => {
+            if (streq(ty, "u32") != 0) { return 1; }
+            return 0;
+        }
+        Expr::Index(base, idx) => {
+            return x_type_has_u32(x_type_of(t, base));
+        }
+        _ => { return 0; }
+    }
+}
+
+
+
+u8 x_u32_op_needs_mask(BinOp op) {
+    if (op == BinOp::OP_ADD) { return 1; }
+    if (op == BinOp::OP_SUB) { return 1; }
+    if (op == BinOp::OP_MUL) { return 1; }
+    if (op == BinOp::OP_SHL) { return 1; }
+    return 0;
+}
+
+
 void emit_x86_load_at(Out* o, byte* ty) {
     u64 sz = 8;
     u64 n = 0;
@@ -7650,8 +7712,12 @@ void emit_x86_copy(Out* o, u64 size) {
 
 
 
-void emit_x86_store_value(Out* o, XLocals* t, Expr* value, u64 nparams, byte* ty) {
+
+void emit_x86_store_value(Out* o, XLocals* t, Expr* value, u64 nparams, byte* ty, u8 mask32) {
     emit_x86_expr(o, t, value, nparams);
+    if (mask32 != 0) {
+        out_str(o, "    mov eax, eax\n");
+    }
     out_str(o, "    mov rcx, [rbp - ");
     out_u64(o, t->addr_slot);
     out_str(o, "]\n");
@@ -7767,6 +7833,13 @@ void emit_x86_expr(Out* o, XLocals* t, Expr* e, u64 nparams) {
                 out_str(o, "    mov rcx, rax\n");
                 out_str(o, "    pop rax\n");
                 emit_x86_binop(o, op);
+                
+
+
+                if ((x_expr_is_u32(t, lhs) != 0 || x_expr_is_u32(t, rhs) != 0)
+                    && x_u32_op_needs_mask(op) != 0) {
+                    out_str(o, "    mov eax, eax\n");
+                }
             }
         }
         Expr::Neg(inner) => {
@@ -7776,6 +7849,10 @@ void emit_x86_expr(Out* o, XLocals* t, Expr* e, u64 nparams) {
         Expr::BitNot(inner) => {
             emit_x86_expr(o, t, inner, nparams);
             out_str(o, "    not rax\n");
+            
+            if (x_expr_is_u32(t, inner) != 0) {
+                out_str(o, "    mov eax, eax\n");
+            }
         }
         
 
@@ -7959,7 +8036,7 @@ void emit_x86_stmt(Out* o, XLocals* t, Stmt* s, u64 nparams) {
                     out_str(o, "    mov [rbp - ");
                     out_u64(o, t->addr_slot);
                     out_str(o, "], rax\n");
-                    emit_x86_store_value(o, t, init, nparams, ty);
+                    emit_x86_store_value(o, t, init, nparams, ty, 0);
                 } else {
                     emit_x86_expr(o, t, init, nparams);
                     out_str(o, "    mov [rbp - ");
@@ -7989,7 +8066,7 @@ void emit_x86_stmt(Out* o, XLocals* t, Stmt* s, u64 nparams) {
                 out_str(o, "    mov [rbp - ");
                 out_u64(o, t->addr_slot);
                 out_str(o, "], rax\n");
-                emit_x86_store_value(o, t, value, nparams, aty);
+                emit_x86_store_value(o, t, value, nparams, aty, 0);
             } else {
                 emit_x86_expr(o, t, value, nparams);
                 out_str(o, "    mov [rbp - ");
@@ -8024,7 +8101,7 @@ void emit_x86_stmt(Out* o, XLocals* t, Stmt* s, u64 nparams) {
             out_str(o, "    mov [rbp - ");
             out_u64(o, t->addr_slot);
             out_str(o, "], rax\n");
-            emit_x86_store_value(o, t, value, nparams, x_field_ty(&t->tb, bty, field));
+            emit_x86_store_value(o, t, value, nparams, x_field_ty(&t->tb, bty, field), 0);
         }
         Stmt::IndexStore(base, idx, value) => {
             byte* bty = x_type_of(t, base);
@@ -8053,7 +8130,8 @@ void emit_x86_stmt(Out* o, XLocals* t, Stmt* s, u64 nparams) {
             out_str(o, "    mov [rbp - ");
             out_u64(o, t->addr_slot);
             out_str(o, "], rax\n");
-            emit_x86_store_value(o, t, value, nparams, x_elem_ty(bty));
+            
+            emit_x86_store_value(o, t, value, nparams, x_elem_ty(bty), x_type_has_u32(bty));
         }
         Stmt::DerefAssign(target, value) => {
             emit_x86_addr(o, t, target, nparams);
@@ -8061,7 +8139,7 @@ void emit_x86_stmt(Out* o, XLocals* t, Stmt* s, u64 nparams) {
             out_str(o, "    mov [rbp - ");
             out_u64(o, t->addr_slot);
             out_str(o, "], rax\n");
-            emit_x86_store_value(o, t, value, nparams, x_type_of(t, target));
+            emit_x86_store_value(o, t, value, nparams, x_type_of(t, target), 0);
         }
         Stmt::ReturnStmt(value) => {
             if (t->ret_sz != 0) {

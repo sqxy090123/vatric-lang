@@ -331,6 +331,27 @@ static LLVMValueRef cast_value(CG *cg, LLVMValueRef v, const VatrType *from,
         if (from->kind == VATR_TYPE_PTR && from->elem != to->elem) {
             return LLVMBuildBitCast(cg->b, v, type_of(cg, to), "");
         }
+        /* Same semantic kind, but the SSA value may have been computed at a
+         * wider LLVM integer width -- e.g. a u32 expression `h0 & 0xFF` whose
+         * i64 literal widened the AND to i64. Reconcile the actual LLVM width
+         * with the declared type's width, otherwise a `return h0 & 0xFF` from a
+         * u32 function emits `ret i64` into an i32-returning function and LLVM
+         * verify rejects it. */
+        if (is_int_type(from->kind)) {
+            LLVMTypeRef vt = LLVMTypeOf(v);
+            LLVMTypeRef tt = type_of(cg, to);
+            if (LLVMGetTypeKind(vt) == LLVMIntegerTypeKind &&
+                LLVMGetTypeKind(tt) == LLVMIntegerTypeKind) {
+                unsigned vw = LLVMGetIntTypeWidth(vt);
+                unsigned tw = LLVMGetIntTypeWidth(tt);
+                if (vw > tw) return LLVMBuildTrunc(cg->b, v, tt, "");
+                if (vw < tw) {
+                    return is_signed_type(from->kind)
+                               ? LLVMBuildSExt(cg->b, v, tt, "")
+                               : LLVMBuildZExt(cg->b, v, tt, "");
+                }
+            }
+        }
         return v;
     }
     if (from->kind == VATR_TYPE_VOID || to->kind == VATR_TYPE_VOID) return v;
