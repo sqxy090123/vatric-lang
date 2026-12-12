@@ -6755,6 +6755,13 @@ struct XTbl {
     byte** penums;
     u64 npen;
     u64 pen_cap;
+    
+
+
+    byte** fnnames;
+    byte** fnrets;
+    u64 nfn;
+    u64 fn_cap;
 }
 
 u64 xtbl_scap() { return 64; }
@@ -6781,6 +6788,36 @@ void xtbl_init(XTbl* tb) {
     tb->penums = malloc(xtbl_vcap() * 8);
     tb->npen = 0;
     tb->pen_cap = xtbl_vcap();
+    tb->fnnames = malloc(xtbl_fcap() * 8);
+    tb->fnrets = malloc(xtbl_fcap() * 8);
+    tb->nfn = 0;
+    tb->fn_cap = xtbl_fcap();
+}
+
+
+void xf_register(XTbl* tb, byte* name, byte* ret) {
+    tb->fnnames[tb->nfn] = name;
+    tb->fnrets[tb->nfn] = ret;
+    tb->nfn = tb->nfn + 1;
+}
+
+
+byte* xf_ret(XTbl* tb, byte* name) {
+    u64 n = 0;
+    while (name[n] != 0) { n = n + 1; }
+    u64 i = 0;
+    while (i < tb->nfn) {
+        u64 snl = 0;
+        while (tb->fnnames[i][snl] != 0) { snl = snl + 1; }
+        if (snl == n) {
+            u64 k = 0;
+            u8 same = 1;
+            while (k < n) { if (name[k] != tb->fnnames[i][k]) { same = 0; } k = k + 1; }
+            if (same != 0) { return tb->fnrets[i]; }
+        }
+        i = i + 1;
+    }
+    return 0;
 }
 
 
@@ -6909,41 +6946,6 @@ u64 x_array_count(byte* ty) {
     return v;
 }
 
-u64 x_sizeof(XTbl* tb, byte* ty) {
-    u64 n = 0;
-    while (ty[n] != 0) { n = n + 1; }
-    if (n > 0 && ty[n - 1] == '*') { return 8; }
-    
-
-    if (n > 0 && ty[0] == '[') {
-        u64 count = x_array_count(ty);
-        u64 esz = x_stride(tb, ty);
-        return count * esz;
-    }
-    if (n == 3 && ty[0] == 'i' && ty[1] == '6' && ty[2] == '4') { return 8; }
-    if (n == 3 && ty[0] == 'u' && ty[1] == '6' && ty[2] == '4') { return 8; }
-    if (n == 3 && ty[0] == 'i' && ty[1] == '3' && ty[2] == '2') { return 8; }
-    if (n == 3 && ty[0] == 'u' && ty[1] == '3' && ty[2] == '2') { return 8; }
-    if (n == 4 && ty[0] == 'b' && ty[1] == 'y' && ty[2] == 't' && ty[3] == 'e') { return 1; }
-    if (n == 2 && ty[0] == 'u' && ty[1] == '8') { return 1; }
-    u64 i = 0;
-    while (i < tb->nsizes) {
-        u64 snl = 0;
-        while (tb->snames[i][snl] != 0) { snl = snl + 1; }
-        if (snl == n) {
-            u64 k = 0;
-            u8 same = 1;
-            while (k < n) { if (ty[k] != tb->snames[i][k]) { same = 0; } k = k + 1; }
-            if (same != 0) { return tb->ssizes[i]; }
-        }
-        i = i + 1;
-    }
-    return 8;
-}
-
-
-
-
 u64 x_stride(XTbl* tb, byte* ty) {
     u64 n = 0;
     while (ty[n] != 0) { n = n + 1; }
@@ -6991,6 +6993,65 @@ u64 x_stride(XTbl* tb, byte* ty) {
         return 8;
     }
     return x_sizeof(tb, ty);
+}
+
+u64 x_sizeof(XTbl* tb, byte* ty) {
+    u64 n = 0;
+    while (ty[n] != 0) { n = n + 1; }
+    if (n > 0 && ty[n - 1] == '*') { return 8; }
+    
+
+    if (n > 0 && ty[0] == '[') {
+        u64 count = x_array_count(ty);
+        u64 esz = x_stride(tb, ty);
+        return count * esz;
+    }
+    if (n == 3 && ty[0] == 'i' && ty[1] == '6' && ty[2] == '4') { return 8; }
+    if (n == 3 && ty[0] == 'u' && ty[1] == '6' && ty[2] == '4') { return 8; }
+    if (n == 3 && ty[0] == 'i' && ty[1] == '3' && ty[2] == '2') { return 8; }
+    if (n == 3 && ty[0] == 'u' && ty[1] == '3' && ty[2] == '2') { return 8; }
+    if (n == 4 && ty[0] == 'b' && ty[1] == 'y' && ty[2] == 't' && ty[3] == 'e') { return 1; }
+    if (n == 2 && ty[0] == 'u' && ty[1] == '8') { return 1; }
+    u64 i = 0;
+    while (i < tb->nsizes) {
+        u64 snl = 0;
+        while (tb->snames[i][snl] != 0) { snl = snl + 1; }
+        if (snl == n) {
+            u64 k = 0;
+            u8 same = 1;
+            while (k < n) { if (ty[k] != tb->snames[i][k]) { same = 0; } k = k + 1; }
+            if (same != 0) { return tb->ssizes[i]; }
+        }
+        i = i + 1;
+    }
+    return 8;
+}
+
+
+
+
+
+
+
+u8 x_is_struct(XTbl* tb, byte* ty) {
+    u64 n = 0;
+    while (ty[n] != 0) { n = n + 1; }
+    if (n == 0) { return 0; }
+    if (ty[n - 1] == '*') { return 0; }
+    if (ty[0] == '[') { return 0; }
+    u64 i = 0;
+    while (i < tb->nsizes) {
+        u64 snl = 0;
+        while (tb->snames[i][snl] != 0) { snl = snl + 1; }
+        if (snl == n) {
+            u64 k = 0;
+            u8 same = 1;
+            while (k < n) { if (ty[k] != tb->snames[i][k]) { same = 0; } k = k + 1; }
+            if (same != 0) { return 1; }
+        }
+        i = i + 1;
+    }
+    return 0;
 }
 
 
@@ -7082,6 +7143,9 @@ struct XLocals {
     u64 save_rax;     
     u64 addr_slot;    
     u64 match_tmp;    
+    u64 sret_slot;    
+    u64 ret_sz;       
+    u64 sret_tmp;     
     u64 bind_base;    
     u64 maxbind;      
     u64 util_base;    
@@ -7124,6 +7188,9 @@ void xloc_init(XLocals* t) {
     t->save_rcx = 0;
     t->save_rax = 0;
     t->addr_slot = 0;
+    t->sret_slot = 0;
+    t->ret_sz = 0;
+    t->sret_tmp = 0;
     t->util_base = 0;
     t->bind_base = 0;
     t->maxbind = 0;
@@ -7337,7 +7404,17 @@ byte* x_type_of(XLocals* t, Expr* e) {
             while (bt[n] != 0) { n = n + 1; }
             if (n > 0 && bt[n - 1] == '*') {
                 
-                return bt;   
+
+
+
+
+                u64 pn = n - 1;
+                byte* pt = malloc(pn + 1);
+                u64 k = 0;
+                while (k < pn) { pt[k] = bt[k]; k = k + 1; }
+                pt[pn] = 0;
+                if (x_is_struct(&t->tb, pt) != 0) { return pt; }
+                return bt;
             }
             if (n > 0 && bt[0] == '[') {
                 
@@ -7372,6 +7449,14 @@ byte* x_type_of(XLocals* t, Expr* e) {
         }
         Expr::AsCast(inner, ty) => { return ty; }
         Expr::EnumConstruct(ename, vname, args, nargs) => { return ename; }
+        Expr::Call(name, args, nargs) => {
+            
+
+
+            byte* r = xf_ret(&t->tb, name);
+            if (r == 0) { return "i64"; }
+            return r;
+        }
         _ => { return "i64"; }
     }
 }
@@ -7416,13 +7501,11 @@ void emit_x86_addr(Out* o, XLocals* t, Expr* e, u64 nparams) {
         Expr::Member(base, field, is_dot) => {
             byte* bty = x_type_of(t, base);
             u64 foff = x_field_off(&t->tb, bty, field);
-            if (is_dot != 0) {
-                
-                emit_x86_addr(o, t, base, nparams);
-            } else {
-                
-                emit_x86_expr(o, t, base, nparams);
-            }
+            
+
+
+
+            emit_x86_expr(o, t, base, nparams);
             if (foff != 0) {
                 out_str(o, "    add rax, ");
                 out_u64(o, foff);
@@ -7488,6 +7571,48 @@ void emit_x86_store_to(Out* o, XLocals* t, Expr* target,
 
 
 
+void emit_x86_load_value(Out* o, XLocals* t, Expr* e, u64 nparams) {
+    emit_x86_addr(o, t, e, nparams);
+    byte* ty = x_type_of(t, e);
+    if (x_is_struct(&t->tb, ty) == 0) {
+        emit_x86_load_at(o, ty);
+    }
+}
+
+
+
+
+void emit_x86_copy(Out* o, u64 size) {
+    u64 k = 0;
+    while (k < size) {
+        out_str(o, "    mov rdx, [rax + ");
+        out_u64(o, k);
+        out_str(o, "]\n");
+        out_str(o, "    mov [rcx + ");
+        out_u64(o, k);
+        out_str(o, "], rdx\n");
+        k = k + 8;
+    }
+}
+
+
+
+
+void emit_x86_store_value(Out* o, XLocals* t, Expr* value, u64 nparams, byte* ty) {
+    emit_x86_expr(o, t, value, nparams);
+    out_str(o, "    mov rcx, [rbp - ");
+    out_u64(o, t->addr_slot);
+    out_str(o, "]\n");
+    if (x_is_struct(&t->tb, ty) != 0) {
+        emit_x86_copy(o, x_sizeof(&t->tb, ty));
+    } else {
+        emit_x86_store_at(o, ty);
+    }
+}
+
+
+
+
 
 void emit_x86_expr(Out* o, XLocals* t, Expr* e, u64 nparams) {
     
@@ -7517,9 +7642,23 @@ void emit_x86_expr(Out* o, XLocals* t, Expr* e, u64 nparams) {
                     if (off == 0) {
                         out_str(o, "    \n");
                     } else {
-                        out_str(o, "    mov rax, [rbp - ");
-                        out_u64(o, off);
-                        out_str(o, "]\n");
+                        
+
+
+
+
+                        byte* vt = xloc_type(t, name);
+                        u8 is_struct = x_is_struct(&t->tb, vt);
+                        u64 idx = xloc_idx(t, name);
+                        if (is_struct != 0 && idx >= t->nparams) {
+                            out_str(o, "    lea rax, [rbp - ");
+                            out_u64(o, off);
+                            out_str(o, "]\n");
+                        } else {
+                            out_str(o, "    mov rax, [rbp - ");
+                            out_u64(o, off);
+                            out_str(o, "]\n");
+                        }
                     }
                 }
             }
@@ -7589,16 +7728,13 @@ void emit_x86_expr(Out* o, XLocals* t, Expr* e, u64 nparams) {
         
 
         Expr::Member(base, field, is_dot) => {
-            emit_x86_addr(o, t, e, nparams);
-            emit_x86_load_at(o, x_type_of(t, e));
+            emit_x86_load_value(o, t, e, nparams);
         }
         Expr::Index(base, idx) => {
-            emit_x86_addr(o, t, e, nparams);
-            emit_x86_load_at(o, x_type_of(t, e));
+            emit_x86_load_value(o, t, e, nparams);
         }
         Expr::Deref(inner) => {
-            emit_x86_addr(o, t, e, nparams);
-            emit_x86_load_at(o, x_type_of(t, e));
+            emit_x86_load_value(o, t, e, nparams);
         }
         Expr::AddrOf(inner) => {
             
@@ -7681,12 +7817,28 @@ void emit_x86_expr(Out* o, XLocals* t, Expr* e, u64 nparams) {
 
 
 void emit_x86_call(Out* o, XLocals* t, byte* name, Expr** args,
-                   u64 nargs, u64 nparams) {
+                    u64 nargs, u64 nparams) {
+    
+
+
+
+    u8 sret = 0;
+    byte* rt = xf_ret(&t->tb, name);
+    if (rt != 0) {
+        if (x_is_struct(&t->tb, rt) != 0) {
+            if (x_sizeof(&t->tb, rt) > 16) { sret = 1; }
+        }
+    }
+    u64 areg_off = 0;
+    if (sret != 0) { areg_off = 1; }
+
     if (nargs > xloc_max_args()) {
         out_str(o, "    \n");
     }
     u64 n = nargs;
     if (n > xloc_max_args()) { n = xloc_max_args(); }
+    
+    if (n > xloc_max_args() - areg_off) { n = xloc_max_args() - areg_off; }
 
     
 
@@ -7701,10 +7853,6 @@ void emit_x86_call(Out* o, XLocals* t, byte* name, Expr** args,
 
 
 
-
-
-
-
     u64 i = 0;
     while (i < n) {
         emit_x86_expr(o, t, args[i], nparams);
@@ -7714,12 +7862,20 @@ void emit_x86_call(Out* o, XLocals* t, byte* name, Expr** args,
 
     
 
+    if (sret != 0) {
+        out_str(o, "    lea rdi, [rbp - ");
+        out_u64(o, t->sret_tmp);
+        out_str(o, "]\n");
+    }
+
+    
+
 
     i = n;
     while (i > 0) {
         i = i - 1;
         out_str(o, "    pop ");
-        out_str(o, X_ARGREG(i));
+        out_str(o, X_ARGREG(i + areg_off));
         out_str(o, "\n");
     }
 
@@ -7742,10 +7898,22 @@ void emit_x86_stmt(Out* o, XLocals* t, Stmt* s, u64 nparams) {
         Stmt::VarDecl(name, ty, init) => {
             u64 off = xloc_find(t, name);
             if (init != 0) {
-                emit_x86_expr(o, t, init, nparams);
-                out_str(o, "    mov [rbp - ");
-                out_u64(o, off);
-                out_str(o, "], rax\n");
+                if (x_is_struct(&t->tb, ty) != 0) {
+                    
+
+                    out_str(o, "    lea rax, [rbp - ");
+                    out_u64(o, off);
+                    out_str(o, "]\n");
+                    out_str(o, "    mov [rbp - ");
+                    out_u64(o, t->addr_slot);
+                    out_str(o, "], rax\n");
+                    emit_x86_store_value(o, t, init, nparams, ty);
+                } else {
+                    emit_x86_expr(o, t, init, nparams);
+                    out_str(o, "    mov [rbp - ");
+                    out_u64(o, off);
+                    out_str(o, "], rax\n");
+                }
             } else {
                 
                 u64 i2 = xloc_idx(t, name);
@@ -7760,11 +7928,22 @@ void emit_x86_stmt(Out* o, XLocals* t, Stmt* s, u64 nparams) {
             }
         }
         Stmt::AssignStmt(name, value) => {
-            emit_x86_expr(o, t, value, nparams);
             u64 off = xloc_find(t, name);
-            out_str(o, "    mov [rbp - ");
-            out_u64(o, off);
-            out_str(o, "], rax\n");
+            byte* aty = xloc_type(t, name);
+            if (x_is_struct(&t->tb, aty) != 0) {
+                out_str(o, "    lea rax, [rbp - ");
+                out_u64(o, off);
+                out_str(o, "]\n");
+                out_str(o, "    mov [rbp - ");
+                out_u64(o, t->addr_slot);
+                out_str(o, "], rax\n");
+                emit_x86_store_value(o, t, value, nparams, aty);
+            } else {
+                emit_x86_expr(o, t, value, nparams);
+                out_str(o, "    mov [rbp - ");
+                out_u64(o, off);
+                out_str(o, "], rax\n");
+            }
         }
         
 
@@ -7793,11 +7972,7 @@ void emit_x86_stmt(Out* o, XLocals* t, Stmt* s, u64 nparams) {
             out_str(o, "    mov [rbp - ");
             out_u64(o, t->addr_slot);
             out_str(o, "], rax\n");
-            emit_x86_expr(o, t, value, nparams);
-            out_str(o, "    mov rcx, [rbp - ");
-            out_u64(o, t->addr_slot);
-            out_str(o, "]\n");
-            emit_x86_store_at(o, x_field_ty(&t->tb, bty, field));
+            emit_x86_store_value(o, t, value, nparams, x_field_ty(&t->tb, bty, field));
         }
         Stmt::IndexStore(base, idx, value) => {
             byte* bty = x_type_of(t, base);
@@ -7826,11 +8001,7 @@ void emit_x86_stmt(Out* o, XLocals* t, Stmt* s, u64 nparams) {
             out_str(o, "    mov [rbp - ");
             out_u64(o, t->addr_slot);
             out_str(o, "], rax\n");
-            emit_x86_expr(o, t, value, nparams);
-            out_str(o, "    mov rcx, [rbp - ");
-            out_u64(o, t->addr_slot);
-            out_str(o, "]\n");
-            emit_x86_store_at(o, x_elem_ty(bty));
+            emit_x86_store_value(o, t, value, nparams, x_elem_ty(bty));
         }
         Stmt::DerefAssign(target, value) => {
             emit_x86_addr(o, t, target, nparams);
@@ -7838,14 +8009,24 @@ void emit_x86_stmt(Out* o, XLocals* t, Stmt* s, u64 nparams) {
             out_str(o, "    mov [rbp - ");
             out_u64(o, t->addr_slot);
             out_str(o, "], rax\n");
-            emit_x86_expr(o, t, value, nparams);
-            out_str(o, "    mov rcx, [rbp - ");
-            out_u64(o, t->addr_slot);
-            out_str(o, "]\n");
-            emit_x86_store_at(o, x_type_of(t, target));
+            emit_x86_store_value(o, t, value, nparams, x_type_of(t, target));
         }
         Stmt::ReturnStmt(value) => {
-            emit_x86_expr(o, t, value, nparams);
+            if (t->ret_sz != 0) {
+                
+
+
+                emit_x86_expr(o, t, value, nparams);
+                out_str(o, "    mov rcx, [rbp - ");
+                out_u64(o, t->sret_slot);
+                out_str(o, "]\n");
+                emit_x86_copy(o, t->ret_sz);
+                out_str(o, "    mov rax, [rbp - ");
+                out_u64(o, t->sret_slot);
+                out_str(o, "]\n");
+            } else {
+                emit_x86_expr(o, t, value, nparams);
+            }
             
 
             out_str(o, "    leave\n");
@@ -8113,6 +8294,20 @@ void emit_x86_func(Out* o, FuncDecl* fd, Program* prog) {
         }
         ei = ei + 1;
     }
+    
+
+    u64 fi = 0;
+    while (fi < prog->nfuncs) {
+        xf_register(&locals.tb, prog->funcs[fi]->name, prog->funcs[fi]->ret);
+        fi = fi + 1;
+    }
+    
+
+
+    if (x_is_struct(&locals.tb, fd->ret) != 0) {
+        u64 rsz = x_sizeof(&locals.tb, fd->ret);
+        if (rsz > 16) { locals.ret_sz = rsz; }
+    }
     locals.nparams = fd->nparams;
     u64 i = 0;
     while (i < fd->nparams) {
@@ -8156,6 +8351,11 @@ void emit_x86_func(Out* o, FuncDecl* fd, Program* prog) {
 
     locals.bind_base = ub + 80;
     locals.maxbind = 16;
+    
+
+
+    locals.sret_slot = ub + 80 + locals.maxbind * 8;
+    locals.sret_tmp = locals.sret_slot + 8;
 
     
 
@@ -8172,7 +8372,7 @@ void emit_x86_func(Out* o, FuncDecl* fd, Program* prog) {
 
     out_str(o, "    push rbp\n");
     out_str(o, "    mov rbp, rsp\n");
-    u64 frame = locals.util_base + 80 + locals.maxbind * 8;
+    u64 frame = locals.sret_tmp + 64;
     u64 frem = frame % 16;
     u64 target = 8;
     if (frem != target) { frame = frame + ((target + 16 - frem) % 16); }
@@ -8182,12 +8382,21 @@ void emit_x86_func(Out* o, FuncDecl* fd, Program* prog) {
 
     
 
+
+
+    u64 areg0 = 0;
+    if (locals.ret_sz != 0) {
+        areg0 = 1;
+        out_str(o, "    mov [rbp - ");
+        out_u64(o, locals.sret_slot);
+        out_str(o, "], rdi\n");
+    }
     i = 0;
-    while (i < fd->nparams && i < xloc_max_args()) {
+    while (i < fd->nparams && (i + areg0) < xloc_max_args()) {
         out_str(o, "    mov [rbp - ");
         out_u64(o, locals.offsets[i]);
         out_str(o, "], ");
-        out_str(o, X_ARGREG(i));
+        out_str(o, X_ARGREG(i + areg0));
         out_str(o, "\n");
         i = i + 1;
     }

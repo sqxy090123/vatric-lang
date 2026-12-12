@@ -125,6 +125,13 @@ struct XTbl {
     byte** penums;
     u64 npen;
     u64 pen_cap;
+    /* Function signature table: name -> declared return type. Needed by the
+     * CALLER (emit_x86_call) to know whether a call returns a >16-byte struct
+     * (sret) without access to the callee's FuncDecl. */
+    byte** fnnames;
+    byte** fnrets;
+    u64 nfn;
+    u64 fn_cap;
 }
 
 u64 xtbl_scap() { return 64; }
@@ -151,6 +158,36 @@ void xtbl_init(XTbl* tb) {
     tb->penums = malloc(xtbl_vcap() * 8);
     tb->npen = 0;
     tb->pen_cap = xtbl_vcap();
+    tb->fnnames = malloc(xtbl_fcap() * 8);
+    tb->fnrets = malloc(xtbl_fcap() * 8);
+    tb->nfn = 0;
+    tb->fn_cap = xtbl_fcap();
+}
+
+/* Record a function's declared return type so callers can decide sret. */
+void xf_register(XTbl* tb, byte* name, byte* ret) {
+    tb->fnnames[tb->nfn] = name;
+    tb->fnrets[tb->nfn] = ret;
+    tb->nfn = tb->nfn + 1;
+}
+
+/* Declared return type of function `name`, or 0 if unknown. */
+byte* xf_ret(XTbl* tb, byte* name) {
+    u64 n = 0;
+    while (name[n] != 0) { n = n + 1; }
+    u64 i = 0;
+    while (i < tb->nfn) {
+        u64 snl = 0;
+        while (tb->fnnames[i][snl] != 0) { snl = snl + 1; }
+        if (snl == n) {
+            u64 k = 0;
+            u8 same = 1;
+            while (k < n) { if (name[k] != tb->fnnames[i][k]) { same = 0; } k = k + 1; }
+            if (same != 0) { return tb->fnrets[i]; }
+        }
+        i = i + 1;
+    }
+    return 0;
 }
 
 /* Register one enum variant under `ename` with tag = declaration index and
@@ -279,41 +316,6 @@ u64 x_array_count(byte* ty) {
     return v;
 }
 
-u64 x_sizeof(XTbl* tb, byte* ty) {
-    u64 n = 0;
-    while (ty[n] != 0) { n = n + 1; }
-    if (n > 0 && ty[n - 1] == '*') { return 8; }
-    /* Array "[elem; N]": total size = N * sizeof(elem). This is what a local
-     * array declaration reserves on the stack, so a[i] stays in bounds. */
-    if (n > 0 && ty[0] == '[') {
-        u64 count = x_array_count(ty);
-        u64 esz = x_stride(tb, ty);
-        return count * esz;
-    }
-    if (n == 3 && ty[0] == 'i' && ty[1] == '6' && ty[2] == '4') { return 8; }
-    if (n == 3 && ty[0] == 'u' && ty[1] == '6' && ty[2] == '4') { return 8; }
-    if (n == 3 && ty[0] == 'i' && ty[1] == '3' && ty[2] == '2') { return 8; }
-    if (n == 3 && ty[0] == 'u' && ty[1] == '3' && ty[2] == '2') { return 8; }
-    if (n == 4 && ty[0] == 'b' && ty[1] == 'y' && ty[2] == 't' && ty[3] == 'e') { return 1; }
-    if (n == 2 && ty[0] == 'u' && ty[1] == '8') { return 1; }
-    u64 i = 0;
-    while (i < tb->nsizes) {
-        u64 snl = 0;
-        while (tb->snames[i][snl] != 0) { snl = snl + 1; }
-        if (snl == n) {
-            u64 k = 0;
-            u8 same = 1;
-            while (k < n) { if (ty[k] != tb->snames[i][k]) { same = 0; } k = k + 1; }
-            if (same != 0) { return tb->ssizes[i]; }
-        }
-        i = i + 1;
-    }
-    return 8;
-}
-
-/* Element stride for indexing a pointer or array of type `ty`.
- * "byte*" -> 1, "u8*" -> 1, "T*" -> struct size (or 8), "[elem; N]" -> elem
- * size. Mirrors codegen's elem_stride. */
 u64 x_stride(XTbl* tb, byte* ty) {
     u64 n = 0;
     while (ty[n] != 0) { n = n + 1; }
@@ -361,6 +363,65 @@ u64 x_stride(XTbl* tb, byte* ty) {
         return 8;
     }
     return x_sizeof(tb, ty);
+}
+
+u64 x_sizeof(XTbl* tb, byte* ty) {
+    u64 n = 0;
+    while (ty[n] != 0) { n = n + 1; }
+    if (n > 0 && ty[n - 1] == '*') { return 8; }
+    /* Array "[elem; N]": total size = N * sizeof(elem). This is what a local
+     * array declaration reserves on the stack, so a[i] stays in bounds. */
+    if (n > 0 && ty[0] == '[') {
+        u64 count = x_array_count(ty);
+        u64 esz = x_stride(tb, ty);
+        return count * esz;
+    }
+    if (n == 3 && ty[0] == 'i' && ty[1] == '6' && ty[2] == '4') { return 8; }
+    if (n == 3 && ty[0] == 'u' && ty[1] == '6' && ty[2] == '4') { return 8; }
+    if (n == 3 && ty[0] == 'i' && ty[1] == '3' && ty[2] == '2') { return 8; }
+    if (n == 3 && ty[0] == 'u' && ty[1] == '3' && ty[2] == '2') { return 8; }
+    if (n == 4 && ty[0] == 'b' && ty[1] == 'y' && ty[2] == 't' && ty[3] == 'e') { return 1; }
+    if (n == 2 && ty[0] == 'u' && ty[1] == '8') { return 1; }
+    u64 i = 0;
+    while (i < tb->nsizes) {
+        u64 snl = 0;
+        while (tb->snames[i][snl] != 0) { snl = snl + 1; }
+        if (snl == n) {
+            u64 k = 0;
+            u8 same = 1;
+            while (k < n) { if (ty[k] != tb->snames[i][k]) { same = 0; } k = k + 1; }
+            if (same != 0) { return tb->ssizes[i]; }
+        }
+        i = i + 1;
+    }
+    return 8;
+}
+
+/* 1 if `ty` is a plain struct type name (a registered struct, no trailing '*'
+ * and not an array). Such a value is represented by its ADDRESS in the native
+ * backend: a local struct's "value" is &local, a struct parameter's value is
+ * the address the caller passed. This uniform address model is what lets
+ * struct-by-value passing, struct return (sret), and member access on a
+ * struct-returning call all share one representation. */
+u8 x_is_struct(XTbl* tb, byte* ty) {
+    u64 n = 0;
+    while (ty[n] != 0) { n = n + 1; }
+    if (n == 0) { return 0; }
+    if (ty[n - 1] == '*') { return 0; }
+    if (ty[0] == '[') { return 0; }
+    u64 i = 0;
+    while (i < tb->nsizes) {
+        u64 snl = 0;
+        while (tb->snames[i][snl] != 0) { snl = snl + 1; }
+        if (snl == n) {
+            u64 k = 0;
+            u8 same = 1;
+            while (k < n) { if (ty[k] != tb->snames[i][k]) { same = 0; } k = k + 1; }
+            if (same != 0) { return 1; }
+        }
+        i = i + 1;
+    }
+    return 0;
 }
 
 /* Field offset of `fname` inside base type `bty` (a struct name, "S*", or
@@ -452,6 +513,9 @@ struct XLocals {
     u64 save_rax;     /* rbp offset of the across-call rax save slot */
     u64 addr_slot;    /* rbp offset to spill a target address across value eval */
     u64 match_tmp;    /* rbp offset to hold a match scrutinee across arm tests */
+    u64 sret_slot;    /* rbp offset holding the hidden sret pointer (callee) */
+    u64 ret_sz;       /* >0 iff this function returns a >16-byte struct (sret) */
+    u64 sret_tmp;     /* rbp offset of the caller-side sret result buffer */
     u64 bind_base;    /* rbp offset of the match payload-binding slots */
     u64 maxbind;      /* max payload bindings used by any one match arm */
     u64 util_base;    /* 16-aligned rbp offset where utility slots begin */
@@ -494,6 +558,9 @@ void xloc_init(XLocals* t) {
     t->save_rcx = 0;
     t->save_rax = 0;
     t->addr_slot = 0;
+    t->sret_slot = 0;
+    t->ret_sz = 0;
+    t->sret_tmp = 0;
     t->util_base = 0;
     t->bind_base = 0;
     t->maxbind = 0;
@@ -706,8 +773,18 @@ byte* x_type_of(XLocals* t, ast::Expr* e) {
             u64 n = 0;
             while (bt[n] != 0) { n = n + 1; }
             if (n > 0 && bt[n - 1] == '*') {
-                /* pointer element: pointee name is bt[0..n-1] */
-                return bt;   /* stride handled by x_stride; elem type = pointee */
+                /* pointer element: pointee name is bt[0..n-1]. If the pointee
+                 * is a struct, return the struct type so `a[i]` (a struct
+                 * element) is handled as an address by the address model;
+                 * otherwise keep the old pointer-typed result so scalar load
+                 * widths are unchanged. */
+                u64 pn = n - 1;
+                byte* pt = malloc(pn + 1);
+                u64 k = 0;
+                while (k < pn) { pt[k] = bt[k]; k = k + 1; }
+                pt[pn] = 0;
+                if (x_is_struct(&t->tb, pt) != 0) { return pt; }
+                return bt;
             }
             if (n > 0 && bt[0] == '[') {
                 /* "[elem; N]" -> element type string */
@@ -742,6 +819,14 @@ byte* x_type_of(XLocals* t, ast::Expr* e) {
         }
         ast::Expr::AsCast(inner, ty) => { return ty; }
         ast::Expr::EnumConstruct(ename, vname, args, nargs) => { return ename; }
+        ast::Expr::Call(name, args, nargs) => {
+            /* A call's static type is the callee's declared return type, so
+             * member access on a struct-returning call (e.g. make().b) can
+             * resolve field offsets. */
+            byte* r = xf_ret(&t->tb, name);
+            if (r == 0) { return "i64"; }
+            return r;
+        }
         _ => { return "i64"; }
     }
 }
@@ -786,13 +871,11 @@ void emit_x86_addr(ce::Out* o, XLocals* t, ast::Expr* e, u64 nparams) {
         ast::Expr::Member(base, field, is_dot) => {
             byte* bty = x_type_of(t, base);
             u64 foff = x_field_off(&t->tb, bty, field);
-            if (is_dot != 0) {
-                /* value struct: base address is &base (a local) */
-                emit_x86_addr(o, t, base, nparams);
-            } else {
-                /* pointer base: the value of base is the struct address */
-                emit_x86_expr(o, t, base, nparams);
-            }
+            /* Address model: the base's VALUE is the struct address, whether
+             * the base is a struct value (dot, e.g. a local struct: value is
+             * &local) or a pointer (arrow, e.g. p->f: value is p). Both yield
+             * the struct address in rax, so member addressing is uniform. */
+            emit_x86_expr(o, t, base, nparams);
             if (foff != 0) {
                 ce::out_str(o, "    add rax, ");
                 ce::out_u64(o, foff);
@@ -855,6 +938,48 @@ void emit_x86_store_to(ce::Out* o, XLocals* t, ast::Expr* target,
     emit_x86_store_at(o, ty);
 }
 
+/* Evaluate expression `e` to a value in rax. For a struct-typed expression the
+ * "value" is the struct's ADDRESS (address model), so no load happens; for any
+ * other type, load the scalar at the computed address. */
+void emit_x86_load_value(ce::Out* o, XLocals* t, ast::Expr* e, u64 nparams) {
+    emit_x86_addr(o, t, e, nparams);
+    byte* ty = x_type_of(t, e);
+    if (x_is_struct(&t->tb, ty) == 0) {
+        emit_x86_load_at(o, ty);
+    }
+}
+
+/* Copy `size` bytes from the address in rax (source) to the address in rcx
+ * (dest), one qword at a time through rdx. Used for struct-by-value stores and
+ * for the sret return copy. */
+void emit_x86_copy(ce::Out* o, u64 size) {
+    u64 k = 0;
+    while (k < size) {
+        ce::out_str(o, "    mov rdx, [rax + ");
+        ce::out_u64(o, k);
+        ce::out_str(o, "]\n");
+        ce::out_str(o, "    mov [rcx + ");
+        ce::out_u64(o, k);
+        ce::out_str(o, "], rdx\n");
+        k = k + 8;
+    }
+}
+
+/* Store `value` into the destination whose address is already in addr_slot.
+ * For a struct-typed destination, copy `sizeof` bytes from the value's address
+ * (address model); otherwise store a single scalar at the type's width. */
+void emit_x86_store_value(ce::Out* o, XLocals* t, ast::Expr* value, u64 nparams, byte* ty) {
+    emit_x86_expr(o, t, value, nparams);
+    ce::out_str(o, "    mov rcx, [rbp - ");
+    ce::out_u64(o, t->addr_slot);
+    ce::out_str(o, "]\n");
+    if (x_is_struct(&t->tb, ty) != 0) {
+        emit_x86_copy(o, x_sizeof(&t->tb, ty));
+    } else {
+        emit_x86_store_at(o, ty);
+    }
+}
+
 /* Emit an expression whose result lands in rax. Binary operands are fully
  * spilled: lhs -> rax, `push rax`, rhs -> rax, `mov rcx, rax`, `pop rax`, so
  * arbitrary nesting depth works with no register allocation (each level's lhs
@@ -887,9 +1012,23 @@ void emit_x86_expr(ce::Out* o, XLocals* t, ast::Expr* e, u64 nparams) {
                     if (off == 0) {
                         ce::out_str(o, "    /* N1: unknown var */\n");
                     } else {
-                        ce::out_str(o, "    mov rax, [rbp - ");
-                        ce::out_u64(o, off);
-                        ce::out_str(o, "]\n");
+                        /* A struct value is represented by its ADDRESS. A struct
+                         * PARAMETER's slot holds the address the caller passed,
+                         * so load it. A struct LOCAL is inline (its bytes ARE
+                         * the struct), so its address is &slot (lea). Scalars
+                         * load their value as before. */
+                        byte* vt = xloc_type(t, name);
+                        u8 is_struct = x_is_struct(&t->tb, vt);
+                        u64 idx = xloc_idx(t, name);
+                        if (is_struct != 0 && idx >= t->nparams) {
+                            ce::out_str(o, "    lea rax, [rbp - ");
+                            ce::out_u64(o, off);
+                            ce::out_str(o, "]\n");
+                        } else {
+                            ce::out_str(o, "    mov rax, [rbp - ");
+                            ce::out_u64(o, off);
+                            ce::out_str(o, "]\n");
+                        }
                     }
                 }
             }
@@ -959,16 +1098,13 @@ void emit_x86_expr(ce::Out* o, XLocals* t, ast::Expr* e, u64 nparams) {
         /* Typed addressing loads: compute the effective address, then load the
          * value with the access's type-determined width. */
         ast::Expr::Member(base, field, is_dot) => {
-            emit_x86_addr(o, t, e, nparams);
-            emit_x86_load_at(o, x_type_of(t, e));
+            emit_x86_load_value(o, t, e, nparams);
         }
         ast::Expr::Index(base, idx) => {
-            emit_x86_addr(o, t, e, nparams);
-            emit_x86_load_at(o, x_type_of(t, e));
+            emit_x86_load_value(o, t, e, nparams);
         }
         ast::Expr::Deref(inner) => {
-            emit_x86_addr(o, t, e, nparams);
-            emit_x86_load_at(o, x_type_of(t, e));
+            emit_x86_load_value(o, t, e, nparams);
         }
         ast::Expr::AddrOf(inner) => {
             /* &x yields the address itself (no load). */
@@ -1051,12 +1187,28 @@ void emit_x86_expr(ce::Out* o, XLocals* t, ast::Expr* e, u64 nparams) {
  * fixed frame slot (a lone `push rcx` would leave rsp misaligned by 8 at the
  * call), which keeps rsp put and thus 16-aligned. */
 void emit_x86_call(ce::Out* o, XLocals* t, byte* name, ast::Expr** args,
-                   u64 nargs, u64 nparams) {
+                    u64 nargs, u64 nparams) {
+    /* sret: if the callee returns a >16-byte struct, the caller passes a
+     * hidden result-buffer pointer in rdi and the real arguments are shifted
+     * up one register (rsi, rdx, ...). The callee writes the struct into our
+     * buffer and returns that buffer's address in rax. */
+    u8 sret = 0;
+    byte* rt = xf_ret(&t->tb, name);
+    if (rt != 0) {
+        if (x_is_struct(&t->tb, rt) != 0) {
+            if (x_sizeof(&t->tb, rt) > 16) { sret = 1; }
+        }
+    }
+    u64 areg_off = 0;
+    if (sret != 0) { areg_off = 1; }
+
     if (nargs > xloc_max_args()) {
         ce::out_str(o, "    /* N1: >6 args unsupported this step */\n");
     }
     u64 n = nargs;
     if (n > xloc_max_args()) { n = xloc_max_args(); }
+    /* One register is consumed by the hidden sret pointer. */
+    if (n > xloc_max_args() - areg_off) { n = xloc_max_args() - areg_off; }
 
     /* Spill the caller's live rcx into its fixed frame slot BEFORE evaluating
      * any argument. Argument expressions (emit_x86_expr) may use rcx as scratch
@@ -1070,11 +1222,7 @@ void emit_x86_call(ce::Out* o, XLocals* t, byte* name, ast::Expr** args,
      *    stack. A nested call inside an argument (e.g. vt_push(toks,
      *    make_token(...))) recurses and pushes ITS args to a strictly lower
      *    stack region, then pops them back, leaving rsp where this loop left
-     *    it -- so no argument can clobber an earlier one. This replaces the
-     *    old shared scratch_base+8*i slots, which a nested call reused and
-     *    overwrote (the 0x2e / toks-corruption SIGSEGV). rsp moves by 8*n here
-     *    but is fully restored by the pops in step 2 before the call, so the
-     *    16-byte alignment every call site relies on is preserved. */
+     *    it -- so no argument can clobber an earlier one. */
     u64 i = 0;
     while (i < n) {
         emit_x86_expr(o, t, args[i], nparams);
@@ -1082,19 +1230,27 @@ void emit_x86_call(ce::Out* o, XLocals* t, byte* name, ast::Expr** args,
         i = i + 1;
     }
 
-    /* 2) Pop the args into the SysV integer registers in REVERSE order (the
-     *    last-pushed arg is on top of the stack). All n pushes are undone, so
-     *    rsp is back at its 16-aligned frame position for the call. */
+    /* 2) For sret, load the hidden result-buffer pointer into rdi now (the
+     *    pops below only touch rsi/rdx/.../r9, so rdi survives). */
+    if (sret != 0) {
+        ce::out_str(o, "    lea rdi, [rbp - ");
+        ce::out_u64(o, t->sret_tmp);
+        ce::out_str(o, "]\n");
+    }
+
+    /* 3) Pop the args into the SysV integer registers in REVERSE order (the
+     *    last-pushed arg is on top of the stack), skipping rdi when sret. All n
+     *    pushes are undone, so rsp is back at its 16-aligned frame position. */
     i = n;
     while (i > 0) {
         i = i - 1;
         ce::out_str(o, "    pop ");
-        ce::out_str(o, X_ARGREG(i));
+        ce::out_str(o, X_ARGREG(i + areg_off));
         ce::out_str(o, "\n");
     }
 
-    /* 4) Call. rsp is 16-aligned (frame is a 16 multiple, nothing pushed).
-     *    The result returns in rax. */
+    /* 4) Call. rsp is 16-aligned. The result returns in rax (for sret, rax is
+     *    the result-buffer address the callee echoed back). */
     ce::out_str(o, "    call ");
     ce::out_str(o, name);
     ce::out_str(o, "\n");
@@ -1112,10 +1268,22 @@ void emit_x86_stmt(ce::Out* o, XLocals* t, ast::Stmt* s, u64 nparams) {
         ast::Stmt::VarDecl(name, ty, init) => {
             u64 off = xloc_find(t, name);
             if (init != 0) {
-                emit_x86_expr(o, t, init, nparams);
-                ce::out_str(o, "    mov [rbp - ");
-                ce::out_u64(o, off);
-                ce::out_str(o, "], rax\n");
+                if (x_is_struct(&t->tb, ty) != 0) {
+                    /* Struct-by-value init: copy the source struct's bytes
+                     * into the destination local (address model). */
+                    ce::out_str(o, "    lea rax, [rbp - ");
+                    ce::out_u64(o, off);
+                    ce::out_str(o, "]\n");
+                    ce::out_str(o, "    mov [rbp - ");
+                    ce::out_u64(o, t->addr_slot);
+                    ce::out_str(o, "], rax\n");
+                    emit_x86_store_value(o, t, init, nparams, ty);
+                } else {
+                    emit_x86_expr(o, t, init, nparams);
+                    ce::out_str(o, "    mov [rbp - ");
+                    ce::out_u64(o, off);
+                    ce::out_str(o, "], rax\n");
+                }
             } else {
                 /* Zero-fill the slot (struct/array locals occupy >8 bytes). */
                 u64 i2 = xloc_idx(t, name);
@@ -1130,11 +1298,22 @@ void emit_x86_stmt(ce::Out* o, XLocals* t, ast::Stmt* s, u64 nparams) {
             }
         }
         ast::Stmt::AssignStmt(name, value) => {
-            emit_x86_expr(o, t, value, nparams);
             u64 off = xloc_find(t, name);
-            ce::out_str(o, "    mov [rbp - ");
-            ce::out_u64(o, off);
-            ce::out_str(o, "], rax\n");
+            byte* aty = xloc_type(t, name);
+            if (x_is_struct(&t->tb, aty) != 0) {
+                ce::out_str(o, "    lea rax, [rbp - ");
+                ce::out_u64(o, off);
+                ce::out_str(o, "]\n");
+                ce::out_str(o, "    mov [rbp - ");
+                ce::out_u64(o, t->addr_slot);
+                ce::out_str(o, "], rax\n");
+                emit_x86_store_value(o, t, value, nparams, aty);
+            } else {
+                emit_x86_expr(o, t, value, nparams);
+                ce::out_str(o, "    mov [rbp - ");
+                ce::out_u64(o, off);
+                ce::out_str(o, "], rax\n");
+            }
         }
         /* Typed-addressing stores: compute the target address (rcx), evaluate
          * the value (rax), then store with the target's type-determined width.
@@ -1163,11 +1342,7 @@ void emit_x86_stmt(ce::Out* o, XLocals* t, ast::Stmt* s, u64 nparams) {
             ce::out_str(o, "    mov [rbp - ");
             ce::out_u64(o, t->addr_slot);
             ce::out_str(o, "], rax\n");
-            emit_x86_expr(o, t, value, nparams);
-            ce::out_str(o, "    mov rcx, [rbp - ");
-            ce::out_u64(o, t->addr_slot);
-            ce::out_str(o, "]\n");
-            emit_x86_store_at(o, x_field_ty(&t->tb, bty, field));
+            emit_x86_store_value(o, t, value, nparams, x_field_ty(&t->tb, bty, field));
         }
         ast::Stmt::IndexStore(base, idx, value) => {
             byte* bty = x_type_of(t, base);
@@ -1196,11 +1371,7 @@ void emit_x86_stmt(ce::Out* o, XLocals* t, ast::Stmt* s, u64 nparams) {
             ce::out_str(o, "    mov [rbp - ");
             ce::out_u64(o, t->addr_slot);
             ce::out_str(o, "], rax\n");
-            emit_x86_expr(o, t, value, nparams);
-            ce::out_str(o, "    mov rcx, [rbp - ");
-            ce::out_u64(o, t->addr_slot);
-            ce::out_str(o, "]\n");
-            emit_x86_store_at(o, x_elem_ty(bty));
+            emit_x86_store_value(o, t, value, nparams, x_elem_ty(bty));
         }
         ast::Stmt::DerefAssign(target, value) => {
             emit_x86_addr(o, t, target, nparams);
@@ -1208,14 +1379,24 @@ void emit_x86_stmt(ce::Out* o, XLocals* t, ast::Stmt* s, u64 nparams) {
             ce::out_str(o, "    mov [rbp - ");
             ce::out_u64(o, t->addr_slot);
             ce::out_str(o, "], rax\n");
-            emit_x86_expr(o, t, value, nparams);
-            ce::out_str(o, "    mov rcx, [rbp - ");
-            ce::out_u64(o, t->addr_slot);
-            ce::out_str(o, "]\n");
-            emit_x86_store_at(o, x_type_of(t, target));
+            emit_x86_store_value(o, t, value, nparams, x_type_of(t, target));
         }
         ast::Stmt::ReturnStmt(value) => {
-            emit_x86_expr(o, t, value, nparams);
+            if (t->ret_sz != 0) {
+                /* sret: `value` (a struct) evaluates to its ADDRESS in rax.
+                 * Copy those bytes into the caller's hidden result buffer, then
+                 * return that buffer's address in rax (SysV sret convention). */
+                emit_x86_expr(o, t, value, nparams);
+                ce::out_str(o, "    mov rcx, [rbp - ");
+                ce::out_u64(o, t->sret_slot);
+                ce::out_str(o, "]\n");
+                emit_x86_copy(o, t->ret_sz);
+                ce::out_str(o, "    mov rax, [rbp - ");
+                ce::out_u64(o, t->sret_slot);
+                ce::out_str(o, "]\n");
+            } else {
+                emit_x86_expr(o, t, value, nparams);
+            }
             /* Return value is in rax; restore the frame and return now so an
              * early `return` skips any trailing statements. */
             ce::out_str(o, "    leave\n");
@@ -1483,6 +1664,20 @@ void emit_x86_func(ce::Out* o, ast::FuncDecl* fd, ast::Program* prog) {
         }
         ei = ei + 1;
     }
+    /* Register every function's declared return type so a CALLER can decide
+     * whether the call returns a >16-byte struct via sret. */
+    u64 fi = 0;
+    while (fi < prog->nfuncs) {
+        xf_register(&locals.tb, prog->funcs[fi]->name, prog->funcs[fi]->ret);
+        fi = fi + 1;
+    }
+    /* sret: this function returns a >16-byte struct by value. The caller
+     * passes a hidden result-buffer pointer in rdi; we save it and copy the
+     * returned struct there on `return`. */
+    if (x_is_struct(&locals.tb, fd->ret) != 0) {
+        u64 rsz = x_sizeof(&locals.tb, fd->ret);
+        if (rsz > 16) { locals.ret_sz = rsz; }
+    }
     locals.nparams = fd->nparams;
     u64 i = 0;
     while (i < fd->nparams) {
@@ -1526,6 +1721,11 @@ void emit_x86_func(ce::Out* o, ast::FuncDecl* fd, ast::Program* prog) {
      * reads it back by name via xloc_find. */
     locals.bind_base = ub + 80;
     locals.maxbind = 16;
+    /* sret slots sit just PAST the match-binding region so moving them never
+     * disturbs existing binding offsets: +208 = callee's hidden result pointer,
+     * +216..+279 = caller-side result buffer (64 bytes). */
+    locals.sret_slot = ub + 80 + locals.maxbind * 8;
+    locals.sret_tmp = locals.sret_slot + 8;
 
     /* Prologue: save the caller's frame pointer, set up ours, store the
      * incoming SysV register args into their parameter slots, then reserve the
@@ -1542,7 +1742,7 @@ void emit_x86_func(ce::Out* o, ast::FuncDecl* fd, ast::Program* prog) {
      * fixed frame slots (never pushes), so rsp stays put through the body. */
     ce::out_str(o, "    push rbp\n");
     ce::out_str(o, "    mov rbp, rsp\n");
-    u64 frame = locals.util_base + 80 + locals.maxbind * 8;
+    u64 frame = locals.sret_tmp + 64;
     u64 frem = frame % 16;
     u64 target = 8;
     if (frem != target) { frame = frame + ((target + 16 - frem) % 16); }
@@ -1551,13 +1751,22 @@ void emit_x86_func(ce::Out* o, ast::FuncDecl* fd, ast::Program* prog) {
     ce::out_str(o, "\n");
 
     /* Store each incoming register argument into its parameter slot so the
-     * body reads params exactly like locals (mov rax, [rbp - off]). */
+     * body reads params exactly like locals (mov rax, [rbp - off]). For an
+     * sret callee, rdi holds the hidden result pointer (saved separately) and
+     * the real arguments are shifted up by one register (rsi, rdx, ...). */
+    u64 areg0 = 0;
+    if (locals.ret_sz != 0) {
+        areg0 = 1;
+        ce::out_str(o, "    mov [rbp - ");
+        ce::out_u64(o, locals.sret_slot);
+        ce::out_str(o, "], rdi\n");
+    }
     i = 0;
-    while (i < fd->nparams && i < xloc_max_args()) {
+    while (i < fd->nparams && (i + areg0) < xloc_max_args()) {
         ce::out_str(o, "    mov [rbp - ");
         ce::out_u64(o, locals.offsets[i]);
         ce::out_str(o, "], ");
-        ce::out_str(o, X_ARGREG(i));
+        ce::out_str(o, X_ARGREG(i + areg0));
         ce::out_str(o, "\n");
         i = i + 1;
     }
