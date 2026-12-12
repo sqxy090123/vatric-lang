@@ -6747,6 +6747,9 @@ struct XTbl {
     byte** vnames;
     u64* vtags;
     u64* vnp;        
+    byte** vpty;     
+    u64* vpty_off;   
+    u64 vpty_n;      
     u64 nv;
     u64 v_cap;
     
@@ -6783,6 +6786,9 @@ void xtbl_init(XTbl* tb) {
     tb->vnames = malloc(xtbl_vcap() * 8);
     tb->vtags = malloc(xtbl_vcap() * 8);
     tb->vnp = malloc(xtbl_vcap() * 8);
+    tb->vpty = malloc(xtbl_fcap() * 8);
+    tb->vpty_off = malloc(xtbl_vcap() * 8);
+    tb->vpty_n = 0;
     tb->nv = 0;
     tb->v_cap = xtbl_vcap();
     tb->penums = malloc(xtbl_vcap() * 8);
@@ -6823,11 +6829,23 @@ byte* xf_ret(XTbl* tb, byte* name) {
 
 
 
-void xtbl_variant(XTbl* tb, byte* ename, byte* vname, u64 tag, u64 npayloads) {
+void xtbl_variant(XTbl* tb, byte* ename, byte* vname, u64 tag, u64 npayloads,
+                  byte** payload_tys) {
     tb->vowners[tb->nv] = ename;
     tb->vnames[tb->nv] = vname;
     tb->vtags[tb->nv] = tag;
     tb->vnp[tb->nv] = npayloads;
+    
+
+
+
+    tb->vpty_off[tb->nv] = tb->vpty_n;
+    u64 pi = 0;
+    while (pi < npayloads) {
+        tb->vpty[tb->vpty_n] = payload_tys[pi];
+        tb->vpty_n = tb->vpty_n + 1;
+        pi = pi + 1;
+    }
     tb->nv = tb->nv + 1;
     if (npayloads > 0) {
         
@@ -6892,12 +6910,35 @@ u64 x_variant_tag(XTbl* tb, byte* ename, byte* vname) {
 }
 
 
+byte* x_variant_pty(XTbl* tb, byte* ename, byte* vname, u64 b) {
+    u64 i = 0;
+    while (i < tb->nv) {
+        u64 onl = 0;
+        while (tb->vowners[i][onl] != 0) { onl = onl + 1; }
+        u64 enl = 0;
+        while (ename[enl] != 0) { enl = enl + 1; }
+        if (onl == enl) {
+            u64 k = 0;
+            u8 same = 1;
+            while (k < enl) { if (ename[k] != tb->vowners[i][k]) { same = 0; } k = k + 1; }
+            if (same != 0 && streq(tb->vnames[i], vname) != 0) {
+                if (b < tb->vnp[i]) { return tb->vpty[tb->vpty_off[i] + b]; }
+                return "i64";
+            }
+        }
+        i = i + 1;
+    }
+    return "i64";
+}
+
+
 
 
 
 void xtbl_register(XTbl* tb, byte* sname, FieldDef* fields, u64 nfields) {
-    tb->snames[tb->nsizes] = sname;
-    tb->ssizes[tb->nsizes] = nfields * 8;
+    u64 sidx = tb->nsizes;
+    tb->snames[sidx] = sname;
+    tb->ssizes[sidx] = 0;
     tb->nsizes = tb->nsizes + 1;
     u64 off = 0;
     u64 i = 0;
@@ -6907,9 +6948,17 @@ void xtbl_register(XTbl* tb, byte* sname, FieldDef* fields, u64 nfields) {
         tb->foffs[tb->nf] = off;
         tb->ftypes[tb->nf] = fields[i].ty;
         tb->nf = tb->nf + 1;
-        off = off + 8;
+        
+
+
+
+
+        u64 fsz = x_sizeof(tb, fields[i].ty);
+        if (fsz < 8) { fsz = 8; }
+        off = off + fsz;
         i = i + 1;
     }
+    tb->ssizes[sidx] = off;
 }
 
 
@@ -7206,9 +7255,9 @@ void xloc_init(XLocals* t) {
 
 
 
-void xloc_bind(XLocals* t, byte* name, u64 slot) {
+void xloc_bind(XLocals* t, byte* name, byte* ty, u64 slot) {
     t->names[t->count] = name;
-    t->types[t->count] = "i64";
+    t->types[t->count] = ty;
     t->offsets[t->count] = slot;
     t->sizes[t->count] = 8;
     t->count = t->count + 1;
@@ -8220,7 +8269,9 @@ void emit_x86_match(Out* o, XLocals* t, Expr* expr,
                 out_u64(o, boff);
                 out_str(o, "], rax\n");
                 
-                xloc_bind(t, bn, boff);
+
+
+                xloc_bind(t, bn, x_variant_pty(&t->tb, menam, arm->variant_name, b), boff);
                 b = b + 1;
             }
             u64 s = 0;
@@ -8240,7 +8291,7 @@ void emit_x86_match(Out* o, XLocals* t, Expr* expr,
             while (b < arm->nbindings) {
                 byte* bn = arm->bindings[b];
                 if (streq(bn, "_") != 0) { b = b + 1; continue; }
-                xloc_bind(t, bn, t->bind_base + b * 8);
+                xloc_bind(t, bn, "i64", t->bind_base + b * 8);
                 b = b + 1;
             }
             u64 s = 0;
@@ -8292,7 +8343,8 @@ void emit_x86_func(Out* o, FuncDecl* fd, Program* prog) {
         u64 vi = 0;
         while (vi < ed->nvariants) {
             xtbl_variant(&locals.tb, ed->name, ed->variants[vi].name, vi,
-                         ed->variants[vi].npayloads);
+                         ed->variants[vi].npayloads,
+                         ed->variants[vi].payload_tys);
             vi = vi + 1;
         }
         ei = ei + 1;
@@ -8504,10 +8556,32 @@ void emit_x86_rodata(Out* o) {
             
 
 
+
+
+
+
+
+
+
+            u8 c = s[k];
+            u8 v = c;
+            u64 adv = 1;
+            if (c == 92 && (k + 1) < n) {
+                u8 e = s[k + 1];
+                adv = 2;
+                if (e == 110) { v = 10; }        
+                else if (e == 116) { v = 9; }    
+                else if (e == 114) { v = 13; }   
+                else if (e == 48) { v = 0; }     
+                else if (e == 92) { v = 92; }    
+                else if (e == 34) { v = 34; }    
+                else if (e == 39) { v = 39; }    
+                else { v = e; }
+            }
             out_str(o, "    .byte ");
-            out_u8_dec(o, s[k]);
+            out_u8_dec(o, v);
             out_str(o, "\n");
-            k = k + 1;
+            k = k + adv;
         }
         out_str(o, "    .byte 0\n");
         i = i + 1;

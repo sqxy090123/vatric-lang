@@ -117,6 +117,9 @@ struct XTbl {
     byte** vnames;
     u64* vtags;
     u64* vnp;        /* payload count per variant (parallel to vnames) */
+    byte** vpty;     /* flat payload TYPE names, variant-by-variant */
+    u64* vpty_off;   /* start index into vpty for each variant */
+    u64 vpty_n;      /* number of entries used in vpty */
     u64 nv;
     u64 v_cap;
     /* Names of enum TYPES with at least one payload variant -- their values are
@@ -153,6 +156,9 @@ void xtbl_init(XTbl* tb) {
     tb->vnames = malloc(xtbl_vcap() * 8);
     tb->vtags = malloc(xtbl_vcap() * 8);
     tb->vnp = malloc(xtbl_vcap() * 8);
+    tb->vpty = malloc(xtbl_fcap() * 8);
+    tb->vpty_off = malloc(xtbl_vcap() * 8);
+    tb->vpty_n = 0;
     tb->nv = 0;
     tb->v_cap = xtbl_vcap();
     tb->penums = malloc(xtbl_vcap() * 8);
@@ -193,11 +199,23 @@ byte* xf_ret(XTbl* tb, byte* name) {
 /* Register one enum variant under `ename` with tag = declaration index and
  * its payload count. If the variant carries payloads, mark the enum TYPE as a
  * payload enum (its values are heap-block pointers). */
-void xtbl_variant(XTbl* tb, byte* ename, byte* vname, u64 tag, u64 npayloads) {
+void xtbl_variant(XTbl* tb, byte* ename, byte* vname, u64 tag, u64 npayloads,
+                  byte** payload_tys) {
     tb->vowners[tb->nv] = ename;
     tb->vnames[tb->nv] = vname;
     tb->vtags[tb->nv] = tag;
     tb->vnp[tb->nv] = npayloads;
+    /* Record the payload TYPE names so a match binding keeps its real type
+     * (e.g. then_body: Stmt**) rather than a generic i64. Without this a nested
+     * `match (*s)` on a bound payload loses the enum type, so the x86 backend
+     * mis-dispatches the arm and falls through to the unsupported case. */
+    tb->vpty_off[tb->nv] = tb->vpty_n;
+    u64 pi = 0;
+    while (pi < npayloads) {
+        tb->vpty[tb->vpty_n] = payload_tys[pi];
+        tb->vpty_n = tb->vpty_n + 1;
+        pi = pi + 1;
+    }
     tb->nv = tb->nv + 1;
     if (npayloads > 0) {
         /* Mark the enum type as a payload enum (block-pointer representation),
@@ -261,13 +279,36 @@ u64 x_variant_tag(XTbl* tb, byte* ename, byte* vname) {
     return 255;
 }
 
+/* Declared type of payload `b` of variant (ename, vname); "i64" if unknown. */
+byte* x_variant_pty(XTbl* tb, byte* ename, byte* vname, u64 b) {
+    u64 i = 0;
+    while (i < tb->nv) {
+        u64 onl = 0;
+        while (tb->vowners[i][onl] != 0) { onl = onl + 1; }
+        u64 enl = 0;
+        while (ename[enl] != 0) { enl = enl + 1; }
+        if (onl == enl) {
+            u64 k = 0;
+            u8 same = 1;
+            while (k < enl) { if (ename[k] != tb->vowners[i][k]) { same = 0; } k = k + 1; }
+            if (same != 0 && lx::streq(tb->vnames[i], vname) != 0) {
+                if (b < tb->vnp[i]) { return tb->vpty[tb->vpty_off[i] + b]; }
+                return "i64";
+            }
+        }
+        i = i + 1;
+    }
+    return "i64";
+}
+
 /* Register a struct's fields. Field i lives at byte offset i*8 (every field
  * occupies at least one 8-byte slot in this subset), and the struct's total
  * size is nfields*8. Namespaced by sname so two structs may reuse a field
  * name without colliding (mirrors codegen's register_struct). */
 void xtbl_register(XTbl* tb, byte* sname, ast::FieldDef* fields, u64 nfields) {
-    tb->snames[tb->nsizes] = sname;
-    tb->ssizes[tb->nsizes] = nfields * 8;
+    u64 sidx = tb->nsizes;
+    tb->snames[sidx] = sname;
+    tb->ssizes[sidx] = 0;
     tb->nsizes = tb->nsizes + 1;
     u64 off = 0;
     u64 i = 0;
@@ -277,9 +318,17 @@ void xtbl_register(XTbl* tb, byte* sname, ast::FieldDef* fields, u64 nfields) {
         tb->foffs[tb->nf] = off;
         tb->ftypes[tb->nf] = fields[i].ty;
         tb->nf = tb->nf + 1;
-        off = off + 8;
+        /* A field's stride is its own type's size, not a fixed 8: a struct
+         * field (e.g. XLocals.tb: XTbl) occupies its full nested width, so a
+         * flat `off += 8` would under-size the containing struct and make a
+         * local of that type overflow its frame slot into the return address.
+         * 8-align each field (matching the VM/local-slot convention). */
+        u64 fsz = x_sizeof(tb, fields[i].ty);
+        if (fsz < 8) { fsz = 8; }
+        off = off + fsz;
         i = i + 1;
     }
+    tb->ssizes[sidx] = off;
 }
 
 /* Byte size of a value of type string `ty`. Pointers are 8; i64/u64/i32/u32
@@ -576,9 +625,9 @@ void xloc_init(XLocals* t) {
 /* Register a match payload binding at its FIXED binding slot (bind_base+b*8)
  * without advancing the cursor. This keeps bindings in their own reserved
  * region, disjoint from named locals and the utility slots. */
-void xloc_bind(XLocals* t, byte* name, u64 slot) {
+void xloc_bind(XLocals* t, byte* name, byte* ty, u64 slot) {
     t->names[t->count] = name;
-    t->types[t->count] = "i64";
+    t->types[t->count] = ty;
     t->offsets[t->count] = slot;
     t->sizes[t->count] = 8;
     t->count = t->count + 1;
@@ -1589,8 +1638,10 @@ void emit_x86_match(ce::Out* o, XLocals* t, ast::Expr* expr,
                 ce::out_str(o, "    mov [rbp - ");
                 ce::out_u64(o, boff);
                 ce::out_str(o, "], rax\n");
-                /* record the binding name -> its fixed slot so the body reads it */
-                xloc_bind(t, bn, boff);
+                /* record the binding name -> its fixed slot so the body reads it,
+                 * carrying the payload's declared type so nested matches/derefs
+                 * resolve the enum correctly */
+                xloc_bind(t, bn, x_variant_pty(&t->tb, menam, arm->variant_name, b), boff);
                 b = b + 1;
             }
             u64 s = 0;
@@ -1610,7 +1661,7 @@ void emit_x86_match(ce::Out* o, XLocals* t, ast::Expr* expr,
             while (b < arm->nbindings) {
                 byte* bn = arm->bindings[b];
                 if (lx::streq(bn, "_") != 0) { b = b + 1; continue; }
-                xloc_bind(t, bn, t->bind_base + b * 8);
+                xloc_bind(t, bn, "i64", t->bind_base + b * 8);
                 b = b + 1;
             }
             u64 s = 0;
@@ -1662,7 +1713,8 @@ void emit_x86_func(ce::Out* o, ast::FuncDecl* fd, ast::Program* prog) {
         u64 vi = 0;
         while (vi < ed->nvariants) {
             xtbl_variant(&locals.tb, ed->name, ed->variants[vi].name, vi,
-                         ed->variants[vi].npayloads);
+                         ed->variants[vi].npayloads,
+                         ed->variants[vi].payload_tys);
             vi = vi + 1;
         }
         ei = ei + 1;
@@ -1873,11 +1925,33 @@ void emit_x86_rodata(ce::Out* o) {
         while (k < n) {
             /* Emit the byte as a decimal number via out_u8_dec (takes u8, so no
              * widening of the byte is needed -- Vatric's strict typing rejects
-             * byte->u64). Handles quotes, backslashes, and newlines safely. */
+             * byte->u64). Handles quotes, backslashes, and newlines safely.
+             *
+             * The lexer keeps escape sequences literally (it does NOT decode
+             * `\n` etc.); the C backend gets away with it because gcc re-decodes
+             * C string literals. We emit raw `.byte`s, so we must decode here to
+             * match gcc, or every emitted instruction fragment ends in a literal
+             * backslash-n instead of a real newline (producing an unassemblable
+             * .s file). */
+            u8 c = s[k];
+            u8 v = c;
+            u64 adv = 1;
+            if (c == 92 && (k + 1) < n) {
+                u8 e = s[k + 1];
+                adv = 2;
+                if (e == 110) { v = 10; }        /* \n */
+                else if (e == 116) { v = 9; }    /* \t */
+                else if (e == 114) { v = 13; }   /* \r */
+                else if (e == 48) { v = 0; }     /* \0 */
+                else if (e == 92) { v = 92; }    /* \\ */
+                else if (e == 34) { v = 34; }    /* \" */
+                else if (e == 39) { v = 39; }    /* \' */
+                else { v = e; }
+            }
             ce::out_str(o, "    .byte ");
-            ce::out_u8_dec(o, s[k]);
+            ce::out_u8_dec(o, v);
             ce::out_str(o, "\n");
-            k = k + 1;
+            k = k + adv;
         }
         ce::out_str(o, "    .byte 0\n");
         i = i + 1;
