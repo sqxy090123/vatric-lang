@@ -317,6 +317,7 @@ u64 x_array_count(byte* ty) {
 }
 
 u64 x_stride(XTbl* tb, byte* ty) {
+    if (ty == 0) { return 8; }
     u64 n = 0;
     while (ty[n] != 0) { n = n + 1; }
     if (n > 0 && ty[n - 1] == '*') {
@@ -366,6 +367,7 @@ u64 x_stride(XTbl* tb, byte* ty) {
 }
 
 u64 x_sizeof(XTbl* tb, byte* ty) {
+    if (ty == 0) { return 8; }
     u64 n = 0;
     while (ty[n] != 0) { n = n + 1; }
     if (n > 0 && ty[n - 1] == '*') { return 8; }
@@ -404,6 +406,7 @@ u64 x_sizeof(XTbl* tb, byte* ty) {
  * struct-by-value passing, struct return (sret), and member access on a
  * struct-returning call all share one representation. */
 u8 x_is_struct(XTbl* tb, byte* ty) {
+    if (ty == 0) { return 0; }
     u64 n = 0;
     while (ty[n] != 0) { n = n + 1; }
     if (n == 0) { return 0; }
@@ -773,18 +776,18 @@ byte* x_type_of(XLocals* t, ast::Expr* e) {
             u64 n = 0;
             while (bt[n] != 0) { n = n + 1; }
             if (n > 0 && bt[n - 1] == '*') {
-                /* pointer element: pointee name is bt[0..n-1]. If the pointee
-                 * is a struct, return the struct type so `a[i]` (a struct
-                 * element) is handled as an address by the address model;
-                 * otherwise keep the old pointer-typed result so scalar load
-                 * widths are unchanged. */
+                /* pointer element: return the POINTEE type (strip the '*') so
+                 * load width is right -- byte* indexes load 1 byte (movzx),
+                 * i64* indexes load 8, and struct* indexes are handled as
+                 * addresses by the address model. Returning the pointer type
+                 * here made byte* indexing load a full qword, which broke the
+                 * native lexer (src[i] read 8 bytes at once) and streq_lit. */
                 u64 pn = n - 1;
                 byte* pt = malloc(pn + 1);
                 u64 k = 0;
                 while (k < pn) { pt[k] = bt[k]; k = k + 1; }
                 pt[pn] = 0;
-                if (x_is_struct(&t->tb, pt) != 0) { return pt; }
-                return bt;
+                return pt;
             }
             if (n > 0 && bt[0] == '[') {
                 /* "[elem; N]" -> element type string */
@@ -1722,10 +1725,30 @@ void emit_x86_func(ce::Out* o, ast::FuncDecl* fd, ast::Program* prog) {
     locals.bind_base = ub + 80;
     locals.maxbind = 16;
     /* sret slots sit just PAST the match-binding region so moving them never
-     * disturbs existing binding offsets: +208 = callee's hidden result pointer,
-     * +216..+279 = caller-side result buffer (64 bytes). */
+     * disturbs existing binding offsets: sret_slot = callee's hidden result
+     * pointer. The caller-side result buffer must be placed a full buffer-width
+     * (64 bytes) BELOW sret_slot: the buffer at offset O occupies offsets
+     * [O-63, O] (it is written upward toward rbp), so O must exceed sret_slot
+     * by >= the buffer size or a nested sret call's result would overwrite the
+     * saved pointer. */
     locals.sret_slot = ub + 80 + locals.maxbind * 8;
-    locals.sret_tmp = locals.sret_slot + 8;
+    /* Size the caller-side sret result buffer to the largest struct actually
+     * RETURNED by value (structs like Ctx/XTbl/XLocals are only ever passed by
+     * pointer, so they must not inflate every frame). Default 64 covers the
+     * common 24-byte Token/VecToken returns. Place the buffer a full
+     * buffer-width below sret_slot so a nested sret call's result never
+     * clobbers the saved hidden pointer. */
+    u64 max_ss = 64;
+    u64 msi = 0;
+    while (msi < prog->nfuncs) {
+        byte* rty = prog->funcs[msi]->ret;
+        if (x_is_struct(&locals.tb, rty) != 0) {
+            u64 ssz = x_sizeof(&locals.tb, rty);
+            if (ssz > max_ss) { max_ss = ssz; }
+        }
+        msi = msi + 1;
+    }
+    locals.sret_tmp = locals.sret_slot + max_ss;
 
     /* Prologue: save the caller's frame pointer, set up ours, store the
      * incoming SysV register args into their parameter slots, then reserve the
@@ -1742,7 +1765,7 @@ void emit_x86_func(ce::Out* o, ast::FuncDecl* fd, ast::Program* prog) {
      * fixed frame slots (never pushes), so rsp stays put through the body. */
     ce::out_str(o, "    push rbp\n");
     ce::out_str(o, "    mov rbp, rsp\n");
-    u64 frame = locals.sret_tmp + 64;
+    u64 frame = locals.sret_tmp + 8;
     u64 frem = frame % 16;
     u64 target = 8;
     if (frem != target) { frame = frame + ((target + 16 - frem) % 16); }
