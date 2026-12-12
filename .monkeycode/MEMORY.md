@@ -447,3 +447,37 @@ future interactions.
     出第二代),两代 C 输出逐字节比对(stage2==stage3 且 mother==stage2),且第二代走原生后端编测试程序运行验证。
     证明自举产物自身是完整可继续自举的编译器。fixture:test_call(muladd=49)/test_recursion(fact(5)=120)/
     test_fib(fib(10)=55 双递归)/test_math(十运算自校验=100)。
+
+[Project Knowledge Summary]
+- Date: 2026-12-12
+- Context: Phase 2 前端重构(Expr::Path) + Phase 3 原生 SHA-256 基准 + VM 按位运算补齐
+- Category: Architecture | Troubleshooting
+- Instructions:
+  - 【Expr::Path 重构:消除 A::B(args) 歧义】旧 parse_primary 对任意 A::B(args) 直接造 EnumConstruct,
+    各后端再用"变体 tag==255 就当函数调用"的兜底去猜。现改为两段式:parser 把 A::B[::C...] 整条链 + 可选
+    实参收进新变体 Expr::Path(segs,nsegs,args,nargs)(追加到 Expr 末尾,已有变体 tag 不变);driver 解析后、
+    进任何后端前调用 ast::resolve_paths(&a,prog)。该 pass 用"返回式 AST 重建"(构造函数造新节点并 return,
+    不原地改 *e):Path 倒数第二段是枚举名则改写成 EnumConstruct,否则改写成 Call(最后一段作函数名),支持
+    3 段 module::Enum::Variant。resolve_expr/resolve_stmt/resolve_block 递归;resolve_paths 遍历函数体 +
+    全局初始化。x86 后端 tag==255 兜底已删。教训:即便原地改 *e 可行,统一改成"返回新节点"更稳,避开经
+    参数句柄别名写回的不确定性。
+  - 【program_sz 尺寸遗漏(Phase 2 真凶,潜伏 bug)】ast::Program 现有 8 字段(funcs/nfuncs/structs/nstructs/
+    enums/nenums/globals/nglobals)=64 字节,但 parse_program 的 program_sz() 仍返回旧的 48。prog->globals
+    (偏移48)/nglobals(偏移56)写到 48 字节 arena 槽之外 → 静默踩坏相邻 arena 内存。潜伏原因:codegen/x86 从不
+    读 globals/nglobals;resolve_paths 首次读 nglobals 即读到被踩坏的 arena 指针 → 全局循环跑野指针 SIGSEGV。
+    排查法:gdb 硬件观察点 + disassemble 定位 cmp 0x38(%rcx)(nglobals@56)读到垃圾,再顺 program_sz 一眼看穿。
+    修复:program_sz 返回 48→64。通用教训:结构体加字段必须同步更新所有 *_sz() 分配尺寸;arena bump 越界写不
+    报错、只静默踩邻块——遇"随机崩溃/改动不持久"先查分配尺寸。
+  - 【VM 后端补齐按位运算】vatrvm 运行时早已实现 BITAND/IOR/IXOR/SHL/SHR/BITNOT,但 C 种子编译器的 VM codegen
+    (src/ir/vatr_bc.c)未映射,遇 ^ | & << >> ~ 报 "bitwise/other operator"。修复:binop 在 o==0 且非 float 时补
+    AMP/PIPE/CARET/SHL/SHR→对应 opcode;unary 补 TILDE→BITNOT。可用 VM 路径是 build/vatricc --backend=vm +
+    build/vatrvm(要求指针索引、不支持局部数组;自举编译器 std/codegen 的 VM 路径当前连 return 42 都崩溃,不可用)。
+  - 【原生后端误编译 cemit(已知未修)】vatricc_native 走 VATR_TARGET=c 生成 C 时在 cemit 的 out_ctype SIGSEGV;
+    C 构建的母编译器 /tmp/mother 生成的 C 完全正确。即 native 后端误编译了 cemit 的 out_ctype(局限在 cemit;
+    native 编译 SHA-256、编译自身均正确)。基准里 C 后端改用母编译器产 C 以绕开。待查。
+  - 【SHA-256 跨后端基准方法(可复现)】examples/sha256_bench.vatr:200000 次链式 SHA-256 压缩。防折叠:seed 经
+    malloc(8) 写入并读回(0x42 固定,gcc -O3 看不穿堆、循环不折叠,结果仍确定);每轮消息块由运行中 hash 状态 +
+    循环计数器重建 → 轮轮依赖,不可展开/折叠。写法:i64 字 + 显式 &0xFFFFFFFF(规避各后端 u32 截断差异)+ 堆缓冲
+    指针索引(不用局部数组,VM 兼容)→ 同一源码跑三后端。验收:三后端退出码均 239(与 Python 参考一致)。实测
+    (本机,执行取 5 次最小):C(gcc -O3) 78ms=1.0x / native 521ms≈6.7x / VM 8618ms≈110x;原生编译 .s 发射≈4ms、
+    as 3ms、ld(gcc -no-pie) 12ms、合计 19ms(.s 1649 行 / 30KB)。

@@ -471,6 +471,19 @@ static void emit_expr(VbcCtx *c, Buf *code, const VatrNode *e) {
             default: o = 0; break;
             }
         }
+        /* Bitwise/shift operators apply to integer kinds (signed or unsigned).
+         * The VM runtime already implements all of them
+         * (BITAND/IOR/IXOR/SHL/SHR), so the codegen just needs to map the token. */
+        if (o == 0 && !is_float_kind(k)) {
+            switch (bin->u.binary.op) {
+            case VATR_TOK_AMP:   o = VBC_OP_BITAND; break;
+            case VATR_TOK_PIPE:  o = VBC_OP_IOR;    break;
+            case VATR_TOK_CARET: o = VBC_OP_IXOR;   break;
+            case VATR_TOK_SHL:   o = VBC_OP_SHL;    break;
+            case VATR_TOK_SHR:   o = VBC_OP_SHR;    break;
+            default: break;
+            }
+        }
         if (o == 0) {
             fail(c, e, "VM backend not supported yet (bitwise/other operator)");
             return;
@@ -518,6 +531,9 @@ static void emit_expr(VbcCtx *c, Buf *code, const VatrNode *e) {
             }
             op(code, VBC_OP_DEREF);
             buf_u8(code, (uint8_t)sz);
+        } else if (e->u.unary.op == VATR_TOK_TILDE) {
+            /* ~x  =>  bitwise not */
+            op(code, VBC_OP_BITNOT);
         } else {
             fail(c, e, "VM backend not supported yet (unary operator)");
         }
