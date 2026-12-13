@@ -579,6 +579,20 @@ Vatric 的自举不仅是里程碑，更是持续的**自我优化与自我检�
 
 > 注：C 后端由 **C 构建的母编译器**（`mother`）发射 C 源；原生构建的编译器在 `cemit` 的 `out_ctype` 上有一处已知误编译（见 `MEMORY.md`，待修），不影响本基准。VM 的按位运算（`& | ^ << >> ~`）此前 C 种子 codegen 未发射，本次已补齐（`src/ir/vatr_bc.c`；运行时 opcode 早已存在）。
 
+## v1.2.0：五路径语义一致性（native-consistency）
+
+Vatric 的三大后端在自举编译器下实现了 100% 语义一致。`tests/test_five_paths.sh`（已挂入 CTest，`five_paths`）对同一份源码断言 5 条路径退出码完全相同：
+
+| 路径 | 链路 |
+|---|---|
+| 1 | 母编译器（C 构建的自举编译器）→ C 后端 → `gcc` |
+| 2 | 原生编译器（母编译器产出的 x86 编译器）→ C 后端 → `gcc` |
+| 3 | 原生编译器 → 原生 x86-64 汇编 → `as` + `gcc`（链接） |
+| 4 | C 种子编译器 → VM 字节码 → `vatrvm` |
+| 5 | 原生编译器 → VM 字节码 → `vatrvm` |
+
+任一后端与其余不一致即测试失败。这条守门线正是为了防住本次修掉的几类后端分歧：原生后端词法作用域（扁平槽表遮蔽参数）、嵌套 `match` 载荷绑定互相踩、`cemit` 把 payload-less 枚举数组元素发成 `struct`、以及 `std/codegen` 的 `native_lookup` 漏配 `__vatr_print`/`puts`（VM 调用未知函数）。CI 用 `enum_match`（枚举/match）与 `rand_nest_loop`（循环/算术）两个全路径可跑的 fixture 验证。
+
 ## 测试
 
 - `tests/test_lexer.c`、`tests/test_parser.c`、`tests/test_typecheck.c`：单元测试
@@ -589,5 +603,7 @@ Vatric 的自举不仅是里程碑，更是持续的**自我优化与自我检�
 - 任务 14（自举代码生成）：`std/codegen/main.vatr` 编译 `var a = 1 + 2 * 3; return a;` 为 `.vatbc`，`vatrvm` 执行退出码 7；另断言 `while` 求和 0+1+2+3+4=10、`if/else` 取 max(3,7)=7（验证跳转回填正确）。
 - 任务 15（多函数 + break/continue）：`std/codegen` 编译 3 函数（add/mul/main 互调）+ `while`+`break` 提前退出 + `continue` 的程序，`vatrvm` 执行退出码 20。
 - 随机防作弊（`rand_*.vatr`）：5 个随机生成的多特性程序（算术/比较、嵌套 while + continue、多函数 + break、struct + enum + match、位运算），每个在 AOT 与 VM 双后端断言退出码一致且等于手算真值（11 / 206 / 39 / 32 / 179），覆盖嵌套控制流且与初始 fixture 值/结构不同。
+
+- `tests/test_five_paths.sh`（v1.2.0）：五路径语义一致性——母编译器→C→gcc / 原生→C→gcc / 原生→x86-64→as+gcc / C 种子→VM→vatrvm / 原生→VM→vatrvm，断言同一 fixture 的退出码完全一致（`enum_match` / `rand_nest_loop`）。
 
 运行：`ctest --test-dir build`

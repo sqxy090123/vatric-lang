@@ -78,3 +78,12 @@ add_test(NAME test_e2e COMMAND test_e2e
 add_test(NAME selfhost_demo
     COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/selfhost_demo.sh
     $<TARGET_FILE:vatricc> $<TARGET_FILE:vatrvm>)
+
+# Five-path semantic-consistency: the same source must yield the same exit code
+# via C (mother build), C (native build), native x86-64, the C-seed VM, and the
+# self-hosted VM. Guards against any single backend disagreeing (the class of
+# bug that broke the self-hosted VM / cemit paths).
+add_test(NAME five_paths
+    COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_five_paths.sh
+    $<TARGET_FILE:vatricc> $<TARGET_FILE:vatrvm>)
+
