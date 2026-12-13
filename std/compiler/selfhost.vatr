@@ -8164,7 +8164,10 @@ void emit_x86_call(Out* o, XLocals* t, byte* name, Expr** args,
 void emit_x86_stmt(Out* o, XLocals* t, Stmt* s, u64 nparams) {
     match (*s) {
         Stmt::VarDecl(name, ty, init) => {
-            u64 off = xloc_find(t, name);
+            
+
+
+            u64 off = xloc_add(t, name, ty);
             if (init != 0) {
                 if (x_is_struct(&t->tb, ty) != 0) {
                     
@@ -8316,6 +8319,7 @@ void emit_x86_stmt(Out* o, XLocals* t, Stmt* s, u64 nparams) {
             u64 else_lab = x_next_label(o);
             u64 end_lab = x_next_label(o);
             u64 i = 0;
+            u64 saved = t->count;
             emit_x86_expr(o, t, cond, nparams);
             out_str(o, "    test rax, rax\n");
             out_str(o, "    jz .L");
@@ -8326,6 +8330,7 @@ void emit_x86_stmt(Out* o, XLocals* t, Stmt* s, u64 nparams) {
                 emit_x86_stmt(o, t, then_body[i], nparams);
                 i = i + 1;
             }
+            t->count = saved;
             if (else_body != 0) {
                 
                 out_str(o, "    jmp .L");
@@ -8339,6 +8344,7 @@ void emit_x86_stmt(Out* o, XLocals* t, Stmt* s, u64 nparams) {
                     emit_x86_stmt(o, t, else_body[i], nparams);
                     i = i + 1;
                 }
+                t->count = saved;
                 out_str(o, ".L");
                 out_u64(o, end_lab);
                 out_str(o, ":\n");
@@ -8366,10 +8372,12 @@ void emit_x86_stmt(Out* o, XLocals* t, Stmt* s, u64 nparams) {
             out_u64(o, end_lab);
             out_str(o, "\n");
             u64 i = 0;
+            u64 saved = t->count;
             while (i < nbody) {
                 emit_x86_stmt(o, t, body[i], nparams);
                 i = i + 1;
             }
+            t->count = saved;
             out_str(o, "    jmp .L");
             out_u64(o, cond_lab);
             out_str(o, "\n");
@@ -8403,11 +8411,13 @@ void emit_x86_stmt(Out* o, XLocals* t, Stmt* s, u64 nparams) {
         Stmt::BlockStmt(body, n) => {
             
 
+            u64 saved = t->count;
             u64 i = 0;
             while (i < n) {
                 emit_x86_stmt(o, t, body[i], nparams);
                 i = i + 1;
             }
+            t->count = saved;
         }
         Stmt::MatchStmt(expr, arms, nargs) => {
             emit_x86_match(o, t, expr, arms, nargs, nparams);
@@ -8470,6 +8480,8 @@ void emit_x86_match(Out* o, XLocals* t, Expr* expr,
             out_u64(o, next_lab);
             out_str(o, "\n");
             
+
+            u64 saved = t->count;
             u64 b = 0;
             while (b < arm->nbindings) {
                 byte* bn = arm->bindings[b];
@@ -8496,6 +8508,7 @@ void emit_x86_match(Out* o, XLocals* t, Expr* expr,
                 emit_x86_stmt(o, t, arm->body[s], nparams);
                 s = s + 1;
             }
+            t->count = saved;
             out_str(o, "    jmp .L");
             out_u64(o, end_lab);
             out_str(o, "\n");
@@ -8504,6 +8517,7 @@ void emit_x86_match(Out* o, XLocals* t, Expr* expr,
             out_str(o, ":\n");
         } else {
             
+            u64 saved = t->count;
             u64 b = 0;
             while (b < arm->nbindings) {
                 byte* bn = arm->bindings[b];
@@ -8516,6 +8530,7 @@ void emit_x86_match(Out* o, XLocals* t, Expr* expr,
                 emit_x86_stmt(o, t, arm->body[s], nparams);
                 s = s + 1;
             }
+            t->count = saved;
             out_str(o, "    jmp .L");
             out_u64(o, end_lab);
             out_str(o, "\n");
@@ -8586,6 +8601,9 @@ void emit_x86_func(Out* o, FuncDecl* fd, Program* prog) {
         xloc_add(&locals, fd->params[i].name, fd->params[i].ty);
         i = i + 1;
     }
+    
+
+    u64 cursor_after_params = locals.cursor;
     
 
 
@@ -8694,6 +8712,16 @@ void emit_x86_func(Out* o, FuncDecl* fd, Program* prog) {
     }
 
     
+
+
+
+
+
+
+
+
+    locals.count = locals.nparams;
+    locals.cursor = cursor_after_params;
     i = 0;
     while (i < fd->nbody) {
         emit_x86_stmt(o, &locals, fd->body[i], fd->nparams);

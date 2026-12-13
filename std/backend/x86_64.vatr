@@ -1386,7 +1386,10 @@ void emit_x86_call(ce::Out* o, XLocals* t, byte* name, ast::Expr** args,
 void emit_x86_stmt(ce::Out* o, XLocals* t, ast::Stmt* s, u64 nparams) {
     match (*s) {
         ast::Stmt::VarDecl(name, ty, init) => {
-            u64 off = xloc_find(t, name);
+            /* Declare the local NOW (pass 2), so it enters scope only here and
+             * is removed when its enclosing block exits. Slot offset reproduces
+             * the pass-1 sizing scan. */
+            u64 off = xloc_add(t, name, ty);
             if (init != 0) {
                 if (x_is_struct(&t->tb, ty) != 0) {
                     /* Struct-by-value init: copy the source struct's bytes
@@ -1538,6 +1541,7 @@ void emit_x86_stmt(ce::Out* o, XLocals* t, ast::Stmt* s, u64 nparams) {
             u64 else_lab = x_next_label(o);
             u64 end_lab = x_next_label(o);
             u64 i = 0;
+            u64 saved = t->count;
             emit_x86_expr(o, t, cond, nparams);
             ce::out_str(o, "    test rax, rax\n");
             ce::out_str(o, "    jz .L");
@@ -1548,6 +1552,7 @@ void emit_x86_stmt(ce::Out* o, XLocals* t, ast::Stmt* s, u64 nparams) {
                 emit_x86_stmt(o, t, then_body[i], nparams);
                 i = i + 1;
             }
+            t->count = saved;
             if (else_body != 0) {
                 /* then-branch jumps past the else-branch to the end. */
                 ce::out_str(o, "    jmp .L");
@@ -1561,6 +1566,7 @@ void emit_x86_stmt(ce::Out* o, XLocals* t, ast::Stmt* s, u64 nparams) {
                     emit_x86_stmt(o, t, else_body[i], nparams);
                     i = i + 1;
                 }
+                t->count = saved;
                 ce::out_str(o, ".L");
                 ce::out_u64(o, end_lab);
                 ce::out_str(o, ":\n");
@@ -1588,10 +1594,12 @@ void emit_x86_stmt(ce::Out* o, XLocals* t, ast::Stmt* s, u64 nparams) {
             ce::out_u64(o, end_lab);
             ce::out_str(o, "\n");
             u64 i = 0;
+            u64 saved = t->count;
             while (i < nbody) {
                 emit_x86_stmt(o, t, body[i], nparams);
                 i = i + 1;
             }
+            t->count = saved;
             ce::out_str(o, "    jmp .L");
             ce::out_u64(o, cond_lab);
             ce::out_str(o, "\n");
@@ -1623,13 +1631,15 @@ void emit_x86_stmt(ce::Out* o, XLocals* t, ast::Stmt* s, u64 nparams) {
             ce::out_str(o, "\n");
         }
         ast::Stmt::BlockStmt(body, n) => {
-            /* A bare block (e.g. the BlockStmt a `for` lowers to) just runs its
-             * statements in order. Slots were pre-assigned in pass 1. */
+            /* A bare block is its own scope: locals declared in it are removed
+             * on exit, so a name it shadows becomes visible again outside. */
+            u64 saved = t->count;
             u64 i = 0;
             while (i < n) {
                 emit_x86_stmt(o, t, body[i], nparams);
                 i = i + 1;
             }
+            t->count = saved;
         }
         ast::Stmt::MatchStmt(expr, arms, nargs) => {
             emit_x86_match(o, t, expr, arms, nargs, nparams);
@@ -1691,7 +1701,9 @@ void emit_x86_match(ce::Out* o, XLocals* t, ast::Expr* expr,
             ce::out_str(o, "    jne .L");
             ce::out_u64(o, next_lab);
             ce::out_str(o, "\n");
-            /* bind payloads */
+            /* bind payloads; the payload bindings and arm-body locals are
+             * scoped to this arm (restored after the arm body). */
+            u64 saved = t->count;
             u64 b = 0;
             while (b < arm->nbindings) {
                 byte* bn = arm->bindings[b];
@@ -1718,6 +1730,7 @@ void emit_x86_match(ce::Out* o, XLocals* t, ast::Expr* expr,
                 emit_x86_stmt(o, t, arm->body[s], nparams);
                 s = s + 1;
             }
+            t->count = saved;
             ce::out_str(o, "    jmp .L");
             ce::out_u64(o, end_lab);
             ce::out_str(o, "\n");
@@ -1726,6 +1739,7 @@ void emit_x86_match(ce::Out* o, XLocals* t, ast::Expr* expr,
             ce::out_str(o, ":\n");
         } else {
             /* wildcard `_`: unconditional */
+            u64 saved = t->count;
             u64 b = 0;
             while (b < arm->nbindings) {
                 byte* bn = arm->bindings[b];
@@ -1738,6 +1752,7 @@ void emit_x86_match(ce::Out* o, XLocals* t, ast::Expr* expr,
                 emit_x86_stmt(o, t, arm->body[s], nparams);
                 s = s + 1;
             }
+            t->count = saved;
             ce::out_str(o, "    jmp .L");
             ce::out_u64(o, end_lab);
             ce::out_str(o, "\n");
@@ -1808,6 +1823,9 @@ void emit_x86_func(ce::Out* o, ast::FuncDecl* fd, ast::Program* prog) {
         xloc_add(&locals, fd->params[i].name, fd->params[i].ty);
         i = i + 1;
     }
+    /* Cursor value right after the parameters: the body re-declares locals
+     * from here during pass 2 (see below), reproducing the pass-1 slot layout. */
+    u64 cursor_after_params = locals.cursor;
     /* Pass 1b: assign a stack slot to every local declaration, recursing into
      * nested blocks (if/while/for bodies and BlockStmt), so a var declared in
      * a nested scope (e.g. a for-loop init) still gets a slot. Declaration
@@ -1915,7 +1933,17 @@ void emit_x86_func(ce::Out* o, ast::FuncDecl* fd, ast::Program* prog) {
         i = i + 1;
     }
 
-    /* Pass 2: emit the body against the finished table. */
+    /* Pass 2: emit the body. The pass-1 scan above sized the frame (its final
+     * cursor sets util_base / frame). Reset the binding table back to just the
+     * parameters and RE-DECLARE each local as we emit it, with per-block scope
+     * save/restore (in emit_x86_stmt / emit_x86_match). This makes name
+     * resolution scope-correct: an inner local that shadows a parameter (e.g.
+     * emit_c_stmt's `u64 s` inside a match arm shadowing its `s` parameter) is
+     * visible only inside its own block, never for the whole function. Slot
+     * offsets are reproduced exactly because pass 2 declares the same locals in
+     * the same DFS order (so the frame sized from pass 1 still fits). */
+    locals.count = locals.nparams;
+    locals.cursor = cursor_after_params;
     i = 0;
     while (i < fd->nbody) {
         emit_x86_stmt(o, &locals, fd->body[i], fd->nparams);
