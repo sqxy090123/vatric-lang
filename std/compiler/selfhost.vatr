@@ -1660,6 +1660,16 @@ u8 inl_has_call_stmt(Stmt* s) {
 u8 inl_body_ok(Program* p, FuncDecl* fd) {
     if (fd->nbody < 1) { return 0; }
     if (inl_is_struct_ty(p, fd->ret) != 0) { return 0; }
+    
+
+
+
+
+    u64 rt = 0;
+    while (fd->ret[rt] != 0) {
+        if (fd->ret[rt] == '*') { return 0; }
+        rt = rt + 1;
+    }
     u64 i = 0;
     while (i < fd->nparams) {
         if (inl_is_struct_ty(p, fd->params[i].ty) != 0) { return 0; }
@@ -4902,6 +4912,44 @@ void emit_expr(VecU8* c, Ctx* ctx, Expr* e) {
                 emit_expr(c, ctx, lhs);
                 emit_expr(c, ctx, rhs);
                 emit_u8(c, fop);
+                return;
+            }
+            
+
+
+
+
+
+            if (op == BinOp::OP_AND || op == BinOp::OP_OR) {
+                u8 is_and = 0;
+                if (op == BinOp::OP_AND) { is_and = 1; }
+                emit_expr(c, ctx, lhs);
+                if (is_and != 0) { emit_u8(c, op_jz()); } else { emit_u8(c, op_jnz()); }
+                u64 j1 = c->len;
+                emit_u32(c, 0);
+                emit_expr(c, ctx, rhs);
+                if (is_and != 0) { emit_u8(c, op_jz()); } else { emit_u8(c, op_jnz()); }
+                u64 j2 = c->len;
+                emit_u32(c, 0);
+                if (is_and != 0) {
+                    
+                    emit_u8(c, op_push_u64()); emit_u64(c, 1);
+                    emit_u8(c, op_jmp()); u64 j3 = c->len; emit_u32(c, 0);
+                    u64 lf = c->len;
+                    patch_le32(c, j1, lf); patch_le32(c, j2, lf);
+                    emit_u8(c, op_push_u64()); emit_u64(c, 0);
+                    u64 le = c->len;
+                    patch_le32(c, j3, le);
+                } else {
+                    
+                    emit_u8(c, op_push_u64()); emit_u64(c, 0);
+                    emit_u8(c, op_jmp()); u64 j3 = c->len; emit_u32(c, 0);
+                    u64 lt = c->len;
+                    patch_le32(c, j1, lt); patch_le32(c, j2, lt);
+                    emit_u8(c, op_push_u64()); emit_u64(c, 1);
+                    u64 le = c->len;
+                    patch_le32(c, j3, le);
+                }
                 return;
             }
             emit_expr(c, ctx, lhs);

@@ -1,0 +1,32 @@
+/* shortcircuit.vatr -- verify `&&` / `||` short-circuit on every backend.
+ *
+ * bump() has a side effect (increments *c) and returns v. If `&&` / `||`
+ * short-circuit correctly, the rhs is skipped whenever the lhs already decides:
+ *   - `bump(c,0) != 0 && ...`  : lhs false -> rhs NOT evaluated
+ *   - `bump(c,1) != 0 || ...`  : lhs true  -> rhs NOT evaluated
+ * so *c ends at 2 (two bumps total). If the operators were eager (evaluating
+ * both sides), *c would end at 4. np() returns null; `np() != 0 && np()[0]==5`
+ * must NOT dereference the null pointer.
+ *
+ * Exit = c[0]*10 + r: 30 with correct short-circuit, 50 if eager.
+ */
+extern public void* malloc(u64 n);
+
+i64 bump(i64* c, i64 v) {
+    c[0] = c[0] + 1;
+    return v;
+}
+
+i64* np() {
+    return 0;
+}
+
+i64 main() {
+    i64* c = malloc(8);
+    c[0] = 0;
+    i64 r = 0;
+    if (bump(c, 0) != 0 && bump(c, 1) != 0) { r = 100; }
+    if (bump(c, 1) != 0 || bump(c, 1) != 0) { r = r + 10; }
+    if (np() != 0 && np()[0] == 5) { r = r + 1; }
+    return c[0] * 10 + r;
+}

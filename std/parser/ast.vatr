@@ -1059,6 +1059,16 @@ u8 inl_has_call_stmt(Stmt* s) {
 u8 inl_body_ok(Program* p, FuncDecl* fd) {
     if (fd->nbody < 1) { return 0; }
     if (inl_is_struct_ty(p, fd->ret) != 0) { return 0; }
+    /* Do NOT inline pointer-returning functions: an inlined pointer result used
+     * as an address base (e.g. `p()[0]`) can become an invalid subscript on a
+     * non-pointer expression (e.g. `0[0]` after `p()` folds to the literal 0),
+     * which the C backend cannot emit. Scalar (i64/u32/...) returns are safe
+     * and are what hot helpers like rotr return. */
+    u64 rt = 0;
+    while (fd->ret[rt] != 0) {
+        if (fd->ret[rt] == '*') { return 0; }
+        rt = rt + 1;
+    }
     u64 i = 0;
     while (i < fd->nparams) {
         if (inl_is_struct_ty(p, fd->params[i].ty) != 0) { return 0; }

@@ -87,3 +87,10 @@ add_test(NAME five_paths
     COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_five_paths.sh
     $<TARGET_FILE:vatricc> $<TARGET_FILE:vatrvm>)
 
+# Short-circuit semantics: `&&` / `||` must branch on the lhs and skip the rhs
+# when it cannot change the result, on the native, C and VM backends. Guards the
+# self-hosted VM, which used to compile `a && b` as `a >= b` (eager, wrong).
+add_test(NAME shortcircuit
+    COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_shortcircuit.sh
+    $<TARGET_FILE:vatricc> $<TARGET_FILE:vatrvm>)
+

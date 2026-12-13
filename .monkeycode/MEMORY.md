@@ -564,4 +564,27 @@ future interactions.
     要再压进 <250ms,需要真正的循环变量寄存器分配(把 a..h 跨语句提升到 callee-saved 寄存器),那是 A2 的
     下一步(需活跃性分析)。教训:内联只解决"调用开销",不解决"循环变量在内存"。
 
+[Project Knowledge Summary]
+- Date: 2026-12-13
+- Context: Phase A2 修正 — && / || 短路语义
+- Category: Troubleshooting | Architecture
+- Instructions:
+  - 【三个自举后端的 &&/|| 现状】native(std/backend/x86_64.vatr)=本来就短路(OP_AND/OP_OR 发射
+    jz/jnz 分支,已实测 exit 正确);C(std/cemit)=发 `&&`/`||`,gcc 天然短路;VM(std/codegen)=曾经 BUG:
+    binop_opcode 里没有 OP_AND/OP_OR,落到默认 `return op_ige()`,把 `a && b` 编成 `a >= b`(既 eager 又错)。
+    已修:在 Binary 发射处单独处理 OP_AND/OP_OR,用 op_jz/op_jnz + patch_le32 做真正短路(&& : jz 假分支;
+    || : jnz 真分支;结果 push 1/0),栈保持平衡。
+  - 【C 种子 build/vatricc 是 LLVM 后端,且 &&/|| 是 eager 的】src/backend/vatr_codegen.c 用
+    `LLVMBuildAnd/Or` 对两侧已求值结果做位运算 = 不短路。这是当初 mother_inl 崩溃(内联器里 `fd != 0 && ...`
+    解引用空 fd)的真正来源,不是 std/backend。自举工具链(native/C/VM)本身输出正确;仅"用 build/vatricc
+    直接编原生二进制"时 eager。因 src/ 是引导种子且改 LLVM 控制流(PHI)风险高,暂未改;编译器源码本身一律
+    用嵌套 if 避免依赖短路(见 MEMORY 前述约定)。
+  - 【内联器不能内联"返回指针"的叶函数】否则把指针返回值代入地址上下文会产生非法 C,如 `np()[0]` 中 np() 被
+    内联成字面量 0 → `0[0]`(gcc: subscripted value is neither array nor pointer)。修复:inl_body_ok 里若
+    返回类型串含 '*' 则不内联(rotr 返回 i64,不受影响,基准仍 0 处 call rotr)。
+  - 【回归测试】新增 tests/fixtures/shortcircuit.vatr + tests/test_shortcircuit.sh(CTest `shortcircuit`):
+    用有副作用的 bump() 验证 native/C/VM 三条自举路径都短路(期望 exit 30;eager 会得 50)。全量 CTest 7/7、
+    定点门 INTACT。注:不含 C 种子 VM 路径(种子 VM 不支持 &&/||)。
+
+
 
