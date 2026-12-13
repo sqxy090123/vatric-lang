@@ -570,6 +570,8 @@ struct XLocals {
     u64 sret_tmp;     /* rbp offset of the caller-side sret result buffer */
     u64 bind_base;    /* rbp offset of the match payload-binding slots */
     u64 maxbind;      /* max payload bindings used by any one match arm */
+    u64 cur_bind;     /* bind base of the match currently being emitted */
+    u64 match_depth;  /* current match nesting depth (for per-level bind regions) */
     u64 util_base;    /* 16-aligned rbp offset where utility slots begin */
     XTbl tb;          /* struct-size / field-offset table (program-wide) */
     /* Loop/match nesting stack for break/continue. Each depth records the
@@ -596,7 +598,10 @@ byte* X_ARGREG(u64 i) {
 
 u64 xloc_max_args() { return 6; }   /* reg-passed arg limit (step 3 subset) */
 u64 x_loop_max() { return 64; }     /* loop/match nesting cap */
-
+/* Max match nesting depth: each nesting level gets its OWN payload-binding
+ * region, so a nested match (e.g. cemit's emit_c_expr, which matches *lhs and
+ * *rhs inside the Binary arm) does not clobber the enclosing match's bindings. */
+u64 x_match_depth_max() { return 8; }
 void xloc_init(XLocals* t) {
     t->names = malloc(xloc_cap() * 8);    /* one byte* slot = 8 bytes */
     t->types = malloc(xloc_cap() * 8);
@@ -616,6 +621,8 @@ void xloc_init(XLocals* t) {
     t->util_base = 0;
     t->bind_base = 0;
     t->maxbind = 0;
+    t->cur_bind = 0;
+    t->match_depth = 0;
     t->brk_lab = malloc(x_loop_max() * 8);
     t->cont_lab = malloc(x_loop_max() * 8);
     t->loop_depth = 0;
@@ -1668,6 +1675,11 @@ void emit_x86_match(ce::Out* o, XLocals* t, ast::Expr* expr,
     byte* menam = x_type_of(t, expr);
     u8 is_pe = x_is_payload_enum(&t->tb, menam);
     u64 end_lab = x_next_label(o);
+    /* Each nesting level uses its own payload-binding region (bind_base +
+     * depth*maxbind*8) so a nested match never clobbers the enclosing match's
+     * bindings (e.g. cemit's emit_c_expr matches *lhs then *rhs in one arm). */
+    u64 saved_bind = t->cur_bind;
+    u64 saved_mdepth = t->match_depth;
 
     /* Evaluate the scrutinee once into match_tmp. */
     emit_x86_expr(o, t, expr, nparams);
@@ -1679,6 +1691,8 @@ void emit_x86_match(ce::Out* o, XLocals* t, ast::Expr* expr,
     t->brk_lab[t->loop_depth] = end_lab;
     t->cont_lab[t->loop_depth] = end_lab;
     t->loop_depth = t->loop_depth + 1;
+    t->cur_bind = t->bind_base + t->match_depth * (t->maxbind * 8);
+    t->match_depth = t->match_depth + 1;
 
     u64 ai = 0;
     while (ai < nargs) {
@@ -1715,7 +1729,7 @@ void emit_x86_match(ce::Out* o, XLocals* t, ast::Expr* expr,
                 ce::out_u64(o, 8 + b * 8);
                 ce::out_str(o, "\n");
                 emit_x86_load_at(o, "i64");
-                u64 boff = t->bind_base + b * 8;
+                u64 boff = t->cur_bind + b * 8;
                 ce::out_str(o, "    mov [rbp - ");
                 ce::out_u64(o, boff);
                 ce::out_str(o, "], rax\n");
@@ -1744,7 +1758,7 @@ void emit_x86_match(ce::Out* o, XLocals* t, ast::Expr* expr,
             while (b < arm->nbindings) {
                 byte* bn = arm->bindings[b];
                 if (lx::streq(bn, "_") != 0) { b = b + 1; continue; }
-                xloc_bind(t, bn, "i64", t->bind_base + b * 8);
+                xloc_bind(t, bn, "i64", t->cur_bind + b * 8);
                 b = b + 1;
             }
             u64 s = 0;
@@ -1762,6 +1776,8 @@ void emit_x86_match(ce::Out* o, XLocals* t, ast::Expr* expr,
     ce::out_str(o, ".L");
     ce::out_u64(o, end_lab);
     ce::out_str(o, ":\n");
+    t->cur_bind = saved_bind;
+    t->match_depth = saved_mdepth;
     t->loop_depth = t->loop_depth - 1;
 }
 
@@ -1870,7 +1886,7 @@ void emit_x86_func(ce::Out* o, ast::FuncDecl* fd, ast::Program* prog) {
      * [O-63, O] (it is written upward toward rbp), so O must exceed sret_slot
      * by >= the buffer size or a nested sret call's result would overwrite the
      * saved pointer. */
-    locals.sret_slot = ub + 80 + locals.maxbind * 8;
+    locals.sret_slot = ub + 80 + locals.maxbind * 8 * x_match_depth_max();
     /* Size the caller-side sret result buffer to the largest struct actually
      * RETURNED by value (structs like Ctx/XTbl/XLocals are only ever passed by
      * pointer, so they must not inflate every frame). Default 64 covers the

@@ -7348,6 +7348,8 @@ struct XLocals {
     u64 sret_tmp;     
     u64 bind_base;    
     u64 maxbind;      
+    u64 cur_bind;     
+    u64 match_depth;  
     u64 util_base;    
     XTbl tb;          
     
@@ -7375,6 +7377,9 @@ byte* X_ARGREG(u64 i) {
 u64 xloc_max_args() { return 6; }   
 u64 x_loop_max() { return 64; }     
 
+
+
+u64 x_match_depth_max() { return 8; }
 void xloc_init(XLocals* t) {
     t->names = malloc(xloc_cap() * 8);    
     t->types = malloc(xloc_cap() * 8);
@@ -7394,6 +7399,8 @@ void xloc_init(XLocals* t) {
     t->util_base = 0;
     t->bind_base = 0;
     t->maxbind = 0;
+    t->cur_bind = 0;
+    t->match_depth = 0;
     t->brk_lab = malloc(x_loop_max() * 8);
     t->cont_lab = malloc(x_loop_max() * 8);
     t->loop_depth = 0;
@@ -8446,6 +8453,11 @@ void emit_x86_match(Out* o, XLocals* t, Expr* expr,
     byte* menam = x_type_of(t, expr);
     u8 is_pe = x_is_payload_enum(&t->tb, menam);
     u64 end_lab = x_next_label(o);
+    
+
+
+    u64 saved_bind = t->cur_bind;
+    u64 saved_mdepth = t->match_depth;
 
     
     emit_x86_expr(o, t, expr, nparams);
@@ -8457,6 +8469,8 @@ void emit_x86_match(Out* o, XLocals* t, Expr* expr,
     t->brk_lab[t->loop_depth] = end_lab;
     t->cont_lab[t->loop_depth] = end_lab;
     t->loop_depth = t->loop_depth + 1;
+    t->cur_bind = t->bind_base + t->match_depth * (t->maxbind * 8);
+    t->match_depth = t->match_depth + 1;
 
     u64 ai = 0;
     while (ai < nargs) {
@@ -8493,7 +8507,7 @@ void emit_x86_match(Out* o, XLocals* t, Expr* expr,
                 out_u64(o, 8 + b * 8);
                 out_str(o, "\n");
                 emit_x86_load_at(o, "i64");
-                u64 boff = t->bind_base + b * 8;
+                u64 boff = t->cur_bind + b * 8;
                 out_str(o, "    mov [rbp - ");
                 out_u64(o, boff);
                 out_str(o, "], rax\n");
@@ -8522,7 +8536,7 @@ void emit_x86_match(Out* o, XLocals* t, Expr* expr,
             while (b < arm->nbindings) {
                 byte* bn = arm->bindings[b];
                 if (streq(bn, "_") != 0) { b = b + 1; continue; }
-                xloc_bind(t, bn, "i64", t->bind_base + b * 8);
+                xloc_bind(t, bn, "i64", t->cur_bind + b * 8);
                 b = b + 1;
             }
             u64 s = 0;
@@ -8540,6 +8554,8 @@ void emit_x86_match(Out* o, XLocals* t, Expr* expr,
     out_str(o, ".L");
     out_u64(o, end_lab);
     out_str(o, ":\n");
+    t->cur_bind = saved_bind;
+    t->match_depth = saved_mdepth;
     t->loop_depth = t->loop_depth - 1;
 }
 
@@ -8648,7 +8664,7 @@ void emit_x86_func(Out* o, FuncDecl* fd, Program* prog) {
 
 
 
-    locals.sret_slot = ub + 80 + locals.maxbind * 8;
+    locals.sret_slot = ub + 80 + locals.maxbind * 8 * x_match_depth_max();
     
 
 
