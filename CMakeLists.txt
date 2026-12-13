@@ -113,3 +113,10 @@ add_test(NAME globals
     COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_globals.sh
     $<TARGET_FILE:vatricc> $<TARGET_FILE:vatrvm>)
 
+# Memory-hard kernel (Scrypt ROMix-style): a 1 MB global scratchpad hammered by
+# 10000 dependent random read-modify-write passes. All three backends must agree
+# on the checksum (exit 96); the native wall-clock time is printed.
+add_test(NAME memory_hard
+    COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_memory_hard.sh
+    $<TARGET_FILE:vatricc> $<TARGET_FILE:vatrvm>)
+

@@ -1,0 +1,50 @@
+/* memory_hard.vatr -- Scrypt ROMix-style memory-hard kernel.
+ *
+ * A 1 MB global scratchpad ([i64; 131072] = 131072 * 8 bytes) is filled with a
+ * seed-derived pseudo-random stream, then hammered by 10000 DEPENDENT random
+ * read-modify-write passes: each step derives an index from the running state
+ * (mod 131072), reads that word, mixes it in, and writes it back. This is the
+ * memory-bandwidth-bound access pattern at the heart of Scrypt / RandomX --
+ * the bottleneck is random global-memory traffic, not raw ALU throughput.
+ *
+ * Backend-independent: `mix` masks to 32 bits after every step so all values
+ * stay non-negative (so `>>` and `%` agree on native x86, C and the VM). main
+ * returns the checksum of the last 8 words & 0xFF (the process exit code).
+ */
+
+[i64; 131072] Scratchpad;
+
+i64 mix(i64 x) {
+    x = x & 0xFFFFFFFF;
+    x = (x ^ (x >> 13)) & 0xFFFFFFFF;
+    x = (x ^ (x << 7)) & 0xFFFFFFFF;
+    x = (x ^ (x >> 17)) & 0xFFFFFFFF;
+    return x;
+}
+
+i64 main() {
+    i64 n = 131072;
+
+    /* ---- init: fill the 1 MB scratchpad from a seed ---- */
+    i64 h = 0x1234567;
+    for (i64 i = 0; i < n; i = i + 1) {
+        h = mix(h + i);
+        Scratchpad[i] = h;
+    }
+
+    /* ---- 10000 dependent random read-modify-write passes ---- */
+    i64 state = Scratchpad[0] ^ Scratchpad[n - 1];
+    for (i64 j = 0; j < 10000; j = j + 1) {
+        i64 idx = mix(state) % n;
+        i64 v = Scratchpad[idx];
+        state = mix(state ^ v);
+        Scratchpad[idx] = state;
+    }
+
+    /* ---- checksum of the last 8 words ---- */
+    i64 sum = 0;
+    for (i64 k = n - 8; k < n; k = k + 1) {
+        sum = sum ^ Scratchpad[k];
+    }
+    return sum & 0xFF;
+}

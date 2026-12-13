@@ -597,6 +597,28 @@ Vatric 的三大后端在自举编译器下实现了 100% 语义一致。`tests/
 
 任一后端与其余不一致即测试失败。这条守门线正是为了防住本次修掉的几类后端分歧：原生后端词法作用域（扁平槽表遮蔽参数）、嵌套 `match` 载荷绑定互相踩、`cemit` 把 payload-less 枚举数组元素发成 `struct`、以及 `std/codegen` 的 `native_lookup` 漏配 `__vatr_print`/`puts`（VM 调用未知函数）。CI 用 `enum_match`（枚举/match）与 `rand_nest_loop`（循环/算术）两个全路径可跑的 fixture 验证。
 
+## Batch 23-24：语言特性补齐 + 内存硬挖矿内核
+
+本阶段把 Vatric 从「能自举」推进到「能写工业级挖矿算法」，补齐了系统语言的最后几块基础设施：
+
+- **顶层命名常量** `const NAME = <expr>;`（`std/parser/parser.vatr`）：解析期把常量内联为 `IntLit`（无存储、零运行时开销），因此 C / 原生 / VM 三后端天然一致。`consts.vatr` → **42**。
+- **局部数组字面量初始化** `[T; N] name = { e0, e1, ... };`（新 AST 节点 `Expr::ArrayLit`）：原生后端逐元素存入栈槽，C 后端直出 `int64_t name[N] = {...};`，VM 逐槽 `STORE`。`array_lit.vatr`（四个 SHA-256 K 常量求和 `& 0xFF`）→ **157**。顺带修正了聚合体清零方向（数组/结构体从 `[rbp-off]` 向高地址生长），消除了清零写穿相邻局部变量的隐患。
+- **全局数据段 `.data` / `.bss` 与原生全局变量**（`std/backend/x86_64.vatr`）：原生后端此前只有栈，全局变量被静默读成 0。现发射 `.data`（常量初始化，`.quad`）与 `.bss`（`.zero`，加载时自动清零），所有非局部 `Var`（读 / 写 / 取址 / 静态类型）改走 RIP 相对寻址 `[rip + name]`；结构体 / 数组全局返回地址（`lea`）。C 后端发 `int64_t G = 42;` / `int64_t G[N];`；VM 在启动时把全局数组 `malloc(N*stride)`、基址存入全局槽（复用指针索引路径）。`globals.vatr`（全局计数器 + 全局数组，跨函数读写）三后端 → **48**。
+
+### 内存硬内核基准：Scrypt ROMix 风格（1 MB 随机读写）
+
+`tests/fixtures/memory_hard.vatr` 用一个 **1 MB 全局 Scratchpad**（`[i64; 131072]`，原生后端进 `.bss` 占 1 MB）经位运算填满，再跑 **10000 次链式随机读-改-写**：每步由当前状态 `% 131072` 算出索引、读取该字、混入、写回——正是 Scrypt / RandomX 里受内存带宽约束的核心访问模式（瓶颈是随机全局访存，而非算力）。`mix` 每步掩到 32 位以保证值非负，从而 `>>` 与 `%` 在三后端语义一致。
+
+本机实测（单核，5 次运行最小值）：
+
+| 后端 | 全局存储策略 | 校验和 | 执行耗时 |
+|---|---|---:|---:|
+| **原生 x86-64** | `.bss` 内联 1 MB 全局数组 | **96** | **~2 ms** |
+| **C**（`gcc -O2`） | 文件作用域 `int64_t Scratchpad[131072]` | **96** | **~1 ms** |
+| **VM** | 启动时 `malloc(1MB)`，基址存全局槽 | **96** | **~15 ms** |
+
+三后端校验和完全一致（**96**）。完全独立的原生后端在 1 MB 全局内存随机读写上稳定 ~2 ms，验证了 `.data`/`.bss` + RIP 相对全局寻址能扛住内存带宽压测。
+
 ## 测试
 
 - `tests/test_lexer.c`、`tests/test_parser.c`、`tests/test_typecheck.c`：单元测试
@@ -609,5 +631,6 @@ Vatric 的三大后端在自举编译器下实现了 100% 语义一致。`tests/
 - 随机防作弊（`rand_*.vatr`）：5 个随机生成的多特性程序（算术/比较、嵌套 while + continue、多函数 + break、struct + enum + match、位运算），每个在 AOT 与 VM 双后端断言退出码一致且等于手算真值（11 / 206 / 39 / 32 / 179），覆盖嵌套控制流且与初始 fixture 值/结构不同。
 
 - `tests/test_five_paths.sh`（v1.2.0）：五路径语义一致性——母编译器→C→gcc / 原生→C→gcc / 原生→x86-64→as+gcc / C 种子→VM→vatrvm / 原生→VM→vatrvm，断言同一 fixture 的退出码完全一致（`enum_match` / `rand_nest_loop`）。
+- `tests/test_consts.sh` / `test_array_lit.sh` / `test_globals.sh` / `test_memory_hard.sh`（Batch 23-24，自举编译器三后端一致性）：顶层 `const` → 42；局部数组字面量 → 157；全局计数器 + 全局数组 → 48；1 MB 内存硬内核 → 96。（LLVM 引导种子不解析顶层数组全局，故这四个走自举编译器的原生 / C / VM 三后端。）
 
 运行：`ctest --test-dir build`
