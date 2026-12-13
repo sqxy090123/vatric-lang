@@ -586,5 +586,12 @@ future interactions.
     用有副作用的 bump() 验证 native/C/VM 三条自举路径都短路(期望 exit 30;eager 会得 50)。全量 CTest 7/7、
     定点门 INTACT。注:不含 C 种子 VM 路径(种子 VM 不支持 &&/||)。
 
+[Todo — Future]
+- 原生 Windows 支持:当前原生后端强绑定 Linux(SysV ABI、ELF、Linux syscall,如 __vatr_print 的 write 系统调用)。
+  未来要支持 Windows,需实现 Windows x64 ABI(整数参数用 rcx/rdx/r8/r9,而非 rdi/rsi/rdx/rcx/r8/r9;还有
+  shadow space、不同的 callee-saved 集合),以及 PE/COFF 目标文件输出;或者更省事的路线——通过 C 后端(cemit)
+  借道 MSVC 或 MinGW 编译成 Windows 可执行文件(CEmit 发的是标准 C,C 天然跨平台)。VM 后端天然跨平台。
+
+
 
 
