@@ -508,5 +508,7 @@ future interactions.
     现在都能把 enum_firstclass 编成 C 并跑出 23。
   - 【结论/验证】两个崩溃 bug 同源(scoping + 嵌套 match 绑定),修复后:vatricc_native 编译完整 selfhost.vatr 生成
     C(rc0)→ gcc 编译通过 → 产出的编译器可继续编程序(原「原生误编译 cemit」崩溃端到端消失);三大后端 fixture 全绿
-    (C 经母/原生、x86、VM);定点自举 INTACT。仍未完全绿:自举编译器 std/codegen 的 VM 路径 enum_match 得 2(应为
-    159)—— std/codegen 的枚举 match 正确性问题(与崩溃无关,官方 C 种子 VM 的 enum_match 仍是 159),待查。
+    (C 经母/原生、x86、VM);定点自举 INTACT。自举编译器 std/codegen 的 VM 路径 enum_match 一度得 2:真因是
+    native_lookup 只映射了 malloc/free,漏了 __vatr_print(id 0)/puts(id 1),于是 `__vatr_print("...")` 落到普通
+    CALL、func_lookup 返回 -1 → VM 报 "call to unknown function 0xFFFFFFFF"。补齐 native_lookup 后自举 VM 路径
+    enum_match=159,与官方 C 种子 VM 一致。教训:内建 native 名册要在 C 种子 codegen 与 std/codegen 两处同步。

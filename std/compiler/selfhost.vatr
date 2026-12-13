@@ -3751,6 +3751,12 @@ u8 u32_op_needs_mask(u8 bop) {
 
 
 u64 native_lookup(byte* name) {
+    
+
+
+
+    if (streq(name, "__vatr_print") != 0) { return 0; } 
+    if (streq(name, "puts") != 0) { return 1; }          
     if (streq(name, "malloc") != 0) { return 2; }   
     if (streq(name, "free") != 0) { return 3; }     
     return 0xFFFF;

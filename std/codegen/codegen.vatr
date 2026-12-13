@@ -917,6 +917,12 @@ u8 u32_op_needs_mask(u8 bop) {
 /* Map a builtin/native function name to its VM native id, or 0xFFFF if the
  * name is not a registered native (then it is a normal Vatric function call). */
 u64 native_lookup(byte* name) {
+    /* Registered C natives (ids shared with vatr_bc.h / vatrvm.c). Missing
+     * __vatr_print/puts here made those builtins fall through to a normal
+     * Vatric CALL, whose func_lookup returns the "not found" sentinel and the
+     * VM then aborts with "call to unknown function 0xFFFFFFFF". */
+    if (lx::streq(name, "__vatr_print") != 0) { return 0; } /* VATR_NATIVE_PRINT */
+    if (lx::streq(name, "puts") != 0) { return 1; }          /* VATR_NATIVE_PUTS */
     if (lx::streq(name, "malloc") != 0) { return 2; }   /* VATR_NATIVE_MALLOC */
     if (lx::streq(name, "free") != 0) { return 3; }     /* VATR_NATIVE_FREE */
     return 0xFFFF;
