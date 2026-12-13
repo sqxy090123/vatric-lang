@@ -1,0 +1,19 @@
+/* consts.vatr -- top-level named constants (`const NAME = <expr>;`).
+ *
+ * Exercises consts as a loop bound (A) and in a value expression (B). The loop
+ * variable x is also a promotion candidate, so this covers const + innermost-
+ * loop register promotion together.
+ *
+ * main returns 42: x counts to A (30), then + B (12).
+ */
+
+const A = 30;
+const B = 12;
+
+i64 main() {
+    i64 x = 0;
+    while (x < A) {
+        x = x + 1;
+    }
+    return x + B;
+}

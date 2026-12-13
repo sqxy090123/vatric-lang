@@ -36,17 +36,26 @@ struct Parser {
     i64 depth;       /* expression-nesting depth; bounds recursive-descent so a
                       * deeply-nested input (e.g. (((...)))) cannot exhaust the
                       * host stack and crash the compiler. */
+    byte** cnames;   /* const table: declared names (inlined at parse time) */
+    i64* cvals;      /* const table: integer values */
+    u64 nc;          /* number of consts recorded */
+    u64 ccap;
 }
 
 Parser* parser_new(mem::Arena* a, lx::VecToken* toks) {
-    /* Parser now carries a `depth` field: 9 words = 72 bytes. */
-    Parser* p = mem::arena_alloc(a, 72);
+    /* Parser carries `depth` plus the const table: 13 words = 104 bytes. */
+    Parser* p = mem::arena_alloc(a, 104);
     p->toks = toks;
     p->pos = 0;
     p->a = a;
     p->failed = 0;
     p->had_error = 0;
     p->depth = 0;
+    u64 ccap0 = 256;
+    p->cnames = mem::arena_alloc(a, ccap0 * 8);
+    p->cvals = mem::arena_alloc(a, ccap0 * 8);
+    p->nc = 0;
+    p->ccap = ccap0;
     p->err = "";
     p->err_line = 0;
     p->err_found = "";
@@ -373,7 +382,9 @@ ast::Expr* parse_primary(Parser* p) {
                     e = ast::new_path(p->a, segs, nsegs, args, nargs);
                 } else {
                     if (p_check(p, lx::TokenKind::LPAREN) == 0) {
-                        e = ast::new_var(p->a, t.value);
+                        u64 ci = p_const_lookup(p, t.value);
+                        if (ci != p->nc) { e = ast::new_int_lit(p->a, p->cvals[ci]); }
+                        else { e = ast::new_var(p->a, t.value); }
                     } else {
                         p_advance(p); /* '(' */
                         ast::Expr** args = ast::new_expr_array(p->a, call_arg_cap());
@@ -1472,6 +1483,52 @@ ast::GlobalVar* parse_global_var(Parser* p) {
     return ast::new_global_var(p->a, name.value, tyname, init);
 }
 
+/* `const NAME = <int-literal>;` -- a top-level named integer constant. The
+ * value is recorded in the parser's const table and every reference is inlined
+ * to an IntLit at parse time, so a const needs NO storage and behaves
+ * identically on every backend (native included). `const MAX = 1024;` is usable
+ * anywhere a name is: loop bounds, array sizes, the mining K/S tables. Consts
+ * must be declared before use (top-down, like globals). */
+u64 p_const_lookup(Parser* p, byte* name) {
+    u64 i = 0;
+    while (i < p->nc) {
+        if (lx::streq(p->cnames[i], name) != 0) { return i; }
+        i = i + 1;
+    }
+    return p->nc;
+}
+
+i64 parse_const(Parser* p) {
+    if (p->failed != 0) { return 0; }
+    lx::Token t = p_peek(p);
+    if (p_kw(p, "const") == 0) {
+        p_error(p, "expected 'const'", t);
+        return 0;
+    }
+    p_advance(p); /* 'const' */
+    lx::Token name = p_expect(p, lx::TokenKind::IDENT, "expected const name");
+    p_expect(p, lx::TokenKind::EQUAL, "expected '=' after const name");
+    ast::Expr* init = parse_expr(p);
+    p_expect(p, lx::TokenKind::SEMI, "expected ';' after const");
+    if (p->failed != 0) { return 0; }
+    i64 v = 0;
+    u8 ok = 0;
+    match (*init) {
+        ast::Expr::IntLit(x) => { v = x; ok = 1; }
+        _ => { }
+    }
+    if (ok == 0) {
+        p_error(p, "const value must be an integer literal", name);
+        return 0;
+    }
+    if (p->nc < p->ccap) {
+        p->cnames[p->nc] = name.value;
+        p->cvals[p->nc] = v;
+        p->nc = p->nc + 1;
+    }
+    return 1;
+}
+
 ast::Program* parse_program(Parser* p) {
     /* A function or struct needs at least 3 tokens, so the token count is a
      * safe upper bound on the number of declarations; size the arrays from it
@@ -1493,6 +1550,9 @@ ast::Program* parse_program(Parser* p) {
          * `had_error` is deliberately NOT cleared -- it is sticky, so any
          * recovered error still fails the whole compile (main.vatr checks it). */
         p->failed = 0;
+        if (p_kw(p, "const") != 0) {
+            if (parse_const(p) != 0) { continue; }
+        }
         if (p_kw(p, "struct") != 0) {
             ast::StructDef* sd = parse_struct(p);
             if (sd != 0) {

@@ -94,3 +94,10 @@ add_test(NAME shortcircuit
     COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_shortcircuit.sh
     $<TARGET_FILE:vatricc> $<TARGET_FILE:vatrvm>)
 
+# Top-level named constants (`const NAME = <expr>;`) on the self-hosted
+# compiler: the value is inlined to an IntLit, so consts.vatr must exit 42 on
+# the native, C and VM backends. (The LLVM seed only supports local `const`.)
+add_test(NAME consts
+    COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_consts.sh
+    $<TARGET_FILE:vatricc> $<TARGET_FILE:vatrvm>)
+
