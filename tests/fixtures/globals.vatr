@@ -1,0 +1,31 @@
+/* globals.vatr -- native global data segment (.data / .bss).
+ *
+ * A global scalar counter (initialized, .data) and a global array (zero-
+ * initialized, .bss). add_one() mutates both across calls; read_sum() reads
+ * them back in a different function. main returns 48:
+ *   call 1: counter=11, garr[0]=11, garr[1]=22
+ *   call 2: counter=12, garr[0]=12, garr[1]=24
+ *   return counter + (garr[0] + garr[1]) = 12 + 36 = 48
+ */
+
+i64 counter = 10;
+[i64; 4] garr;
+
+i64 add_one() {
+    counter = counter + 1;
+    garr[0] = counter;
+    garr[1] = counter * 2;
+    return counter;
+}
+
+i64 read_sum() {
+    return garr[0] + garr[1];
+}
+
+i64 main() {
+    add_one();
+    add_one();
+    i64 c = counter;
+    i64 s = read_sum();
+    return c + s;
+}

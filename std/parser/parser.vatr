@@ -873,7 +873,9 @@ ast::Expr* parse_array_literal(Parser* p) {
     return ast::new_array_lit(p->a, elems, n);
 }
 
-ast::Stmt* parse_array_decl(Parser* p) {
+/* Parse `[elem[ *]; size]` and return the encoded type string "[elem; size]"
+ * (or 0 on error). Shared by local and global array declarations. */
+byte* parse_array_type(Parser* p) {
     p_advance(p); /* '[' */
     byte* elem = p_typename(p);
     if (p->failed != 0) { return 0; }
@@ -881,19 +883,10 @@ ast::Stmt* parse_array_decl(Parser* p) {
     if (p_check(p, lx::TokenKind::STAR) != 0) { p_advance(p); elem_ptr = 1; }
     p_expect(p, lx::TokenKind::SEMI, "expected ';' between array element type and size");
     if (p->failed != 0) { return 0; }
+    lx::Token size_tok = p_peek(p);
     ast::Expr* size = parse_expr(p);
     if (p->failed != 0 || size == 0) { return 0; }
     p_expect(p, lx::TokenKind::RBRACKET, "expected ']' after array size");
-    if (p->failed != 0) { return 0; }
-    lx::Token name = p_expect(p, lx::TokenKind::IDENT, "expected variable name after array type");
-    if (p->failed != 0) { return 0; }
-    ast::Expr* init = 0;
-    if (p_check(p, lx::TokenKind::EQUAL) != 0) {
-        p_advance(p); /* '=' */
-        init = parse_array_literal(p);
-        if (p->failed != 0) { return 0; }
-    }
-    p_expect(p, lx::TokenKind::SEMI, "expected ';' after array declaration");
     if (p->failed != 0) { return 0; }
     i64 nsize = 0;
     u8 size_ok = 0;
@@ -902,13 +895,12 @@ ast::Stmt* parse_array_decl(Parser* p) {
         _ => { }
     }
     if (size_ok == 0) {
-        p_error(p, "array size must be an integer literal", name);
+        p_error(p, "array size must be an integer literal", size_tok);
         return 0;
     }
     /* Build the encoded type string "[elem; size]". */
     u64 elen = 0;
     while (elem[elen] != 0) { elen = elen + 1; }
-    /* Count digits in nsize so the buffer is sized for the full number. */
     u64 sdigits = 1;
     i64 tmp = nsize;
     while (tmp >= 10) { sdigits = sdigits + 1; tmp = tmp / 10; }
@@ -922,10 +914,6 @@ ast::Stmt* parse_array_decl(Parser* p) {
     if (elem_ptr != 0) { tystr[k] = '*'; k = k + 1; }
     tystr[k] = ';'; k = k + 1;
     tystr[k] = ' '; k = k + 1;
-    /* Write every digit of nsize, most-significant first. p10 walks the place
-     * values (10^(sdigits-1) down to 1). Each digit is extracted with the
-     * identity digit = (n/p10) - (n/(p10*10))*10, which uses only /, *, and -
-     * because Vatric has no modulo operator (% is not a recognized token). */
     i64 p10 = 1;
     u64 rem = sdigits - 1;
     while (rem > 0) { p10 = p10 * 10; rem = rem - 1; }
@@ -940,7 +928,38 @@ ast::Stmt* parse_array_decl(Parser* p) {
     }
     tystr[k] = ']'; k = k + 1;
     tystr[k] = 0;
+    return tystr;
+}
+
+/* Optional `= { ... }` initialiser after an array declaration name. */
+ast::Expr* parse_opt_array_init(Parser* p) {
+    if (p_check(p, lx::TokenKind::EQUAL) == 0) { return 0; }
+    p_advance(p); /* '=' */
+    return parse_array_literal(p);
+}
+
+ast::Stmt* parse_array_decl(Parser* p) {
+    byte* tystr = parse_array_type(p);
+    if (tystr == 0) { return 0; }
+    lx::Token name = p_expect(p, lx::TokenKind::IDENT, "expected variable name after array type");
+    if (p->failed != 0) { return 0; }
+    ast::Expr* init = parse_opt_array_init(p);
+    if (p->failed != 0) { return 0; }
+    p_expect(p, lx::TokenKind::SEMI, "expected ';' after array declaration");
+    if (p->failed != 0) { return 0; }
     return ast::new_var_decl(p->a, name.value, tystr, init);
+}
+
+ast::GlobalVar* parse_array_global(Parser* p) {
+    byte* tystr = parse_array_type(p);
+    if (tystr == 0) { return 0; }
+    lx::Token name = p_expect(p, lx::TokenKind::IDENT, "expected global name after array type");
+    if (p->failed != 0) { return 0; }
+    ast::Expr* init = parse_opt_array_init(p);
+    if (p->failed != 0) { return 0; }
+    p_expect(p, lx::TokenKind::SEMI, "expected ';' after global array declaration");
+    if (p->failed != 0) { return 0; }
+    return ast::new_global_var(p->a, name.value, tystr, init);
 }
 
 /* Token at a lookahead offset from the cursor (an EOF token if past the end).
@@ -1584,6 +1603,14 @@ ast::Program* parse_program(Parser* p) {
         p->failed = 0;
         if (p_kw(p, "const") != 0) {
             if (parse_const(p) != 0) { continue; }
+        }
+        if (p_check(p, lx::TokenKind::LBRACKET) != 0) {
+            ast::GlobalVar* gv = parse_array_global(p);
+            if (gv != 0) {
+                globals[ng] = gv;
+                ng = ng + 1;
+                continue;
+            }
         }
         if (p_kw(p, "struct") != 0) {
             ast::StructDef* sd = parse_struct(p);

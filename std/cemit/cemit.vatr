@@ -1116,16 +1116,22 @@ void emit_c_program(Out* o, ast::Program* prog) {
     u64 gvi = 0;
     while (gvi < prog->nglobals) {
         ast::GlobalVar* gv = prog->globals[gvi];
-        out_ctype(&cx, o, gv->ty);
-        out_str(o, " ");
-        out_str(o, gv->name);
-        if (gv->init != 0) {
-            out_str(o, " = ");
-            emit_c_expr(&cx, o, gv->init);
+        if (gv->ty[0] == '[') {
+            /* Array global: `int64_t G[N];` (C zero-inits at file scope) or
+             * `int64_t G[N] = { ... };`. Uses the array declarator emitter. */
+            emit_array_vardecl(&cx, o, gv->name, gv->ty, gv->init);
         } else {
-            out_str(o, " = 0");
+            out_ctype(&cx, o, gv->ty);
+            out_str(o, " ");
+            out_str(o, gv->name);
+            if (gv->init != 0) {
+                out_str(o, " = ");
+                emit_c_expr(&cx, o, gv->init);
+            } else {
+                out_str(o, " = 0");
+            }
+            out_str(o, ";\n");
         }
-        out_str(o, ";\n");
         gvi = gvi + 1;
     }
     if (prog->nglobals > 0) { out_str(o, "\n"); }

@@ -107,3 +107,9 @@ add_test(NAME array_lit
     COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_array_lit.sh
     $<TARGET_FILE:vatricc> $<TARGET_FILE:vatrvm>)
 
+# Global variables (.data / .bss): a global counter + global array mutated in
+# one function, read in another, must agree on native, C and VM (exit 48).
+add_test(NAME globals
+    COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_globals.sh
+    $<TARGET_FILE:vatricc> $<TARGET_FILE:vatrvm>)
+

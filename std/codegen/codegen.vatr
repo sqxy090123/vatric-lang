@@ -2781,10 +2781,27 @@ i32 compile_program(ast::Program* prog, VecU8* code, VecFunc* funcs, byte** err_
         if (lx::streq(fd->name, "main") != 0) {
             u64 gi = 0;
             while (gi < ctx.nglobals) {
-                ast::Expr* ginit = ctx.ginits[gi];
-                if (ginit != 0) {
-                    emit_expr(code, &ctx, ginit);
+                byte* gty = ctx.gtypes[gi];
+                if (gty[0] == '[') {
+                    /* Inline global array: heap-allocate N*stride bytes at
+                     * startup and store the base pointer in the global slot, so
+                     * element access reuses the ordinary pointer path (GLOAD ->
+                     * base address, + i*stride, DEREF). */
+                    u64 gsz = size_of_type(&ctx, gty);
+                    emit_u8(code, op_push_i64());
+                    emit_u64(code, gsz);
+                    emit_u8(code, op_call_native());
+                    emit_u8(code, low8(2));   /* VATR_NATIVE_MALLOC */
+                    emit_u8(code, 0);
+                    emit_u8(code, 1);         /* one argument */
+                    emit_u8(code, bc_type_i64());
                     emit_gstore(code, gi);
+                } else {
+                    ast::Expr* ginit = ctx.ginits[gi];
+                    if (ginit != 0) {
+                        emit_expr(code, &ctx, ginit);
+                        emit_gstore(code, gi);
+                    }
                 }
                 gi = gi + 1;
             }

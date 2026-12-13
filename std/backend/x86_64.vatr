@@ -135,6 +135,12 @@ struct XTbl {
     byte** fnrets;
     u64 nfn;
     u64 fn_cap;
+    /* Global variables (program-wide): name -> declared type. Native stores
+     * globals in .data/.bss and addresses them RIP-relative, not via rbp. */
+    byte** gnames;
+    byte** gtypes;
+    u64 nglobals;
+    u64 g_cap;
 }
 
 u64 xtbl_scap() { return 64; }
@@ -168,6 +174,35 @@ void xtbl_init(XTbl* tb) {
     tb->fnrets = malloc(xtbl_fcap() * 8);
     tb->nfn = 0;
     tb->fn_cap = xtbl_fcap();
+    tb->gnames = malloc(xtbl_fcap() * 8);
+    tb->gtypes = malloc(xtbl_fcap() * 8);
+    tb->nglobals = 0;
+    tb->g_cap = xtbl_fcap();
+}
+
+/* Record a global variable's name and declared type (program-wide). */
+void xtbl_global(XTbl* tb, byte* name, byte* ty) {
+    tb->gnames[tb->nglobals] = name;
+    tb->gtypes[tb->nglobals] = ty;
+    tb->nglobals = tb->nglobals + 1;
+}
+/* Index of a global by name; tb->nglobals (sentinel) if absent. */
+u64 x_global_idx(XTbl* tb, byte* name) {
+    u64 i = 0;
+    while (i < tb->nglobals) {
+        if (lx::streq(tb->gnames[i], name) != 0) { return i; }
+        i = i + 1;
+    }
+    return tb->nglobals;
+}
+u8 x_is_global(XTbl* tb, byte* name) {
+    if (x_global_idx(tb, name) != tb->nglobals) { return 1; }
+    return 0;
+}
+byte* x_global_type(XTbl* tb, byte* name) {
+    u64 i = x_global_idx(tb, name);
+    if (i == tb->nglobals) { return ""; }
+    return tb->gtypes[i];
 }
 
 /* Record a function's declared return type so callers can decide sret. */
@@ -1194,7 +1229,10 @@ void emit_x86_load_u64(ce::Out* o, u64 v) {
  * Deref (pointee) -- the native analogue of codegen's expr_type. */
 byte* x_type_of(XLocals* t, ast::Expr* e) {
     match (*e) {
-        ast::Expr::Var(name) => { return xloc_type(t, name); }
+        ast::Expr::Var(name) => {
+            if (xloc_idx(t, name) != t->count) { return xloc_type(t, name); }
+            return x_global_type(&t->tb, name);
+        }
         ast::Expr::Member(base, field, is_dot) => {
             byte* bt = x_type_of(t, base);
             byte* ft = x_field_ty(&t->tb, bt, field);
@@ -1358,9 +1396,19 @@ void emit_x86_addr(ce::Out* o, XLocals* t, ast::Expr* e, u64 nparams) {
     match (*e) {
         ast::Expr::Var(name) => {
             u64 off = xloc_find(t, name);
-            ce::out_str(o, "    lea rax, [rbp - ");
-            ce::out_u64(o, off);
-            ce::out_str(o, "]\n");
+            if (off == 0) {
+                if (x_is_global(&t->tb, name) != 0) {
+                    ce::out_str(o, "    lea rax, [rip + ");
+                    ce::out_str(o, name);
+                    ce::out_str(o, "]\n");
+                } else {
+                    ce::out_str(o, "    lea rax, [rbp - 0]\n");
+                }
+            } else {
+                ce::out_str(o, "    lea rax, [rbp - ");
+                ce::out_u64(o, off);
+                ce::out_str(o, "]\n");
+            }
         }
         ast::Expr::Member(base, field, is_dot) => {
             byte* bty = x_type_of(t, base);
@@ -1508,7 +1556,26 @@ void emit_x86_expr(ce::Out* o, XLocals* t, ast::Expr* e, u64 nparams) {
                 } else {
                     u64 off = xloc_find(t, name);
                     if (off == 0) {
-                        ce::out_str(o, "    /* N1: unknown var */\n");
+                        if (x_is_global(&t->tb, name) != 0) {
+                            /* Global in .data/.bss: RIP-relative. A struct or
+                             * array global's "value" is its ADDRESS (lea); a
+                             * scalar global loads its value. */
+                            byte* gty = x_global_type(&t->tb, name);
+                            u8 gstruct = x_is_struct(&t->tb, gty);
+                            u8 garr = 0;
+                            if (gty[0] == '[') { garr = 1; }
+                            if (gstruct != 0 || garr != 0) {
+                                ce::out_str(o, "    lea rax, [rip + ");
+                                ce::out_str(o, name);
+                                ce::out_str(o, "]\n");
+                            } else {
+                                ce::out_str(o, "    mov rax, [rip + ");
+                                ce::out_str(o, name);
+                                ce::out_str(o, "]\n");
+                            }
+                        } else {
+                            ce::out_str(o, "    /* N1: unknown var */\n");
+                        }
                     } else {
                         /* A struct value is represented by its ADDRESS. A struct
                          * PARAMETER's slot holds the address the caller passed,
@@ -1846,6 +1913,25 @@ void emit_x86_stmt(ce::Out* o, XLocals* t, ast::Stmt* s, u64 nparams) {
         }
         ast::Stmt::AssignStmt(name, value) => {
             u64 off = xloc_find(t, name);
+            if (off == 0 && x_is_global(&t->tb, name) != 0) {
+                byte* gty = x_global_type(&t->tb, name);
+                if (x_is_struct(&t->tb, gty) != 0) {
+                    /* Struct global: value is the struct address (lea), copy the
+                     * source struct's bytes into it (address model). */
+                    ce::out_str(o, "    lea rax, [rip + ");
+                    ce::out_str(o, name);
+                    ce::out_str(o, "]\n");
+                    ce::out_str(o, "    mov [rbp - ");
+                    ce::out_u64(o, t->addr_slot);
+                    ce::out_str(o, "], rax\n");
+                    emit_x86_store_value(o, t, value, nparams, gty, 0);
+                } else {
+                    emit_x86_expr(o, t, value, nparams);
+                    ce::out_str(o, "    mov [rip + ");
+                    ce::out_str(o, name);
+                    ce::out_str(o, "], rax\n");
+                }
+            } else {
             byte* aty = xloc_type(t, name);
             if (x_is_struct(&t->tb, aty) != 0) {
                 ce::out_str(o, "    lea rax, [rbp - ");
@@ -1867,6 +1953,7 @@ void emit_x86_stmt(ce::Out* o, XLocals* t, ast::Stmt* s, u64 nparams) {
                     ce::out_u64(o, off);
                     ce::out_str(o, "], rax\n");
                 }
+            }
             }
         }
         /* Typed-addressing stores: compute the target address (rcx), evaluate
@@ -2286,6 +2373,13 @@ void emit_x86_func(ce::Out* o, ast::FuncDecl* fd, ast::Program* prog) {
         xf_register(&locals.tb, prog->funcs[fi]->name, prog->funcs[fi]->ret);
         fi = fi + 1;
     }
+    /* Register every global variable so a Var reference that is not a local
+     * resolves to a RIP-relative .data/.bss access. */
+    u64 gi = 0;
+    while (gi < prog->nglobals) {
+        xtbl_global(&locals.tb, prog->globals[gi]->name, prog->globals[gi]->ty);
+        gi = gi + 1;
+    }
     /* sret: this function returns a >16-byte struct by value. The caller
      * passes a hidden result-buffer pointer in rdi; we save it and copy the
      * returned struct there on `return`. */
@@ -2461,6 +2555,98 @@ void emit_x86_program(ce::Out* o, ast::Program* prog) {
     }
     emit_x86_print_runtime(o);
     emit_x86_rodata(o);
+    emit_x86_data(o, prog);
+}
+
+/* A global goes in .data when it has a CONSTANT initializer (an integer
+ * literal, or an array literal of 8-byte elements); everything else lives in
+ * .bss and is zero-filled at load time. */
+u8 x_global_is_data(XTbl* tb, ast::GlobalVar* gv) {
+    if (gv->init == 0) { return 0; }
+    match (*gv->init) {
+        ast::Expr::IntLit(v) => { return 1; }
+        ast::Expr::ArrayLit(elems, n) => {
+            if (x_stride(tb, gv->ty) == 8) { return 1; }
+            return 0;
+        }
+        _ => { return 0; }
+    }
+}
+
+/* Emit the program's global variables as a .data segment (initialized) and a
+ * .bss segment (zero-initialized). Functions reach them RIP-relative
+ * (`[rip + name]`). Runs last so the section switches never disturb .text. */
+void emit_x86_data(ce::Out* o, ast::Program* prog) {
+    if (prog->nglobals == 0) { return; }
+    XTbl tb;
+    xtbl_init(&tb);
+    u64 si = 0;
+    while (si < prog->nstructs) {
+        xtbl_register(&tb, prog->structs[si]->name,
+                      prog->structs[si]->fields, prog->structs[si]->nfields);
+        si = si + 1;
+    }
+    /* .data: constant-initialized globals. */
+    u8 have_data = 0;
+    u64 i = 0;
+    while (i < prog->nglobals) {
+        ast::GlobalVar* gv = prog->globals[i];
+        if (x_global_is_data(&tb, gv) != 0) {
+            if (have_data == 0) { ce::out_str(o, ".data\n"); have_data = 1; }
+            ce::out_str(o, ".global ");
+            ce::out_str(o, gv->name);
+            ce::out_str(o, "\n.align 8\n");
+            ce::out_str(o, gv->name);
+            ce::out_str(o, ":\n");
+            match (*gv->init) {
+                ast::Expr::IntLit(v) => {
+                    ce::out_str(o, "    .quad ");
+                    ce::out_i64(o, v);
+                    ce::out_str(o, "\n");
+                }
+                ast::Expr::ArrayLit(elems, n) => {
+                    u64 j = 0;
+                    while (j < n) {
+                        ce::out_str(o, "    .quad ");
+                        u8 ok = 0;
+                        match (*elems[j]) {
+                            ast::Expr::IntLit(ev) => { ce::out_i64(o, ev); ok = 1; }
+                            _ => { }
+                        }
+                        if (ok == 0) { ce::out_str(o, "0"); }
+                        ce::out_str(o, "\n");
+                        j = j + 1;
+                    }
+                    u64 sz = x_sizeof(&tb, gv->ty);
+                    u64 used = n * 8;
+                    if (used < sz) {
+                        ce::out_str(o, "    .zero ");
+                        ce::out_u64(o, sz - used);
+                        ce::out_str(o, "\n");
+                    }
+                }
+                _ => { }
+            }
+        }
+        i = i + 1;
+    }
+    /* .bss: everything else, zero-filled. */
+    u8 have_bss = 0;
+    i = 0;
+    while (i < prog->nglobals) {
+        ast::GlobalVar* gv = prog->globals[i];
+        if (x_global_is_data(&tb, gv) == 0) {
+            if (have_bss == 0) { ce::out_str(o, ".bss\n"); have_bss = 1; }
+            ce::out_str(o, ".global ");
+            ce::out_str(o, gv->name);
+            ce::out_str(o, "\n.align 8\n");
+            ce::out_str(o, gv->name);
+            ce::out_str(o, ":\n    .zero ");
+            ce::out_u64(o, x_sizeof(&tb, gv->ty));
+            ce::out_str(o, "\n");
+        }
+        i = i + 1;
+    }
 }
 
 /* Emit the Vatric runtime's print primitive as a real x86-64 function, so a
