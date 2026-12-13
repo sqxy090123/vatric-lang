@@ -5792,7 +5792,7 @@ void out_ctype_base(CEmitCtx* cx, Out* o, byte* ty, u64 n) {
     if (n == 3 && ty[0] == 'f' && ty[1] == '6' && ty[2] == '4') { out_str(o, "double"); return; }
     
 
-    if (cx != 0 && cectx_is_simple(cx, ty) != 0) {
+    if (cx != 0 && cectx_is_simple_n(cx, ty, n) != 0) {
         u64 i = 0;
         while (i < n) { out_ch(o, ty[i]); i = i + 1; }
         return;
@@ -5858,6 +5858,32 @@ u8 cectx_is_simple(CEmitCtx* cx, byte* name) {
     while (i < cx->nenums) {
         EnumDef* ed = cx->enums[i];
         if (streq_eq(ed->name, name) != 0) {
+            u64 v = 0;
+            while (v < ed->nvariants) {
+                if (ed->variants[v].npayloads > 0) { return 0; }
+                v = v + 1;
+            }
+            return 1;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+
+
+
+u8 cectx_is_simple_n(CEmitCtx* cx, byte* name, u64 n) {
+    u64 i = 0;
+    while (i < cx->nenums) {
+        EnumDef* ed = cx->enums[i];
+        u8 eq = 1;
+        u64 j = 0;
+        while (j < n) {
+            if (ed->name[j] != name[j]) { eq = 0; break; }
+            j = j + 1;
+        }
+        if (eq != 0 && ed->name[n] == 0) {
             u64 v = 0;
             while (v < ed->nvariants) {
                 if (ed->variants[v].npayloads > 0) { return 0; }

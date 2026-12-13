@@ -481,3 +481,32 @@ future interactions.
     指针索引(不用局部数组,VM 兼容)→ 同一源码跑三后端。验收:三后端退出码均 239(与 Python 参考一致)。实测
     (本机,执行取 5 次最小):C(gcc -O3) 78ms=1.0x / native 521ms≈6.7x / VM 8618ms≈110x;原生编译 .s 发射≈4ms、
     as 3ms、ld(gcc -no-pie) 12ms、合计 19ms(.s 1649 行 / 30KB)。
+
+[Project Knowledge Summary]
+- Date: 2026-12-13
+- Context: 排查并修复两个致命正确性 bug(原生后端误编译 cemit 致 SIGSEGV、std/codegen 的 VM 路径崩溃),两者同源
+- Category: Architecture | Troubleshooting
+- Instructions:
+  - 【真凶1:原生后端词法作用域缺失(扁平槽表)】原生后端把函数内所有局部变量摊平成一张槽表,xloc_idx 从高到低找
+    第一个同名——于是内层块里的局部变量会在「整个函数」范围内遮蔽同名参数/外层变量。具体:cemit 的 emit_c_stmt
+    参数 `s`,其 MatchStmt 分支里有局部 `u64 s`;内层 `s`(函数入口处未初始化)遮蔽了参数,`if(s==0)`/`match(*s)`
+    读到垃圾 → SIGSEGV。母编译器(gcc 编译)有真实 C 作用域所以没事;VM 后端本来就用作用域栈;原生后端是唯一例外。
+    修复(照搬 VM):pass1 扫描仍只负责「算帧大小」;pass2 前把绑定表重置回只剩参数,然后「边发射边声明」每个局部
+    (VarDecl 改调 xloc_add),并对每个块做作用域 save/restore(C 调用栈天然承载嵌套):BlockStmt、IfStmt(then/else)、
+    WhileStmt 体、emit_x86_match 每个 arm 都保存/恢复 t->count。pass2 的声明顺序与 pass1 完全一致,故槽偏移可复现、
+    帧仍够用。教训:扁平槽表+高到低查找 = 内层遮蔽外层全函数生效;作用域必须靠「进入时声明、离开时截断」实现。
+  - 【真凶2:match 载荷绑定槽是全局唯一基址,嵌套 match 互相踩】原生后端把所有 match arm 的载荷绑定都放在同一个
+    bind_base + b*8 区域。嵌套 match(如 cemit 的 emit_c_expr 在 Binary 分支里先 match(*lhs) 再 match(*rhs) 之后才用
+    lhs)里,内层 match 的绑定覆盖了外层 match 的 lhs/op/rhs —— 之后 emit_c_expr(lhs) 用到的 lhs 已变成内层绑定的
+    en 字符串("TokenKind"),当 Expr* 解引用即崩。修复:每个 match 嵌套层级用独立绑定区:XLocals 加 cur_bind/
+    match_depth;emit_x86_match 里 cur_bind = bind_base + match_depth*(maxbind*8),arm 体内 match_depth++,退出恢复;
+    帧在 util_base+80 与 sret_slot 之间预留 maxbind*8*8(8 层)。教训:任何「嵌套结构」的临时槽都必须按嵌套层级分区。
+  - 【顺带修掉的 C 后端(cemit)老 bug:简单枚举数组】`[TokenKind; 3] kinds;`(payload-less 枚举作数组元素)被发射成
+    `struct TokenKind kinds[3]`,gcc 报 incomplete element type。根因:out_ctype_base 用 cectx_is_simple(cx,ty) 判枚举,
+    但数组元素类型是从 "[TokenKind; 3]" 里切出的「非 NUL 结尾」子串,按名字查表匹配不上 → 落到 "struct " 分支。
+    修复:新增 cectx_is_simple_n(cx,name,n) 做长度感知的枚举名比较,out_ctype_base 改用它。母编译器与原生编译器
+    现在都能把 enum_firstclass 编成 C 并跑出 23。
+  - 【结论/验证】两个崩溃 bug 同源(scoping + 嵌套 match 绑定),修复后:vatricc_native 编译完整 selfhost.vatr 生成
+    C(rc0)→ gcc 编译通过 → 产出的编译器可继续编程序(原「原生误编译 cemit」崩溃端到端消失);三大后端 fixture 全绿
+    (C 经母/原生、x86、VM);定点自举 INTACT。仍未完全绿:自举编译器 std/codegen 的 VM 路径 enum_match 得 2(应为
+    159)—— std/codegen 的枚举 match 正确性问题(与崩溃无关,官方 C 种子 VM 的 enum_match 仍是 159),待查。
