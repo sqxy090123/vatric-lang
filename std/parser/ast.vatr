@@ -604,3 +604,257 @@ void resolve_paths(mem::Arena* a, Program* p) {
         g = g + 1;
     }
 }
+
+/* ================= Phase A1: constant folding + dead code elimination ========
+ * A whole-program AST pass run AFTER resolve_paths and BEFORE any backend, so
+ * the C, native x86-64 and VM backends all benefit from one implementation.
+ *
+ * Constant folding: Binary(IntLit, op, IntLit) and Neg/BitNot/LogNot(IntLit)
+ * are evaluated at compile time and replaced by an IntLit; `true`/`false` fold
+ * to 1/0. Signedness: + - * & | ^ == != are bit-identical for signed and
+ * unsigned, so they fold freely; / % >> < <= > >= differ by signedness, so they
+ * fold only when BOTH operands are non-negative (then signed == unsigned).
+ * `<<` folds only for a shift count in [0,64). Division/modulo by zero and
+ * out-of-range shifts are left unfolded (the backends handle them).
+ *
+ * DCE: within a block, statements after an unconditional return/break/continue
+ * are unreachable and dropped. */
+
+u8 ast_streq(byte* x, byte* y) {
+    u64 i = 0;
+    while (x[i] != 0) {
+        if (x[i] != y[i]) { return 0; }
+        i = i + 1;
+    }
+    if (y[i] != 0) { return 0; }
+    return 1;
+}
+
+Expr* fold_consts(mem::Arena* a, i64 lv, BinOp op, i64 rv) {
+    if (op == BinOp::OP_ADD) { return new_int_lit(a, lv + rv); }
+    if (op == BinOp::OP_SUB) { return new_int_lit(a, lv - rv); }
+    if (op == BinOp::OP_MUL) { return new_int_lit(a, lv * rv); }
+    if (op == BinOp::OP_BITAND) { return new_int_lit(a, lv & rv); }
+    if (op == BinOp::OP_BITOR) { return new_int_lit(a, lv | rv); }
+    if (op == BinOp::OP_BITXOR) { return new_int_lit(a, lv ^ rv); }
+    if (op == BinOp::OP_EQ) {
+        if (lv == rv) { return new_int_lit(a, 1); }
+        return new_int_lit(a, 0);
+    }
+    if (op == BinOp::OP_NE) {
+        if (lv != rv) { return new_int_lit(a, 1); }
+        return new_int_lit(a, 0);
+    }
+    if (op == BinOp::OP_AND) {
+        if (lv != 0 && rv != 0) { return new_int_lit(a, 1); }
+        return new_int_lit(a, 0);
+    }
+    if (op == BinOp::OP_OR) {
+        if (lv != 0 || rv != 0) { return new_int_lit(a, 1); }
+        return new_int_lit(a, 0);
+    }
+    if (op == BinOp::OP_SHL) {
+        if (rv >= 0 && rv < 64) { return new_int_lit(a, lv << rv); }
+        return 0;
+    }
+    if (lv >= 0 && rv >= 0) {
+        if (op == BinOp::OP_DIV) {
+            if (rv == 0) { return 0; }
+            return new_int_lit(a, lv / rv);
+        }
+        if (op == BinOp::OP_MOD) {
+            if (rv == 0) { return 0; }
+            return new_int_lit(a, lv % rv);
+        }
+        if (op == BinOp::OP_SHR) {
+            if (rv >= 64) { return 0; }
+            return new_int_lit(a, lv >> rv);
+        }
+        if (op == BinOp::OP_LT) {
+            if (lv < rv) { return new_int_lit(a, 1); }
+            return new_int_lit(a, 0);
+        }
+        if (op == BinOp::OP_LE) {
+            if (lv <= rv) { return new_int_lit(a, 1); }
+            return new_int_lit(a, 0);
+        }
+        if (op == BinOp::OP_GT) {
+            if (lv > rv) { return new_int_lit(a, 1); }
+            return new_int_lit(a, 0);
+        }
+        if (op == BinOp::OP_GE) {
+            if (lv >= rv) { return new_int_lit(a, 1); }
+            return new_int_lit(a, 0);
+        }
+    }
+    return 0;
+}
+
+Expr* fold_binary(mem::Arena* a, Expr* l, BinOp op, Expr* r) {
+    match (*l) {
+        Expr::IntLit(lv) => {
+            match (*r) {
+                Expr::IntLit(rv) => { return fold_consts(a, lv, op, rv); }
+                _ => { }
+            }
+        }
+        _ => { }
+    }
+    return 0;
+}
+
+Expr* opt_expr(mem::Arena* a, Expr* e) {
+    if (e == 0) { return 0; }
+    match (*e) {
+        Expr::Var(name) => {
+            if (ast_streq(name, "true") != 0) { return new_int_lit(a, 1); }
+            if (ast_streq(name, "false") != 0) { return new_int_lit(a, 0); }
+            return e;
+        }
+        Expr::Binary(l, op, r) => {
+            Expr* nl = opt_expr(a, l);
+            Expr* nr = opt_expr(a, r);
+            Expr* folded = fold_binary(a, nl, op, nr);
+            if (folded != 0) { return folded; }
+            return new_binary(a, nl, op, nr);
+        }
+        Expr::Neg(inner) => {
+            Expr* ni = opt_expr(a, inner);
+            match (*ni) {
+                Expr::IntLit(v) => { return new_int_lit(a, 0 - v); }
+                _ => { }
+            }
+            return new_neg(a, ni);
+        }
+        Expr::BitNot(inner) => {
+            Expr* ni = opt_expr(a, inner);
+            match (*ni) {
+                Expr::IntLit(v) => { return new_int_lit(a, ~v); }
+                _ => { }
+            }
+            return new_bitnot(a, ni);
+        }
+        Expr::LogNot(inner) => {
+            Expr* ni = opt_expr(a, inner);
+            match (*ni) {
+                Expr::IntLit(v) => {
+                    if (v == 0) { return new_int_lit(a, 1); }
+                    return new_int_lit(a, 0);
+                }
+                _ => { }
+            }
+            return new_lognot(a, ni);
+        }
+        Expr::Call(name, args, n) => {
+            u64 i = 0;
+            while (i < n) { args[i] = opt_expr(a, args[i]); i = i + 1; }
+            return new_call(a, name, args, n);
+        }
+        Expr::AddrOf(inner) => { return new_addr_of(a, opt_expr(a, inner)); }
+        Expr::Deref(inner) => { return new_deref(a, opt_expr(a, inner)); }
+        Expr::Member(base, field, is_dot) => { return new_member(a, opt_expr(a, base), field, is_dot); }
+        Expr::Index(base, idx) => { return new_index(a, opt_expr(a, base), opt_expr(a, idx)); }
+        Expr::EnumConstruct(en, vn, args, n) => {
+            u64 i = 0;
+            while (i < n) { args[i] = opt_expr(a, args[i]); i = i + 1; }
+            return new_enum_construct(a, en, vn, args, n);
+        }
+        Expr::EnumAsInt(inner) => { return new_enum_as_int(a, opt_expr(a, inner)); }
+        Expr::AsCast(inner, ty) => { return new_as_cast(a, opt_expr(a, inner), ty); }
+        _ => { return e; }
+    }
+}
+
+u8 is_terminator(Stmt* s) {
+    match (*s) {
+        Stmt::ReturnStmt(_) => { return 1; }
+        Stmt::BreakStmt => { return 1; }
+        Stmt::ContinueStmt => { return 1; }
+        _ => { return 0; }
+    }
+}
+
+Stmt** opt_block(mem::Arena* a, Stmt** body, u64 n, u64* outn) {
+    /* Keep statements up to and INCLUDING the first unconditional terminator;
+     * anything after it in this block is unreachable, so drop it. */
+    u64 keep = 0;
+    while (keep < n) {
+        if (is_terminator(body[keep]) != 0) { keep = keep + 1; break; }
+        keep = keep + 1;
+    }
+    u64 alloc_n = keep;
+    if (alloc_n == 0) { alloc_n = 1; }
+    Stmt** nb = new_stmt_array(a, alloc_n);
+    u64 i = 0;
+    while (i < keep) { nb[i] = opt_stmt(a, body[i]); i = i + 1; }
+    *outn = keep;
+    return nb;
+}
+
+Stmt* opt_stmt(mem::Arena* a, Stmt* s) {
+    if (s == 0) { return 0; }
+    match (*s) {
+        Stmt::VarDecl(name, ty, init) => { return new_var_decl(a, name, ty, opt_expr(a, init)); }
+        Stmt::AssignStmt(name, value) => { return new_assign(a, name, opt_expr(a, value)); }
+        Stmt::ReturnStmt(value) => { return new_return(a, opt_expr(a, value)); }
+        Stmt::ExprStmt(expr) => { return new_expr_stmt(a, opt_expr(a, expr)); }
+        Stmt::IfStmt(cond, tb, ntb, eb, neb) => {
+            u64 nt2 = 0;
+            Stmt** ntb2 = opt_block(a, tb, ntb, &nt2);
+            u64 ne2 = 0;
+            Stmt** neb2 = opt_block(a, eb, neb, &ne2);
+            return new_if(a, opt_expr(a, cond), ntb2, nt2, neb2, ne2);
+        }
+        Stmt::WhileStmt(cond, body, nbody) => {
+            u64 nb2 = 0;
+            Stmt** body2 = opt_block(a, body, nbody, &nb2);
+            return new_while(a, opt_expr(a, cond), body2, nb2);
+        }
+        Stmt::ForContinue(step) => { return new_for_continue(a, opt_stmt(a, step)); }
+        Stmt::DerefAssign(target, value) => {
+            return new_deref_assign(a, opt_expr(a, target), opt_expr(a, value));
+        }
+        Stmt::MemberAssign(base, field, is_dot, value) => {
+            return new_member_assign(a, opt_expr(a, base), field, is_dot, opt_expr(a, value));
+        }
+        Stmt::IndexStore(base, idx, value) => {
+            return new_index_store(a, opt_expr(a, base), opt_expr(a, idx), opt_expr(a, value));
+        }
+        Stmt::MatchStmt(expr, arms, nargs) => {
+            MatchArm** na = new_match_arm_array(a, nargs);
+            u64 i = 0;
+            while (i < nargs) {
+                MatchArm* arm = arms[i];
+                u64 nb2 = 0;
+                Stmt** ab = opt_block(a, arm->body, arm->nbody, &nb2);
+                na[i] = new_match_arm(a, arm->variant_name, arm->bindings, arm->nbindings, ab, nb2);
+                i = i + 1;
+            }
+            return new_match(a, opt_expr(a, expr), na, nargs);
+        }
+        Stmt::BlockStmt(body, n) => {
+            u64 nn = 0;
+            Stmt** nb = opt_block(a, body, n, &nn);
+            return new_block(a, nb, nn);
+        }
+        _ => { return s; }
+    }
+}
+
+void optimize_program(mem::Arena* a, Program* p) {
+    u64 i = 0;
+    while (i < p->nfuncs) {
+        FuncDecl* fd = p->funcs[i];
+        u64 nn = 0;
+        Stmt** nb = opt_block(a, fd->body, fd->nbody, &nn);
+        fd->body = nb;
+        fd->nbody = nn;
+        i = i + 1;
+    }
+    u64 g = 0;
+    while (g < p->nglobals) {
+        GlobalVar* gv = p->globals[g];
+        gv->init = opt_expr(a, gv->init);
+        g = g + 1;
+    }
+}

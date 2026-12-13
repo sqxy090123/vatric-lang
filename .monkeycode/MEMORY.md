@@ -512,3 +512,26 @@ future interactions.
     native_lookup 只映射了 malloc/free,漏了 __vatr_print(id 0)/puts(id 1),于是 `__vatr_print("...")` 落到普通
     CALL、func_lookup 返回 -1 → VM 报 "call to unknown function 0xFFFFFFFF"。补齐 native_lookup 后自举 VM 路径
     enum_match=159,与官方 C 种子 VM 一致。教训:内建 native 名册要在 C 种子 codegen 与 std/codegen 两处同步。
+
+[Project Knowledge Summary]
+- Date: 2026-12-13
+- Context: Phase A1(性能) — AST 层常量折叠 + 死代码消除
+- Category: Architecture | Optimization
+- Instructions:
+  - 【优化放在 AST 层,一处写多后端受益】在 std/parser/ast.vatr 新增 optimize_program(&a, prog),driver(main.vatr)
+    在 resolve_paths 之后、任何后端分派之前调用。它是"返回式 AST 重建"(同 resolve_*):opt_expr 递归折叠、opt_stmt
+    递归各块、opt_block 做 DCE。因在 AST 层,C 后端 / 原生 x86 / VM 三个后端同时受益(注意:只有自举编译器 std/
+    带这个 pass;C 种子 build/vatricc 的 src/ 前端没有,benchmark 用的是自举/native 编译器,故生效)。
+  - 【常量折叠的有符号性安全规则】+ - * & | ^ == != 对有符号/无符号比特一致 → 无条件折叠;/ % >> < <= > >= 依赖
+    有符号性 → 仅当两个操作数都 >=0 时才折叠(此时 signed==unsigned);<< 仅当移位量在 [0,64) 才折叠;除零/模零、越界
+    移位一律不折(留给后端)。true/false 折成 1/0。AST 的 IntLit 是 i64,折叠用 i64 算术,后端按声明类型截断,一致。
+  - 【DCE】块内遇到无条件 return/break/continue 后,其后的语句不可达直接丢弃(opt_block 用 u64* outn 回传新长度,
+    调用方更新 nbody)。注意 for 糖化为 BlockStmt[init, WhileStmt],DCE 不误删(WhileStmt 非终结符)。
+  - 【窥孔(实测后按价值取舍)】movabs→mov 收缩:emit_x86_load_imm 早已对 i32 范围内立即数用 mov,无需改。相邻
+    push rax→pop rax:sha256_bench 的 .s 里 0 处(不适用)。冗余 mov [rbp-X],rax 后接 mov rax,[rbp-X]:仅 12 处
+    /1631 指令(≈0.7%),不值得为文本后处理承担 rsp/隐式依赖风险,跳过。
+  - 【关键结论:A1 对 SHA-256 基准无加速】sha256_bench 是纯运行时负载——无可折叠常量、无死代码,优化后 .s 仍是
+    1649 行、native 仍 ~516ms(原 521ms)。它真正的瓶颈是 217 push / 215 pop 的"全栈溢出"求值(占 1631 条指令的
+    大头),这只能靠 A2 线性扫描寄存器分配消除。A1 的价值在常量密集/有死代码的程序:验证 `(2+3)*(4+6)-1` 被折成
+    单条 `mov rax, 49`,DCE 丢弃 return 后的死语句。教训:先测再优化——对动态基准,局部折叠/DCE 收益近零。
+
