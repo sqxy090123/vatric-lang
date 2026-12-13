@@ -1,6 +1,10 @@
 #!/bin/sh
 # Five-path semantic-consistency regression test.
 #
+# The LLVM-built C seed (build/vatricc) needs a larger stack than the default
+# 8 MB to compile the self-hosted source; raise it for the seed runs below.
+ulimit -s 65536 2>/dev/null || true
+#
 # The SAME source must yield the SAME exit code through every backend path:
 #   1. mother  (self-hosted compiler, C build)        -> C source -> gcc
 #   2. native  (self-hosted compiler, built by mother) -> C source -> gcc

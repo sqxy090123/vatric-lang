@@ -1,6 +1,10 @@
 #!/bin/sh
 # Short-circuit `&&` / `||` regression test.
 #
+# The LLVM-built C seed (build/vatricc) needs a larger stack than the default
+# 8 MB to compile the self-hosted source; raise it for the seed runs below.
+ulimit -s 65536 2>/dev/null || true
+#
 # The self-hosted compiler must lower `&&` / `||` to control flow (branch on the
 # lhs, evaluate the rhs only if it can change the result) on ALL its backends:
 #   - native x86-64 (std/backend)     -> as + gcc

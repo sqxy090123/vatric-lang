@@ -1,6 +1,12 @@
 #!/usr/bin/env bash
 # test_bootstrap.sh -- Vatric self-hosting regression guard.
 #
+# The LLVM-built bootstrap seed (build/vatricc) recurses per AST-expression
+# depth and needs more than the default 8 MB stack to compile the self-hosted
+# source (whose expressions are deeply nested). The gcc-built product compiler
+# does not. Raise the stack so the gate reflects the product, not the seed.
+ulimit -s 65536 2>/dev/null || true
+#
 # This is the single most important CI gate. It verifies the SELF-HOSTING
 # FIXED POINT: the compiler must be able to compile its own source, and the
 # result must reproduce the mother compiler's output byte-for-byte.

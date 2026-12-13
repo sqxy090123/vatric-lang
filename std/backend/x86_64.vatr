@@ -584,6 +584,11 @@ struct XLocals {
     u64* brk_lab;     /* [X_LOOP_MAX] break-target label id per depth */
     u64* cont_lab;    /* [X_LOOP_MAX] continue-target label id per depth */
     u64 loop_depth;
+    byte** prom_names; /* registers holding the promoted loop locals (innermost) */
+    u64 prom_n;        /* how many are promoted in the current loop (0 = none) */
+    byte** cand_names; /* frequency-tally scratch used by x_prom_analyze */
+    u64* cand_counts;
+    u64 cand_n;
 }
 
 u64 xloc_cap() { return 256; }   /* max locals per function (step 2 subset) */
@@ -604,6 +609,8 @@ u64 x_loop_max() { return 64; }     /* loop/match nesting cap */
  * region, so a nested match (e.g. cemit's emit_c_expr, which matches *lhs and
  * *rhs inside the Binary arm) does not clobber the enclosing match's bindings. */
 u64 x_match_depth_max() { return 8; }
+u64 x_prom_max() { return 6; }        /* loop-promotion register pool size */
+u64 x_prom_cand_cap() { return 64; }  /* max distinct candidate vars per loop */
 void xloc_init(XLocals* t) {
     t->names = malloc(xloc_cap() * 8);    /* one byte* slot = 8 bytes */
     t->types = malloc(xloc_cap() * 8);
@@ -630,6 +637,11 @@ void xloc_init(XLocals* t) {
     t->brk_lab = malloc(x_loop_max() * 8);
     t->cont_lab = malloc(x_loop_max() * 8);
     t->loop_depth = 0;
+    t->prom_n = 0;
+    t->prom_names = malloc(x_prom_max() * 8);
+    t->cand_names = malloc(x_prom_cand_cap() * 8);
+    t->cand_counts = malloc(x_prom_cand_cap() * 8);
+    t->cand_n = 0;
     xtbl_init(&t->tb);
 }
 
@@ -728,6 +740,209 @@ void xloc_free(XLocals* t) {
     free(t->sizes);
     free(t->brk_lab);
     free(t->cont_lab);
+    free(t->prom_names);
+    free(t->cand_names);
+    free(t->cand_counts);
+}
+
+/* ---- Innermost-loop register promotion --------------------------------
+ * Promote the hottest SCALAR locals of a call-free innermost loop into the
+ * caller-saved registers r10,r11,r8,r9,rsi,rdi. This pool is DISJOINT from the
+ * operand stack (rbx,r12..r15) and the arithmetic scratch (rax,rcx,rdx). In a
+ * loop that makes no call, rdi/rsi/r8/r9 are only touched by the prologue and
+ * the expression codegen never uses r10/r11/r8/r9/rsi/rdi, so these registers
+ * can hold live loop variables across iterations. Values are loaded from their
+ * stack slots at loop entry and stored back at loop exit (break/continue and
+ * normal fall-through all funnel through the same exit label).
+ * Conservative by construction: only when neither the condition nor the body
+ * contains a Call / AddrOf / EnumConstruct (hidden malloc) / Path, and the
+ * body has no nested loop; only scalar integer locals; only the top 6 by use
+ * frequency. */
+byte* x_prom_regname(u64 i) {
+    if (i == 0) { return "r10"; }
+    if (i == 1) { return "r11"; }
+    if (i == 2) { return "r8"; }
+    if (i == 3) { return "r9"; }
+    if (i == 4) { return "rsi"; }
+    return "rdi";
+}
+u8 x_bad_or(u8 a, u8 b) { if (a != 0) { return 1; } return b; }
+u8 x_prom_scalar(XLocals* t, byte* ty) {
+    if (ty == 0) { return 0; }
+    if (x_is_struct(&t->tb, ty) != 0) { return 0; }
+    if (lx::streq(ty, "i64") != 0) { return 1; }
+    if (lx::streq(ty, "u64") != 0) { return 1; }
+    if (lx::streq(ty, "i32") != 0) { return 1; }
+    if (lx::streq(ty, "u32") != 0) { return 1; }
+    if (lx::streq(ty, "bool") != 0) { return 1; }
+    return 0;
+}
+u64 x_prom_lookup(XLocals* t, u64 idx) {
+    u64 i = 0;
+    while (i < t->prom_n) {
+        if (xloc_idx(t, t->prom_names[i]) == idx) { return i + 1; }
+        i = i + 1;
+    }
+    return 0;
+}
+void x_prom_bump(XLocals* t, byte* name) {
+    u64 i = 0;
+    while (i < t->cand_n) {
+        if (lx::streq(t->cand_names[i], name) != 0) {
+            t->cand_counts[i] = t->cand_counts[i] + 1;
+            return;
+        }
+        i = i + 1;
+    }
+    if (t->cand_n < x_prom_cand_cap()) {
+        t->cand_names[t->cand_n] = name;
+        t->cand_counts[t->cand_n] = 1;
+        t->cand_n = t->cand_n + 1;
+    }
+}
+u8 x_prom_expr_bad(ast::Expr* e) {
+    if (e == 0) { return 0; }
+    match (*e) {
+        ast::Expr::Call(name, args, nargs) => { return 1; }
+        ast::Expr::EnumConstruct(name, vname, args, nargs) => { return 1; }
+        ast::Expr::Path(mods, nmods, args, nargs) => { return 1; }
+        ast::Expr::AddrOf(inner) => { return 1; }
+        ast::Expr::Binary(lhs, op, rhs) => { return x_bad_or(x_prom_expr_bad(lhs), x_prom_expr_bad(rhs)); }
+        ast::Expr::Index(base, idx) => { return x_bad_or(x_prom_expr_bad(base), x_prom_expr_bad(idx)); }
+        ast::Expr::Member(base, field, dot) => { return x_prom_expr_bad(base); }
+        ast::Expr::Deref(inner) => { return x_prom_expr_bad(inner); }
+        ast::Expr::Neg(inner) => { return x_prom_expr_bad(inner); }
+        ast::Expr::BitNot(inner) => { return x_prom_expr_bad(inner); }
+        ast::Expr::LogNot(inner) => { return x_prom_expr_bad(inner); }
+        ast::Expr::EnumAsInt(inner) => { return x_prom_expr_bad(inner); }
+        ast::Expr::AsCast(inner, ty) => { return x_prom_expr_bad(inner); }
+        _ => { return 0; }
+    }
+}
+void x_prom_scan_expr(XLocals* t, ast::Expr* e) {
+    if (e == 0) { return; }
+    match (*e) {
+        ast::Expr::Var(name) => { x_prom_bump(t, name); }
+        ast::Expr::Binary(lhs, op, rhs) => { x_prom_scan_expr(t, lhs); x_prom_scan_expr(t, rhs); }
+        ast::Expr::Index(base, idx) => { x_prom_scan_expr(t, base); x_prom_scan_expr(t, idx); }
+        ast::Expr::Call(name, args, nargs) => { u64 i = 0; while (i < nargs) { x_prom_scan_expr(t, args[i]); i = i + 1; } }
+        ast::Expr::EnumConstruct(name, vname, args, nargs) => { u64 i = 0; while (i < nargs) { x_prom_scan_expr(t, args[i]); i = i + 1; } }
+        ast::Expr::Path(mods, nmods, args, nargs) => { u64 i = 0; while (i < nargs) { x_prom_scan_expr(t, args[i]); i = i + 1; } }
+        ast::Expr::Member(base, field, dot) => { x_prom_scan_expr(t, base); }
+        ast::Expr::AddrOf(inner) => { x_prom_scan_expr(t, inner); }
+        ast::Expr::Deref(inner) => { x_prom_scan_expr(t, inner); }
+        ast::Expr::Neg(inner) => { x_prom_scan_expr(t, inner); }
+        ast::Expr::BitNot(inner) => { x_prom_scan_expr(t, inner); }
+        ast::Expr::LogNot(inner) => { x_prom_scan_expr(t, inner); }
+        ast::Expr::EnumAsInt(inner) => { x_prom_scan_expr(t, inner); }
+        ast::Expr::AsCast(inner, ty) => { x_prom_scan_expr(t, inner); }
+        _ => { }
+    }
+}
+u8 x_prom_stmt_bad(ast::Stmt* s) {
+    if (s == 0) { return 0; }
+    match (*s) {
+        ast::Stmt::WhileStmt(cond, body, nbody) => { return 1; }  /* nested loop: skip */
+        ast::Stmt::VarDecl(name, ty, init) => { return x_prom_expr_bad(init); }
+        ast::Stmt::AssignStmt(name, value) => { return x_prom_expr_bad(value); }
+        ast::Stmt::ReturnStmt(value) => { return x_prom_expr_bad(value); }
+        ast::Stmt::ExprStmt(expr) => { return x_prom_expr_bad(expr); }
+        ast::Stmt::ForContinue(step) => { return x_prom_stmt_bad(step); }
+        ast::Stmt::DerefAssign(target, value) => { return x_bad_or(x_prom_expr_bad(target), x_prom_expr_bad(value)); }
+        ast::Stmt::MemberAssign(base, field, dot, value) => { return x_bad_or(x_prom_expr_bad(base), x_prom_expr_bad(value)); }
+        ast::Stmt::IndexStore(base, idx, value) => { return x_bad_or(x_bad_or(x_prom_expr_bad(base), x_prom_expr_bad(idx)), x_prom_expr_bad(value)); }
+        ast::Stmt::IfStmt(cond, then_body, nthen, else_body, nelse) => {
+            u8 b = x_prom_expr_bad(cond);
+            u64 i = 0;
+            while (i < nthen) { b = x_bad_or(b, x_prom_stmt_bad(then_body[i])); i = i + 1; }
+            i = 0;
+            while (i < nelse) { b = x_bad_or(b, x_prom_stmt_bad(else_body[i])); i = i + 1; }
+            return b;
+        }
+        ast::Stmt::MatchStmt(expr, arms, nargs) => {
+            u8 b = x_prom_expr_bad(expr);
+            u64 i = 0;
+            while (i < nargs) {
+                ast::MatchArm* arm = arms[i];
+                u64 k = 0;
+                while (k < arm->nbody) { b = x_bad_or(b, x_prom_stmt_bad(arm->body[k])); k = k + 1; }
+                i = i + 1;
+            }
+            return b;
+        }
+        ast::Stmt::BlockStmt(body, n) => {
+            u8 b = 0; u64 i = 0;
+            while (i < n) { b = x_bad_or(b, x_prom_stmt_bad(body[i])); i = i + 1; }
+            return b;
+        }
+        _ => { return 0; }
+    }
+}
+void x_prom_scan_stmt(XLocals* t, ast::Stmt* s) {
+    if (s == 0) { return; }
+    match (*s) {
+        ast::Stmt::VarDecl(name, ty, init) => { x_prom_scan_expr(t, init); }
+        ast::Stmt::AssignStmt(name, value) => { x_prom_bump(t, name); x_prom_scan_expr(t, value); }
+        ast::Stmt::ReturnStmt(value) => { x_prom_scan_expr(t, value); }
+        ast::Stmt::ExprStmt(expr) => { x_prom_scan_expr(t, expr); }
+        ast::Stmt::ForContinue(step) => { x_prom_scan_stmt(t, step); }
+        ast::Stmt::DerefAssign(target, value) => { x_prom_scan_expr(t, target); x_prom_scan_expr(t, value); }
+        ast::Stmt::MemberAssign(base, field, dot, value) => { x_prom_scan_expr(t, base); x_prom_scan_expr(t, value); }
+        ast::Stmt::IndexStore(base, idx, value) => { x_prom_scan_expr(t, base); x_prom_scan_expr(t, idx); x_prom_scan_expr(t, value); }
+        ast::Stmt::IfStmt(cond, then_body, nthen, else_body, nelse) => {
+            x_prom_scan_expr(t, cond);
+            u64 i = 0;
+            while (i < nthen) { x_prom_scan_stmt(t, then_body[i]); i = i + 1; }
+            i = 0;
+            while (i < nelse) { x_prom_scan_stmt(t, else_body[i]); i = i + 1; }
+        }
+        ast::Stmt::MatchStmt(expr, arms, nargs) => {
+            x_prom_scan_expr(t, expr);
+            u64 i = 0;
+            while (i < nargs) {
+                ast::MatchArm* arm = arms[i];
+                u64 k = 0;
+                while (k < arm->nbody) { x_prom_scan_stmt(t, arm->body[k]); k = k + 1; }
+                i = i + 1;
+            }
+        }
+        ast::Stmt::BlockStmt(body, n) => {
+            u64 i = 0;
+            while (i < n) { x_prom_scan_stmt(t, body[i]); i = i + 1; }
+        }
+        _ => { }
+    }
+}
+void x_prom_analyze(XLocals* t, ast::Expr* cond, ast::Stmt** body, u64 nbody) {
+    t->prom_n = 0;
+    if (x_prom_expr_bad(cond) != 0) { return; }
+    u64 i = 0;
+    while (i < nbody) { if (x_prom_stmt_bad(body[i]) != 0) { return; } i = i + 1; }
+    t->cand_n = 0;
+    x_prom_scan_expr(t, cond);
+    i = 0;
+    while (i < nbody) { x_prom_scan_stmt(t, body[i]); i = i + 1; }
+    u64 sel = 0;
+    while (sel < x_prom_max()) {
+        u64 best = t->cand_n;
+        u64 bestc = 0;
+        u64 j = 0;
+        while (j < t->cand_n) {
+            if (t->cand_counts[j] >= 2 && t->cand_counts[j] > bestc) {
+                u64 idx = xloc_idx(t, t->cand_names[j]);
+                if (idx != t->count && x_prom_scalar(t, xloc_type(t, t->cand_names[j])) != 0) {
+                    bestc = t->cand_counts[j];
+                    best = j;
+                }
+            }
+            j = j + 1;
+        }
+        if (best == t->cand_n) { break; }
+        t->prom_names[sel] = t->cand_names[best];
+        t->cand_counts[best] = 0;
+        sel = sel + 1;
+    }
+    t->prom_n = sel;
 }
 
 /* Register operand stack. Expression sub-results that used to be spilled with
@@ -1303,7 +1518,12 @@ void emit_x86_expr(ce::Out* o, XLocals* t, ast::Expr* e, u64 nparams) {
                         byte* vt = xloc_type(t, name);
                         u8 is_struct = x_is_struct(&t->tb, vt);
                         u64 idx = xloc_idx(t, name);
-                        if (is_struct != 0 && idx >= t->nparams) {
+                        u64 pr = x_prom_lookup(t, idx);
+                        if (pr != 0) {
+                            ce::out_str(o, "    mov rax, ");
+                            ce::out_str(o, x_prom_regname(pr - 1));
+                            ce::out_str(o, "\n");
+                        } else if (is_struct != 0 && idx >= t->nparams) {
                             ce::out_str(o, "    lea rax, [rbp - ");
                             ce::out_u64(o, off);
                             ce::out_str(o, "]\n");
@@ -1598,9 +1818,16 @@ void emit_x86_stmt(ce::Out* o, XLocals* t, ast::Stmt* s, u64 nparams) {
                 emit_x86_store_value(o, t, value, nparams, aty, 0);
             } else {
                 emit_x86_expr(o, t, value, nparams);
-                ce::out_str(o, "    mov [rbp - ");
-                ce::out_u64(o, off);
-                ce::out_str(o, "], rax\n");
+                u64 pr = x_prom_lookup(t, xloc_idx(t, name));
+                if (pr != 0) {
+                    ce::out_str(o, "    mov ");
+                    ce::out_str(o, x_prom_regname(pr - 1));
+                    ce::out_str(o, ", rax\n");
+                } else {
+                    ce::out_str(o, "    mov [rbp - ");
+                    ce::out_u64(o, off);
+                    ce::out_str(o, "], rax\n");
+                }
             }
         }
         /* Typed-addressing stores: compute the target address (rcx), evaluate
@@ -1752,6 +1979,27 @@ void emit_x86_stmt(ce::Out* o, XLocals* t, ast::Stmt* s, u64 nparams) {
             t->brk_lab[t->loop_depth] = end_lab;
             t->cont_lab[t->loop_depth] = cond_lab;
             t->loop_depth = t->loop_depth + 1;
+            /* Innermost-loop register promotion. Load the promoted scalars
+             * into their registers ONCE before the loop top (so `continue`,
+             * which jumps back to cond_lab, reuses them) and store them back
+             * after the exit label (so `break` and the normal fall-through
+             * both write the final values). x_prom_analyze clears prom_n when
+             * the loop is unsafe to promote (Call/AddrOf/EnumConstruct/nested
+             * loop present), in which case both loops below are no-ops. */
+            u64 saved_pn = t->prom_n;
+            x_prom_analyze(t, cond, body, nbody);
+            u64 pi = 0;
+            while (pi < t->prom_n) {
+                u64 pidx = xloc_idx(t, t->prom_names[pi]);
+                if (pidx != t->count) {
+                    ce::out_str(o, "    mov ");
+                    ce::out_str(o, x_prom_regname(pi));
+                    ce::out_str(o, ", [rbp - ");
+                    ce::out_u64(o, t->offsets[pidx]);
+                    ce::out_str(o, "]\n");
+                }
+                pi = pi + 1;
+            }
             ce::out_str(o, ".L");
             ce::out_u64(o, cond_lab);
             ce::out_str(o, ":\n");
@@ -1773,6 +2021,19 @@ void emit_x86_stmt(ce::Out* o, XLocals* t, ast::Stmt* s, u64 nparams) {
             ce::out_str(o, ".L");
             ce::out_u64(o, end_lab);
             ce::out_str(o, ":\n");
+            pi = 0;
+            while (pi < t->prom_n) {
+                u64 pidx = xloc_idx(t, t->prom_names[pi]);
+                if (pidx != t->count) {
+                    ce::out_str(o, "    mov [rbp - ");
+                    ce::out_u64(o, t->offsets[pidx]);
+                    ce::out_str(o, "], ");
+                    ce::out_str(o, x_prom_regname(pi));
+                    ce::out_str(o, "\n");
+                }
+                pi = pi + 1;
+            }
+            t->prom_n = saved_pn;
             t->loop_depth = t->loop_depth - 1;
         }
         ast::Stmt::BreakStmt => {
