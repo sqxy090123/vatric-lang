@@ -535,3 +535,33 @@ future interactions.
     大头),这只能靠 A2 线性扫描寄存器分配消除。A1 的价值在常量密集/有死代码的程序:验证 `(2+3)*(4+6)-1` 被折成
     单条 `mov rax, 49`,DCE 丢弃 return 后的死语句。教训:先测再优化——对动态基准,局部折叠/DCE 收益近零。
 
+[Project Knowledge Summary]
+- Date: 2026-12-13
+- Context: Phase A2(性能) — 寄存器操作数栈 + 叶函数内联
+- Category: Architecture | Optimization | Troubleshooting
+- Instructions:
+  - 【致命陷阱:Vatric 的 && / || 不短路!】本仓库的 `&&`、`||` 会对两侧都求值(不 short-circuit)。
+    写 `if (p != 0 && p->field ...)` 会在 p 为空时仍解引用 p->field → SIGSEGV。正确写法=嵌套 if:
+    `if (p != 0) { if (p->field ...) {...} }`。我在内联器里写了 `if (fd != 0 && n == fd->nparams)`,
+    fd 为 0(调用不可内联的 malloc 等)时崩溃,反汇编确认编译器先 `cmp 0x18(%rax)` 再判空。教训:凡是要判空后
+    解引用的地方一律嵌套 if,不要依赖 && 短路。(注:VM 种子后端缺 &&/|| 是另一回事;此处是语义不短路。)
+  - 【寄存器操作数栈(替代 push/pop 溢出)】std/backend/x86_64.vatr:表达式子结果不再 push/pop,而是放进
+    深度索引的 callee-saved 寄存器:深度 0..4 = rbx,r12,r13,r14,r15,深度≥5 退回 push/pop。Binary 的 lhs 溢出、
+    Index/IndexStore 的 base 溢出都走 emit_op_save/emit_op_restore_rax/rcx。因是 callee-saved,嵌套 call 会
+    自动保住挂起操作数(被调函数在自己 prologue/epilogue 保存)。prologue 按 maxdepth(AST 预扫描 x_dep_stmt
+    得到的表达式树深度上界)只保存/恢复真正用到的寄存器;两个 epilogue 点(return 语句 + fall-through)都恢复。
+    ABI:保存槽在 sret 缓冲下方(sret_tmp+8..+40),frame = sret_tmp+48,帧大小仍凑成 %16==8 保持 call 对齐。
+    效果:sha256_bench 的 push/pop 从 215/215 降到 6/6。
+  - 【叶函数内联】std/parser/ast.vatr 新增 inline_program(在 resolve_paths 之后、optimize_program 之前调用,
+    这样内联出的 `32-6` 等能被随后的折叠化简)。极度保守:仅内联 (a) 叶函数(函数体无任何 Call,天然无递归)、
+    (b) 直线体=若干 `VarDecl(init!=0)` + 唯一的末尾 `return expr`(无 if/while/for/match/赋值)、(c) 返回/参数/
+    局部均非 struct、(d) 体节点数 <50、(e) 每个调用点实参均无 Call(纯)。内联方式=把实参代入参数、把局部变量
+    代入其纯初始化表达式(无需重命名,替换后函数内局部名全部消失,只剩调用方的实参表达式;某局部被用多次则重算,
+    因初始化纯而无副作用)。效果:rotr 被内联后 sha256_bench 的 `call rotr` 从 10 处归零。
+  - 【基准结果与真正的瓶颈】A2 后 sha256_bench:531ms → ~369ms(约 1.44x,gcc -O3 仍 78ms)。30% 来自干掉
+    ~1e8 次 rotr 调用;此后 push/pop 已几乎归零(6 条),但仍有 212 次 `mov rax,[rbp-X]` 读 + 152 次写——即
+    轮函数的 a..h 循环变量仍住在栈槽(如 `hh=g;g=f;...` 变成 load+store 对),外加 W[ri]/K[ri] 的数组访存。
+    要再压进 <250ms,需要真正的循环变量寄存器分配(把 a..h 跨语句提升到 callee-saved 寄存器),那是 A2 的
+    下一步(需活跃性分析)。教训:内联只解决"调用开销",不解决"循环变量在内存"。
+
+

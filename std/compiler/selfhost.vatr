@@ -1460,6 +1460,433 @@ void optimize_program(Arena* a, Program* p) {
     }
 }
 
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+struct InlineTbl {
+    byte** names;
+    FuncDecl** fds;
+    u64 count;
+    u64 cap;
+}
+
+FuncDecl** new_func_array(Arena* a, u64 cap) {
+    return arena_alloc(a, cap * 8);
+}
+
+u8 inl_or(u8 x, u8 y) {
+    if (x != 0) { return 1; }
+    if (y != 0) { return 1; }
+    return 0;
+}
+
+u8 inl_is_struct_ty(Program* p, byte* ty) {
+    u64 i = 0;
+    while (i < p->nstructs) {
+        if (ast_name_eq(p->structs[i]->name, ty) != 0) { return 1; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+
+u64 inl_count_expr(Expr* e) {
+    if (e == 0) { return 0; }
+    match (*e) {
+        Expr::Binary(l, op, r) => { return 1 + inl_count_expr(l) + inl_count_expr(r); }
+        Expr::Index(b, idx) => { return 1 + inl_count_expr(b) + inl_count_expr(idx); }
+        Expr::Member(b, f, d) => { return 1 + inl_count_expr(b); }
+        Expr::AddrOf(x) => { return 1 + inl_count_expr(x); }
+        Expr::Deref(x) => { return 1 + inl_count_expr(x); }
+        Expr::Neg(x) => { return 1 + inl_count_expr(x); }
+        Expr::BitNot(x) => { return 1 + inl_count_expr(x); }
+        Expr::LogNot(x) => { return 1 + inl_count_expr(x); }
+        Expr::EnumAsInt(x) => { return 1 + inl_count_expr(x); }
+        Expr::AsCast(x, ty) => { return 1 + inl_count_expr(x); }
+        Expr::Call(name, args, n) => {
+            u64 s = 1; u64 i = 0;
+            while (i < n) { s = s + inl_count_expr(args[i]); i = i + 1; }
+            return s;
+        }
+        Expr::EnumConstruct(en, vn, args, n) => {
+            u64 s = 1; u64 i = 0;
+            while (i < n) { s = s + inl_count_expr(args[i]); i = i + 1; }
+            return s;
+        }
+        Expr::Path(segs, ns, args, n) => {
+            u64 s = 1; u64 i = 0;
+            while (i < n) { s = s + inl_count_expr(args[i]); i = i + 1; }
+            return s;
+        }
+        _ => { return 1; }
+    }
+}
+u64 inl_count_stmt(Stmt* s) {
+    if (s == 0) { return 0; }
+    match (*s) {
+        Stmt::VarDecl(name, ty, init) => { return 1 + inl_count_expr(init); }
+        Stmt::AssignStmt(name, v) => { return 1 + inl_count_expr(v); }
+        Stmt::ReturnStmt(v) => { return 1 + inl_count_expr(v); }
+        Stmt::ExprStmt(e) => { return 1 + inl_count_expr(e); }
+        Stmt::ForContinue(step) => { return 1 + inl_count_stmt(step); }
+        Stmt::DerefAssign(t, v) => { return 1 + inl_count_expr(t) + inl_count_expr(v); }
+        Stmt::MemberAssign(b, f, d, v) => { return 1 + inl_count_expr(b) + inl_count_expr(v); }
+        Stmt::IndexStore(b, idx, v) => { return 1 + inl_count_expr(b) + inl_count_expr(idx) + inl_count_expr(v); }
+        Stmt::IfStmt(c, tb, ntb, eb, neb) => {
+            u64 s = 1 + inl_count_expr(c); u64 i = 0;
+            while (i < ntb) { s = s + inl_count_stmt(tb[i]); i = i + 1; }
+            i = 0;
+            while (i < neb) { s = s + inl_count_stmt(eb[i]); i = i + 1; }
+            return s;
+        }
+        Stmt::WhileStmt(c, body, nbody) => {
+            u64 s = 1 + inl_count_expr(c); u64 i = 0;
+            while (i < nbody) { s = s + inl_count_stmt(body[i]); i = i + 1; }
+            return s;
+        }
+        Stmt::MatchStmt(e, arms, nargs) => {
+            u64 s = 1 + inl_count_expr(e); u64 i = 0;
+            while (i < nargs) {
+                MatchArm* arm = arms[i];
+                u64 b = 0;
+                while (b < arm->nbody) { s = s + inl_count_stmt(arm->body[b]); b = b + 1; }
+                i = i + 1;
+            }
+            return s;
+        }
+        Stmt::BlockStmt(body, n) => {
+            u64 s = 0; u64 i = 0;
+            while (i < n) { s = s + inl_count_stmt(body[i]); i = i + 1; }
+            return s;
+        }
+        _ => { return 1; }
+    }
+}
+
+
+u8 inl_has_call_expr(Expr* e) {
+    if (e == 0) { return 0; }
+    match (*e) {
+        Expr::Call(name, args, n) => { return 1; }
+        Expr::Binary(l, op, r) => { return inl_or(inl_has_call_expr(l), inl_has_call_expr(r)); }
+        Expr::Index(b, idx) => { return inl_or(inl_has_call_expr(b), inl_has_call_expr(idx)); }
+        Expr::Member(b, f, d) => { return inl_has_call_expr(b); }
+        Expr::AddrOf(x) => { return inl_has_call_expr(x); }
+        Expr::Deref(x) => { return inl_has_call_expr(x); }
+        Expr::Neg(x) => { return inl_has_call_expr(x); }
+        Expr::BitNot(x) => { return inl_has_call_expr(x); }
+        Expr::LogNot(x) => { return inl_has_call_expr(x); }
+        Expr::EnumAsInt(x) => { return inl_has_call_expr(x); }
+        Expr::AsCast(x, ty) => { return inl_has_call_expr(x); }
+        Expr::EnumConstruct(en, vn, args, n) => {
+            u8 h = 0; u64 i = 0;
+            while (i < n) { h = inl_or(h, inl_has_call_expr(args[i])); i = i + 1; }
+            return h;
+        }
+        Expr::Path(segs, ns, args, n) => {
+            u8 h = 0; u64 i = 0;
+            while (i < n) { h = inl_or(h, inl_has_call_expr(args[i])); i = i + 1; }
+            return h;
+        }
+        _ => { return 0; }
+    }
+}
+u8 inl_has_call_stmt(Stmt* s) {
+    if (s == 0) { return 0; }
+    match (*s) {
+        Stmt::VarDecl(name, ty, init) => { return inl_has_call_expr(init); }
+        Stmt::AssignStmt(name, v) => { return inl_has_call_expr(v); }
+        Stmt::ReturnStmt(v) => { return inl_has_call_expr(v); }
+        Stmt::ExprStmt(e) => { return inl_has_call_expr(e); }
+        Stmt::ForContinue(step) => { return inl_has_call_stmt(step); }
+        Stmt::DerefAssign(t, v) => { return inl_or(inl_has_call_expr(t), inl_has_call_expr(v)); }
+        Stmt::MemberAssign(b, f, d, v) => { return inl_or(inl_has_call_expr(b), inl_has_call_expr(v)); }
+        Stmt::IndexStore(b, idx, v) => { return inl_or(inl_or(inl_has_call_expr(b), inl_has_call_expr(idx)), inl_has_call_expr(v)); }
+        Stmt::IfStmt(c, tb, ntb, eb, neb) => {
+            u8 h = inl_has_call_expr(c); u64 i = 0;
+            while (i < ntb) { h = inl_or(h, inl_has_call_stmt(tb[i])); i = i + 1; }
+            i = 0;
+            while (i < neb) { h = inl_or(h, inl_has_call_stmt(eb[i])); i = i + 1; }
+            return h;
+        }
+        Stmt::WhileStmt(c, body, nbody) => {
+            u8 h = inl_has_call_expr(c); u64 i = 0;
+            while (i < nbody) { h = inl_or(h, inl_has_call_stmt(body[i])); i = i + 1; }
+            return h;
+        }
+        Stmt::MatchStmt(e, arms, nargs) => {
+            u8 h = inl_has_call_expr(e); u64 i = 0;
+            while (i < nargs) {
+                MatchArm* arm = arms[i];
+                u64 b = 0;
+                while (b < arm->nbody) { h = inl_or(h, inl_has_call_stmt(arm->body[b])); b = b + 1; }
+                i = i + 1;
+            }
+            return h;
+        }
+        Stmt::BlockStmt(body, n) => {
+            u8 h = 0; u64 i = 0;
+            while (i < n) { h = inl_or(h, inl_has_call_stmt(body[i])); i = i + 1; }
+            return h;
+        }
+        _ => { return 0; }
+    }
+}
+
+u8 inl_body_ok(Program* p, FuncDecl* fd) {
+    if (fd->nbody < 1) { return 0; }
+    if (inl_is_struct_ty(p, fd->ret) != 0) { return 0; }
+    u64 i = 0;
+    while (i < fd->nparams) {
+        if (inl_is_struct_ty(p, fd->params[i].ty) != 0) { return 0; }
+        i = i + 1;
+    }
+    u64 last = fd->nbody - 1;
+    match (*(fd->body[last])) {
+        Stmt::ReturnStmt(v) => { if (v == 0) { return 0; } }
+        _ => { return 0; }
+    }
+    u64 nodes = 0;
+    i = 0;
+    while (i < fd->nbody) {
+        match (*(fd->body[i])) {
+            Stmt::VarDecl(name, ty, init) => {
+                if (init == 0) { return 0; }
+                if (inl_is_struct_ty(p, ty) != 0) { return 0; }
+                nodes = nodes + 1 + inl_count_expr(init);
+            }
+            Stmt::ReturnStmt(v) => {
+                if (i != last) { return 0; }
+                nodes = nodes + 1 + inl_count_expr(v);
+            }
+            _ => { return 0; }
+        }
+        if (inl_has_call_stmt(fd->body[i]) != 0) { return 0; }
+        i = i + 1;
+    }
+    if (nodes >= 50) { return 0; }
+    return 1;
+}
+
+
+
+Expr* inl_subst(Arena* a, byte** envnames, Expr** envexprs, u64 envn, Expr* e) {
+    if (e == 0) { return 0; }
+    match (*e) {
+        Expr::Var(name) => {
+            u64 i = 0;
+            while (i < envn) {
+                if (ast_name_eq(envnames[i], name) != 0) { return envexprs[i]; }
+                i = i + 1;
+            }
+            return e;
+        }
+        Expr::Binary(l, op, r) => { return new_binary(a, inl_subst(a, envnames, envexprs, envn, l), op, inl_subst(a, envnames, envexprs, envn, r)); }
+        Expr::Index(b, idx) => { return new_index(a, inl_subst(a, envnames, envexprs, envn, b), inl_subst(a, envnames, envexprs, envn, idx)); }
+        Expr::Member(b, f, d) => { return new_member(a, inl_subst(a, envnames, envexprs, envn, b), f, d); }
+        Expr::AddrOf(x) => { return new_addr_of(a, inl_subst(a, envnames, envexprs, envn, x)); }
+        Expr::Deref(x) => { return new_deref(a, inl_subst(a, envnames, envexprs, envn, x)); }
+        Expr::Neg(x) => { return new_neg(a, inl_subst(a, envnames, envexprs, envn, x)); }
+        Expr::BitNot(x) => { return new_bitnot(a, inl_subst(a, envnames, envexprs, envn, x)); }
+        Expr::LogNot(x) => { return new_lognot(a, inl_subst(a, envnames, envexprs, envn, x)); }
+        Expr::EnumAsInt(x) => { return new_enum_as_int(a, inl_subst(a, envnames, envexprs, envn, x)); }
+        Expr::AsCast(x, ty) => { return new_as_cast(a, inl_subst(a, envnames, envexprs, envn, x), ty); }
+        Expr::EnumConstruct(en, vn, args, n) => {
+            Expr** na = new_expr_array(a, n); u64 i = 0;
+            while (i < n) { na[i] = inl_subst(a, envnames, envexprs, envn, args[i]); i = i + 1; }
+            return new_enum_construct(a, en, vn, na, n);
+        }
+        Expr::Path(segs, ns, args, n) => {
+            Expr** na = new_expr_array(a, n); u64 i = 0;
+            while (i < n) { na[i] = inl_subst(a, envnames, envexprs, envn, args[i]); i = i + 1; }
+            return new_path(a, segs, ns, na, n);
+        }
+        _ => { return e; }
+    }
+}
+
+
+Expr* inl_build(Arena* a, FuncDecl* fd, Expr** args) {
+    u64 cap = fd->nparams + fd->nbody + 8;
+    byte** envnames = new_name_array(a, cap);
+    Expr** envexprs = new_expr_array(a, cap);
+    u64 envn = 0;
+    u64 i = 0;
+    while (i < fd->nparams) {
+        envnames[envn] = fd->params[i].name;
+        envexprs[envn] = args[i];
+        envn = envn + 1;
+        i = i + 1;
+    }
+    u64 last = fd->nbody - 1;
+    i = 0;
+    while (i < last) {
+        match (*(fd->body[i])) {
+            Stmt::VarDecl(name, ty, init) => {
+                envnames[envn] = name;
+                envexprs[envn] = inl_subst(a, envnames, envexprs, envn, init);
+                envn = envn + 1;
+            }
+            _ => { }
+        }
+        i = i + 1;
+    }
+    match (*(fd->body[last])) {
+        Stmt::ReturnStmt(v) => { return inl_subst(a, envnames, envexprs, envn, v); }
+        _ => { return 0; }
+    }
+}
+
+FuncDecl* inl_lookup(InlineTbl* t, byte* name) {
+    u64 i = 0;
+    while (i < t->count) {
+        if (ast_name_eq(t->names[i], name) != 0) { return t->fds[i]; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+
+Expr* inl_expr(Arena* a, InlineTbl* t, Expr* e) {
+    if (e == 0) { return 0; }
+    match (*e) {
+        Expr::Call(name, args, n) => {
+            Expr** na = new_expr_array(a, n);
+            u64 i = 0;
+            while (i < n) { na[i] = inl_expr(a, t, args[i]); i = i + 1; }
+            FuncDecl* fd = inl_lookup(t, name);
+            if (fd != 0) {
+                if (n == fd->nparams) {
+                    u8 pure = 1;
+                    i = 0;
+                    while (i < n) { if (inl_has_call_expr(na[i]) != 0) { pure = 0; } i = i + 1; }
+                    if (pure != 0) {
+                        Expr* res = inl_build(a, fd, na);
+                        if (res != 0) { return inl_expr(a, t, res); }
+                    }
+                }
+            }
+            return new_call(a, name, na, n);
+        }
+        Expr::Binary(l, op, r) => { return new_binary(a, inl_expr(a, t, l), op, inl_expr(a, t, r)); }
+        Expr::Index(b, idx) => { return new_index(a, inl_expr(a, t, b), inl_expr(a, t, idx)); }
+        Expr::Member(b, f, d) => { return new_member(a, inl_expr(a, t, b), f, d); }
+        Expr::AddrOf(x) => { return new_addr_of(a, inl_expr(a, t, x)); }
+        Expr::Deref(x) => { return new_deref(a, inl_expr(a, t, x)); }
+        Expr::Neg(x) => { return new_neg(a, inl_expr(a, t, x)); }
+        Expr::BitNot(x) => { return new_bitnot(a, inl_expr(a, t, x)); }
+        Expr::LogNot(x) => { return new_lognot(a, inl_expr(a, t, x)); }
+        Expr::EnumAsInt(x) => { return new_enum_as_int(a, inl_expr(a, t, x)); }
+        Expr::AsCast(x, ty) => { return new_as_cast(a, inl_expr(a, t, x), ty); }
+        Expr::EnumConstruct(en, vn, args, n) => {
+            Expr** na = new_expr_array(a, n); u64 i = 0;
+            while (i < n) { na[i] = inl_expr(a, t, args[i]); i = i + 1; }
+            return new_enum_construct(a, en, vn, na, n);
+        }
+        Expr::Path(segs, ns, args, n) => {
+            Expr** na = new_expr_array(a, n); u64 i = 0;
+            while (i < n) { na[i] = inl_expr(a, t, args[i]); i = i + 1; }
+            return new_path(a, segs, ns, na, n);
+        }
+        _ => { return e; }
+    }
+}
+
+Stmt* inl_stmt(Arena* a, InlineTbl* t, Stmt* s) {
+    if (s == 0) { return 0; }
+    match (*s) {
+        Stmt::VarDecl(name, ty, init) => { return new_var_decl(a, name, ty, inl_expr(a, t, init)); }
+        Stmt::AssignStmt(name, v) => { return new_assign(a, name, inl_expr(a, t, v)); }
+        Stmt::ReturnStmt(v) => { return new_return(a, inl_expr(a, t, v)); }
+        Stmt::ExprStmt(e) => { return new_expr_stmt(a, inl_expr(a, t, e)); }
+        Stmt::IfStmt(c, tb, ntb, eb, neb) => {
+            return new_if(a, inl_expr(a, t, c), inl_block(a, t, tb, ntb), ntb, inl_block(a, t, eb, neb), neb);
+        }
+        Stmt::WhileStmt(c, body, nbody) => {
+            return new_while(a, inl_expr(a, t, c), inl_block(a, t, body, nbody), nbody);
+        }
+        Stmt::ForContinue(step) => { return new_for_continue(a, inl_stmt(a, t, step)); }
+        Stmt::DerefAssign(tg, v) => { return new_deref_assign(a, inl_expr(a, t, tg), inl_expr(a, t, v)); }
+        Stmt::MemberAssign(b, f, d, v) => { return new_member_assign(a, inl_expr(a, t, b), f, d, inl_expr(a, t, v)); }
+        Stmt::IndexStore(b, idx, v) => { return new_index_store(a, inl_expr(a, t, b), inl_expr(a, t, idx), inl_expr(a, t, v)); }
+        Stmt::MatchStmt(e, arms, nargs) => {
+            MatchArm** na = new_match_arm_array(a, nargs);
+            u64 i = 0;
+            while (i < nargs) {
+                MatchArm* arm = arms[i];
+                na[i] = new_match_arm(a, arm->variant_name, arm->bindings, arm->nbindings,
+                                      inl_block(a, t, arm->body, arm->nbody), arm->nbody);
+                i = i + 1;
+            }
+            return new_match(a, inl_expr(a, t, e), na, nargs);
+        }
+        Stmt::BlockStmt(body, n) => { return new_block(a, inl_block(a, t, body, n), n); }
+        _ => { return s; }
+    }
+}
+
+Stmt** inl_block(Arena* a, InlineTbl* t, Stmt** body, u64 n) {
+    Stmt** nb = new_stmt_array(a, n);
+    u64 i = 0;
+    while (i < n) { nb[i] = inl_stmt(a, t, body[i]); i = i + 1; }
+    return nb;
+}
+
+void inline_program(Arena* a, Program* p) {
+    InlineTbl t;
+    t.cap = p->nfuncs + 1;
+    t.names = new_name_array(a, t.cap);
+    t.fds = new_func_array(a, t.cap);
+    t.count = 0;
+    u64 i = 0;
+    while (i < p->nfuncs) {
+        FuncDecl* fd = p->funcs[i];
+        if (inl_body_ok(p, fd) != 0) {
+            t.names[t.count] = fd->name;
+            t.fds[t.count] = fd;
+            t.count = t.count + 1;
+        }
+        i = i + 1;
+    }
+    if (t.count == 0) { return; }
+    i = 0;
+    while (i < p->nfuncs) {
+        FuncDecl* fd = p->funcs[i];
+        fd->body = inl_block(a, &t, fd->body, fd->nbody);
+        i = i + 1;
+    }
+    u64 g = 0;
+    while (g < p->nglobals) {
+        GlobalVar* gv = p->globals[g];
+        gv->init = inl_expr(a, &t, gv->init);
+        g = g + 1;
+    }
+}
+
 /* ==== end ast ==== */
 
 /* ==== begin parser (std/parser/parser.vatr) ==== */
@@ -7636,6 +8063,8 @@ struct XLocals {
     u64 maxbind;      
     u64 cur_bind;     
     u64 match_depth;  
+    u64 edepth;       
+    u64 maxdepth;     
     u64 util_base;    
     XTbl tb;          
     
@@ -7687,6 +8116,8 @@ void xloc_init(XLocals* t) {
     t->maxbind = 0;
     t->cur_bind = 0;
     t->match_depth = 0;
+    t->edepth = 0;
+    t->maxdepth = 0;
     t->brk_lab = malloc(x_loop_max() * 8);
     t->cont_lab = malloc(x_loop_max() * 8);
     t->loop_depth = 0;
@@ -7788,6 +8219,160 @@ void xloc_free(XLocals* t) {
     free(t->sizes);
     free(t->brk_lab);
     free(t->cont_lab);
+}
+
+
+
+
+
+
+
+void emit_op_save(Out* o, XLocals* t) {
+    u64 d = t->edepth;
+    if (d == 0) { out_str(o, "    mov rbx, rax\n"); }
+    else if (d == 1) { out_str(o, "    mov r12, rax\n"); }
+    else if (d == 2) { out_str(o, "    mov r13, rax\n"); }
+    else if (d == 3) { out_str(o, "    mov r14, rax\n"); }
+    else if (d == 4) { out_str(o, "    mov r15, rax\n"); }
+    else { out_str(o, "    push rax\n"); }
+    t->edepth = d + 1;
+}
+void emit_op_restore_rax(Out* o, XLocals* t) {
+    t->edepth = t->edepth - 1;
+    u64 d = t->edepth;
+    if (d == 0) { out_str(o, "    mov rax, rbx\n"); }
+    else if (d == 1) { out_str(o, "    mov rax, r12\n"); }
+    else if (d == 2) { out_str(o, "    mov rax, r13\n"); }
+    else if (d == 3) { out_str(o, "    mov rax, r14\n"); }
+    else if (d == 4) { out_str(o, "    mov rax, r15\n"); }
+    else { out_str(o, "    pop rax\n"); }
+}
+void emit_op_restore_rcx(Out* o, XLocals* t) {
+    t->edepth = t->edepth - 1;
+    u64 d = t->edepth;
+    if (d == 0) { out_str(o, "    mov rcx, rbx\n"); }
+    else if (d == 1) { out_str(o, "    mov rcx, r12\n"); }
+    else if (d == 2) { out_str(o, "    mov rcx, r13\n"); }
+    else if (d == 3) { out_str(o, "    mov rcx, r14\n"); }
+    else if (d == 4) { out_str(o, "    mov rcx, r15\n"); }
+    else { out_str(o, "    pop rcx\n"); }
+}
+
+
+
+
+
+void emit_x86_save_callee(Out* o, XLocals* t) {
+    u64 n = t->maxdepth;
+    if (n > 5) { n = 5; }
+    if (n >= 1) { out_str(o, "    mov [rbp - "); out_u64(o, t->sret_tmp + 8);  out_str(o, "], rbx\n"); }
+    if (n >= 2) { out_str(o, "    mov [rbp - "); out_u64(o, t->sret_tmp + 16); out_str(o, "], r12\n"); }
+    if (n >= 3) { out_str(o, "    mov [rbp - "); out_u64(o, t->sret_tmp + 24); out_str(o, "], r13\n"); }
+    if (n >= 4) { out_str(o, "    mov [rbp - "); out_u64(o, t->sret_tmp + 32); out_str(o, "], r14\n"); }
+    if (n >= 5) { out_str(o, "    mov [rbp - "); out_u64(o, t->sret_tmp + 40); out_str(o, "], r15\n"); }
+}
+void emit_x86_restore_callee(Out* o, XLocals* t) {
+    u64 n = t->maxdepth;
+    if (n > 5) { n = 5; }
+    if (n >= 1) { out_str(o, "    mov rbx, [rbp - "); out_u64(o, t->sret_tmp + 8);  out_str(o, "]\n"); }
+    if (n >= 2) { out_str(o, "    mov r12, [rbp - "); out_u64(o, t->sret_tmp + 16); out_str(o, "]\n"); }
+    if (n >= 3) { out_str(o, "    mov r13, [rbp - "); out_u64(o, t->sret_tmp + 24); out_str(o, "]\n"); }
+    if (n >= 4) { out_str(o, "    mov r14, [rbp - "); out_u64(o, t->sret_tmp + 32); out_str(o, "]\n"); }
+    if (n >= 5) { out_str(o, "    mov r15, [rbp - "); out_u64(o, t->sret_tmp + 40); out_str(o, "]\n"); }
+}
+
+
+
+
+
+
+
+
+u64 x_dep_max2(u64 a, u64 b) { if (a > b) { return a; } return b; }
+u64 x_dep_expr(Expr* e) {
+    if (e == 0) { return 0; }
+    match (*e) {
+        Expr::Binary(lhs, op, rhs) => {
+            return 1 + x_dep_max2(x_dep_expr(lhs), x_dep_expr(rhs));
+        }
+        Expr::Index(base, idx) => {
+            return 1 + x_dep_max2(x_dep_expr(base), x_dep_expr(idx));
+        }
+        Expr::Call(name, args, nargs) => {
+            u64 m = 0; u64 i = 0;
+            while (i < nargs) { m = x_dep_max2(m, x_dep_expr(args[i])); i = i + 1; }
+            return m;
+        }
+        Expr::EnumConstruct(name, vname, args, nargs) => {
+            u64 m = 0; u64 i = 0;
+            while (i < nargs) { m = x_dep_max2(m, x_dep_expr(args[i])); i = i + 1; }
+            return m;
+        }
+        Expr::Path(mods, nmods, args, nargs) => {
+            u64 m = 0; u64 i = 0;
+            while (i < nargs) { m = x_dep_max2(m, x_dep_expr(args[i])); i = i + 1; }
+            return m;
+        }
+        Expr::Member(base, field, dot) => { return x_dep_expr(base); }
+        Expr::AddrOf(inner) => { return x_dep_expr(inner); }
+        Expr::Deref(inner) => { return x_dep_expr(inner); }
+        Expr::Neg(inner) => { return x_dep_expr(inner); }
+        Expr::BitNot(inner) => { return x_dep_expr(inner); }
+        Expr::LogNot(inner) => { return x_dep_expr(inner); }
+        Expr::EnumAsInt(inner) => { return x_dep_expr(inner); }
+        Expr::AsCast(inner, ty) => { return x_dep_expr(inner); }
+        _ => { return 0; }
+    }
+}
+u64 x_dep_stmt(Stmt* s) {
+    if (s == 0) { return 0; }
+    match (*s) {
+        Stmt::VarDecl(name, ty, init) => { return x_dep_expr(init); }
+        Stmt::AssignStmt(name, value) => { return x_dep_expr(value); }
+        Stmt::ReturnStmt(value) => { return x_dep_expr(value); }
+        Stmt::ExprStmt(expr) => { return x_dep_expr(expr); }
+        Stmt::ForContinue(step) => { return x_dep_stmt(step); }
+        Stmt::DerefAssign(target, value) => {
+            return x_dep_max2(x_dep_expr(target), x_dep_expr(value));
+        }
+        Stmt::MemberAssign(base, field, dot, value) => {
+            return x_dep_max2(x_dep_expr(base), x_dep_expr(value));
+        }
+        Stmt::IndexStore(base, idx, value) => {
+            return 1 + x_dep_max2(x_dep_max2(x_dep_expr(base), x_dep_expr(idx)), x_dep_expr(value));
+        }
+        Stmt::IfStmt(cond, then_body, nthen, else_body, nelse) => {
+            u64 m = x_dep_expr(cond);
+            u64 i = 0;
+            while (i < nthen) { m = x_dep_max2(m, x_dep_stmt(then_body[i])); i = i + 1; }
+            i = 0;
+            while (i < nelse) { m = x_dep_max2(m, x_dep_stmt(else_body[i])); i = i + 1; }
+            return m;
+        }
+        Stmt::WhileStmt(cond, body, nbody) => {
+            u64 m = x_dep_expr(cond);
+            u64 i = 0;
+            while (i < nbody) { m = x_dep_max2(m, x_dep_stmt(body[i])); i = i + 1; }
+            return m;
+        }
+        Stmt::MatchStmt(expr, arms, nargs) => {
+            u64 m = x_dep_expr(expr);
+            u64 i = 0;
+            while (i < nargs) {
+                MatchArm* arm = arms[i];
+                u64 b = 0;
+                while (b < arm->nbody) { m = x_dep_max2(m, x_dep_stmt(arm->body[b])); b = b + 1; }
+                i = i + 1;
+            }
+            return m;
+        }
+        Stmt::BlockStmt(body, n) => {
+            u64 m = 0; u64 i = 0;
+            while (i < n) { m = x_dep_max2(m, x_dep_stmt(body[i])); i = i + 1; }
+            return m;
+        }
+        _ => { return 0; }
+    }
 }
 
 
@@ -8081,14 +8666,14 @@ void emit_x86_addr(Out* o, XLocals* t, Expr* e, u64 nparams) {
                 
                 emit_x86_addr(o, t, base, nparams);
             }
-            out_str(o, "    push rax\n");
+            emit_op_save(o, t);
             emit_x86_expr(o, t, idx, nparams);
             if (stride != 1) {
                 out_str(o, "    imul rax, ");
                 out_u64(o, stride);
                 out_str(o, "\n");
             }
-            out_str(o, "    pop rcx\n");
+            emit_op_restore_rcx(o, t);
             out_str(o, "    add rax, rcx\n");
         }
         Expr::Deref(inner) => {
@@ -8269,10 +8854,10 @@ void emit_x86_expr(Out* o, XLocals* t, Expr* e, u64 nparams) {
                 out_str(o, ":\n");
             } else {
                 emit_x86_expr(o, t, lhs, nparams);
-                out_str(o, "    push rax\n");
+                emit_op_save(o, t);
                 emit_x86_expr(o, t, rhs, nparams);
                 out_str(o, "    mov rcx, rax\n");
-                out_str(o, "    pop rax\n");
+                emit_op_restore_rax(o, t);
                 emit_x86_binop(o, op);
                 
 
@@ -8550,14 +9135,14 @@ void emit_x86_stmt(Out* o, XLocals* t, Stmt* s, u64 nparams) {
             } else {
                 emit_x86_addr(o, t, base, nparams);
             }
-            out_str(o, "    push rax\n");
+            emit_op_save(o, t);
             emit_x86_expr(o, t, idx, nparams);
             if (stride != 1) {
                 out_str(o, "    imul rax, ");
                 out_u64(o, stride);
                 out_str(o, "\n");
             }
-            out_str(o, "    pop rcx\n");
+            emit_op_restore_rcx(o, t);
             out_str(o, "    add rax, rcx\n");
             
 
@@ -8594,6 +9179,8 @@ void emit_x86_stmt(Out* o, XLocals* t, Stmt* s, u64 nparams) {
             }
             
 
+
+            emit_x86_restore_callee(o, t);
             out_str(o, "    leave\n");
             out_str(o, "    ret\n");
         }
@@ -8920,6 +9507,18 @@ void emit_x86_func(Out* o, FuncDecl* fd, Program* prog) {
     
 
 
+    u64 md = 0;
+    i = 0;
+    while (i < fd->nbody) {
+        u64 d = x_dep_stmt(fd->body[i]);
+        if (d > md) { md = d; }
+        i = i + 1;
+    }
+    locals.maxdepth = md;
+
+    
+
+
 
 
 
@@ -8984,13 +9583,18 @@ void emit_x86_func(Out* o, FuncDecl* fd, Program* prog) {
 
     out_str(o, "    push rbp\n");
     out_str(o, "    mov rbp, rsp\n");
-    u64 frame = locals.sret_tmp + 8;
+    u64 frame = locals.sret_tmp + 48;
     u64 frem = frame % 16;
     u64 target = 8;
     if (frem != target) { frame = frame + ((target + 16 - frem) % 16); }
     out_str(o, "    sub rsp, ");
     out_u64(o, frame);
     out_str(o, "\n");
+
+    
+
+
+    emit_x86_save_callee(o, &locals);
 
     
 
@@ -9031,6 +9635,7 @@ void emit_x86_func(Out* o, FuncDecl* fd, Program* prog) {
     }
 
     
+    emit_x86_restore_callee(o, &locals);
     out_str(o, "    leave\n");
     out_str(o, "    ret\n");
     xloc_free(&locals);
@@ -9442,6 +10047,10 @@ i32 main() {
 
     
     resolve_paths(&a, prog);
+
+    
+
+    inline_program(&a, prog);
 
     
 

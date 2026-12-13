@@ -572,6 +572,8 @@ struct XLocals {
     u64 maxbind;      /* max payload bindings used by any one match arm */
     u64 cur_bind;     /* bind base of the match currently being emitted */
     u64 match_depth;  /* current match nesting depth (for per-level bind regions) */
+    u64 edepth;       /* current expression-evaluation depth (operand-stack index) */
+    u64 maxdepth;     /* max operand-stack depth reached (how many callee regs to save) */
     u64 util_base;    /* 16-aligned rbp offset where utility slots begin */
     XTbl tb;          /* struct-size / field-offset table (program-wide) */
     /* Loop/match nesting stack for break/continue. Each depth records the
@@ -623,6 +625,8 @@ void xloc_init(XLocals* t) {
     t->maxbind = 0;
     t->cur_bind = 0;
     t->match_depth = 0;
+    t->edepth = 0;
+    t->maxdepth = 0;
     t->brk_lab = malloc(x_loop_max() * 8);
     t->cont_lab = malloc(x_loop_max() * 8);
     t->loop_depth = 0;
@@ -724,6 +728,160 @@ void xloc_free(XLocals* t) {
     free(t->sizes);
     free(t->brk_lab);
     free(t->cont_lab);
+}
+
+/* Register operand stack. Expression sub-results that used to be spilled with
+ * push/pop now live in CALLEE-SAVED registers, indexed by the current
+ * evaluation depth: depth 0..4 -> rbx, r12, r13, r14, r15; depth >= 5 falls
+ * back to the machine stack (balanced, so rsp stays put at call sites). Because
+ * these registers are callee-saved, a nested call preserves the pending operand
+ * -- the callee saves/restores them in its own prologue/epilogue. */
+void emit_op_save(ce::Out* o, XLocals* t) {
+    u64 d = t->edepth;
+    if (d == 0) { ce::out_str(o, "    mov rbx, rax\n"); }
+    else if (d == 1) { ce::out_str(o, "    mov r12, rax\n"); }
+    else if (d == 2) { ce::out_str(o, "    mov r13, rax\n"); }
+    else if (d == 3) { ce::out_str(o, "    mov r14, rax\n"); }
+    else if (d == 4) { ce::out_str(o, "    mov r15, rax\n"); }
+    else { ce::out_str(o, "    push rax\n"); }
+    t->edepth = d + 1;
+}
+void emit_op_restore_rax(ce::Out* o, XLocals* t) {
+    t->edepth = t->edepth - 1;
+    u64 d = t->edepth;
+    if (d == 0) { ce::out_str(o, "    mov rax, rbx\n"); }
+    else if (d == 1) { ce::out_str(o, "    mov rax, r12\n"); }
+    else if (d == 2) { ce::out_str(o, "    mov rax, r13\n"); }
+    else if (d == 3) { ce::out_str(o, "    mov rax, r14\n"); }
+    else if (d == 4) { ce::out_str(o, "    mov rax, r15\n"); }
+    else { ce::out_str(o, "    pop rax\n"); }
+}
+void emit_op_restore_rcx(ce::Out* o, XLocals* t) {
+    t->edepth = t->edepth - 1;
+    u64 d = t->edepth;
+    if (d == 0) { ce::out_str(o, "    mov rcx, rbx\n"); }
+    else if (d == 1) { ce::out_str(o, "    mov rcx, r12\n"); }
+    else if (d == 2) { ce::out_str(o, "    mov rcx, r13\n"); }
+    else if (d == 3) { ce::out_str(o, "    mov rcx, r14\n"); }
+    else if (d == 4) { ce::out_str(o, "    mov rcx, r15\n"); }
+    else { ce::out_str(o, "    pop rcx\n"); }
+}
+
+/* Save/restore the callee-saved operand-stack registers (rbx,r12,r13,r14,r15)
+ * around a whole function body, in fixed frame slots just below the sret result
+ * buffer (offsets sret_tmp+8 .. sret_tmp+40). Called once per function, not per
+ * iteration, so the cost is negligible. */
+void emit_x86_save_callee(ce::Out* o, XLocals* t) {
+    u64 n = t->maxdepth;
+    if (n > 5) { n = 5; }
+    if (n >= 1) { ce::out_str(o, "    mov [rbp - "); ce::out_u64(o, t->sret_tmp + 8);  ce::out_str(o, "], rbx\n"); }
+    if (n >= 2) { ce::out_str(o, "    mov [rbp - "); ce::out_u64(o, t->sret_tmp + 16); ce::out_str(o, "], r12\n"); }
+    if (n >= 3) { ce::out_str(o, "    mov [rbp - "); ce::out_u64(o, t->sret_tmp + 24); ce::out_str(o, "], r13\n"); }
+    if (n >= 4) { ce::out_str(o, "    mov [rbp - "); ce::out_u64(o, t->sret_tmp + 32); ce::out_str(o, "], r14\n"); }
+    if (n >= 5) { ce::out_str(o, "    mov [rbp - "); ce::out_u64(o, t->sret_tmp + 40); ce::out_str(o, "], r15\n"); }
+}
+void emit_x86_restore_callee(ce::Out* o, XLocals* t) {
+    u64 n = t->maxdepth;
+    if (n > 5) { n = 5; }
+    if (n >= 1) { ce::out_str(o, "    mov rbx, [rbp - "); ce::out_u64(o, t->sret_tmp + 8);  ce::out_str(o, "]\n"); }
+    if (n >= 2) { ce::out_str(o, "    mov r12, [rbp - "); ce::out_u64(o, t->sret_tmp + 16); ce::out_str(o, "]\n"); }
+    if (n >= 3) { ce::out_str(o, "    mov r13, [rbp - "); ce::out_u64(o, t->sret_tmp + 24); ce::out_str(o, "]\n"); }
+    if (n >= 4) { ce::out_str(o, "    mov r14, [rbp - "); ce::out_u64(o, t->sret_tmp + 32); ce::out_str(o, "]\n"); }
+    if (n >= 5) { ce::out_str(o, "    mov r15, [rbp - "); ce::out_u64(o, t->sret_tmp + 40); ce::out_str(o, "]\n"); }
+}
+
+/* Operand-stack depth analysis (pre-pass). Computes an UPPER BOUND on how many
+ * operand-stack registers (rbx,r12..r15) evaluating an expression/statement
+ * needs: the depth of the deepest Binary/Index nesting. This is >= the actual
+ * number of live operand saves (each save is one Binary/Index node on a path),
+ * so over-estimating is safe -- it only saves an extra callee register -- and
+ * lets emit_x86_save_callee/restore_callee skip registers a function never
+ * touches (e.g. a small helper with shallow expressions). */
+u64 x_dep_max2(u64 a, u64 b) { if (a > b) { return a; } return b; }
+u64 x_dep_expr(ast::Expr* e) {
+    if (e == 0) { return 0; }
+    match (*e) {
+        ast::Expr::Binary(lhs, op, rhs) => {
+            return 1 + x_dep_max2(x_dep_expr(lhs), x_dep_expr(rhs));
+        }
+        ast::Expr::Index(base, idx) => {
+            return 1 + x_dep_max2(x_dep_expr(base), x_dep_expr(idx));
+        }
+        ast::Expr::Call(name, args, nargs) => {
+            u64 m = 0; u64 i = 0;
+            while (i < nargs) { m = x_dep_max2(m, x_dep_expr(args[i])); i = i + 1; }
+            return m;
+        }
+        ast::Expr::EnumConstruct(name, vname, args, nargs) => {
+            u64 m = 0; u64 i = 0;
+            while (i < nargs) { m = x_dep_max2(m, x_dep_expr(args[i])); i = i + 1; }
+            return m;
+        }
+        ast::Expr::Path(mods, nmods, args, nargs) => {
+            u64 m = 0; u64 i = 0;
+            while (i < nargs) { m = x_dep_max2(m, x_dep_expr(args[i])); i = i + 1; }
+            return m;
+        }
+        ast::Expr::Member(base, field, dot) => { return x_dep_expr(base); }
+        ast::Expr::AddrOf(inner) => { return x_dep_expr(inner); }
+        ast::Expr::Deref(inner) => { return x_dep_expr(inner); }
+        ast::Expr::Neg(inner) => { return x_dep_expr(inner); }
+        ast::Expr::BitNot(inner) => { return x_dep_expr(inner); }
+        ast::Expr::LogNot(inner) => { return x_dep_expr(inner); }
+        ast::Expr::EnumAsInt(inner) => { return x_dep_expr(inner); }
+        ast::Expr::AsCast(inner, ty) => { return x_dep_expr(inner); }
+        _ => { return 0; }
+    }
+}
+u64 x_dep_stmt(ast::Stmt* s) {
+    if (s == 0) { return 0; }
+    match (*s) {
+        ast::Stmt::VarDecl(name, ty, init) => { return x_dep_expr(init); }
+        ast::Stmt::AssignStmt(name, value) => { return x_dep_expr(value); }
+        ast::Stmt::ReturnStmt(value) => { return x_dep_expr(value); }
+        ast::Stmt::ExprStmt(expr) => { return x_dep_expr(expr); }
+        ast::Stmt::ForContinue(step) => { return x_dep_stmt(step); }
+        ast::Stmt::DerefAssign(target, value) => {
+            return x_dep_max2(x_dep_expr(target), x_dep_expr(value));
+        }
+        ast::Stmt::MemberAssign(base, field, dot, value) => {
+            return x_dep_max2(x_dep_expr(base), x_dep_expr(value));
+        }
+        ast::Stmt::IndexStore(base, idx, value) => {
+            return 1 + x_dep_max2(x_dep_max2(x_dep_expr(base), x_dep_expr(idx)), x_dep_expr(value));
+        }
+        ast::Stmt::IfStmt(cond, then_body, nthen, else_body, nelse) => {
+            u64 m = x_dep_expr(cond);
+            u64 i = 0;
+            while (i < nthen) { m = x_dep_max2(m, x_dep_stmt(then_body[i])); i = i + 1; }
+            i = 0;
+            while (i < nelse) { m = x_dep_max2(m, x_dep_stmt(else_body[i])); i = i + 1; }
+            return m;
+        }
+        ast::Stmt::WhileStmt(cond, body, nbody) => {
+            u64 m = x_dep_expr(cond);
+            u64 i = 0;
+            while (i < nbody) { m = x_dep_max2(m, x_dep_stmt(body[i])); i = i + 1; }
+            return m;
+        }
+        ast::Stmt::MatchStmt(expr, arms, nargs) => {
+            u64 m = x_dep_expr(expr);
+            u64 i = 0;
+            while (i < nargs) {
+                ast::MatchArm* arm = arms[i];
+                u64 b = 0;
+                while (b < arm->nbody) { m = x_dep_max2(m, x_dep_stmt(arm->body[b])); b = b + 1; }
+                i = i + 1;
+            }
+            return m;
+        }
+        ast::Stmt::BlockStmt(body, n) => {
+            u64 m = 0; u64 i = 0;
+            while (i < n) { m = x_dep_max2(m, x_dep_stmt(body[i])); i = i + 1; }
+            return m;
+        }
+        _ => { return 0; }
+    }
 }
 
 /* Emit `mov rax, <imm>`, choosing `movabs` when the immediate does not fit in
@@ -1017,14 +1175,14 @@ void emit_x86_addr(ce::Out* o, XLocals* t, ast::Expr* e, u64 nparams) {
                 /* array local: base address is &base (the array's element 0) */
                 emit_x86_addr(o, t, base, nparams);
             }
-            ce::out_str(o, "    push rax\n");
+            emit_op_save(o, t);
             emit_x86_expr(o, t, idx, nparams);
             if (stride != 1) {
                 ce::out_str(o, "    imul rax, ");
                 ce::out_u64(o, stride);
                 ce::out_str(o, "\n");
             }
-            ce::out_str(o, "    pop rcx\n");
+            emit_op_restore_rcx(o, t);
             ce::out_str(o, "    add rax, rcx\n");
         }
         ast::Expr::Deref(inner) => {
@@ -1205,10 +1363,10 @@ void emit_x86_expr(ce::Out* o, XLocals* t, ast::Expr* e, u64 nparams) {
                 ce::out_str(o, ":\n");
             } else {
                 emit_x86_expr(o, t, lhs, nparams);
-                ce::out_str(o, "    push rax\n");
+                emit_op_save(o, t);
                 emit_x86_expr(o, t, rhs, nparams);
                 ce::out_str(o, "    mov rcx, rax\n");
-                ce::out_str(o, "    pop rax\n");
+                emit_op_restore_rax(o, t);
                 emit_x86_binop(o, op);
                 /* u32 auto-truncation: clear the high 32 bits after an op that
                  * can overflow (ADD/SUB/MUL/SHL) when an operand is u32, so the
@@ -1486,14 +1644,14 @@ void emit_x86_stmt(ce::Out* o, XLocals* t, ast::Stmt* s, u64 nparams) {
             } else {
                 emit_x86_addr(o, t, base, nparams);
             }
-            ce::out_str(o, "    push rax\n");
+            emit_op_save(o, t);
             emit_x86_expr(o, t, idx, nparams);
             if (stride != 1) {
                 ce::out_str(o, "    imul rax, ");
                 ce::out_u64(o, stride);
                 ce::out_str(o, "\n");
             }
-            ce::out_str(o, "    pop rcx\n");
+            emit_op_restore_rcx(o, t);
             ce::out_str(o, "    add rax, rcx\n");
             /* Spill to addr_slot, not save_rcx -- see MemberAssign. When value
              * is a call, emit_x86_call reuses save_rcx and would clobber the
@@ -1528,8 +1686,10 @@ void emit_x86_stmt(ce::Out* o, XLocals* t, ast::Stmt* s, u64 nparams) {
             } else {
                 emit_x86_expr(o, t, value, nparams);
             }
-            /* Return value is in rax; restore the frame and return now so an
-             * early `return` skips any trailing statements. */
+            /* Return value is in rax; restore the callee-saved registers and
+             * frame, then return now so an early `return` skips any trailing
+             * statements. */
+            emit_x86_restore_callee(o, t);
             ce::out_str(o, "    leave\n");
             ce::out_str(o, "    ret\n");
         }
@@ -1853,6 +2013,18 @@ void emit_x86_func(ce::Out* o, ast::FuncDecl* fd, ast::Program* prog) {
         i = i + 1;
     }
 
+    /* Operand-stack depth: how many callee-saved registers (rbx,r12..r15) the
+     * body's expressions need. Only these are saved/restored (see
+     * emit_x86_save_callee), so a shallow helper does not pay for unused regs. */
+    u64 md = 0;
+    i = 0;
+    while (i < fd->nbody) {
+        u64 d = x_dep_stmt(fd->body[i]);
+        if (d > md) { md = d; }
+        i = i + 1;
+    }
+    locals.maxdepth = md;
+
     /* Utility region (call-arg scratch + across-call rcx save slot) sits above
      * every named slot, starting at a 16-aligned rbp offset so the frame size
      * stays a multiple of 16 (keeping rsp 16-aligned at every call). Slots are
@@ -1920,13 +2092,18 @@ void emit_x86_func(ce::Out* o, ast::FuncDecl* fd, ast::Program* prog) {
      * fixed frame slots (never pushes), so rsp stays put through the body. */
     ce::out_str(o, "    push rbp\n");
     ce::out_str(o, "    mov rbp, rsp\n");
-    u64 frame = locals.sret_tmp + 8;
+    u64 frame = locals.sret_tmp + 48;
     u64 frem = frame % 16;
     u64 target = 8;
     if (frem != target) { frame = frame + ((target + 16 - frem) % 16); }
     ce::out_str(o, "    sub rsp, ");
     ce::out_u64(o, frame);
     ce::out_str(o, "\n");
+
+    /* Save the callee-saved operand-stack registers (rbx,r12..r15) into their
+     * fixed frame slots, so a callee that clobbers them restores the caller's
+     * pending operands. Restored at every epilogue (see restore_callee). */
+    emit_x86_save_callee(o, &locals);
 
     /* Store each incoming register argument into its parameter slot so the
      * body reads params exactly like locals (mov rax, [rbp - off]). For an
@@ -1966,7 +2143,8 @@ void emit_x86_func(ce::Out* o, ast::FuncDecl* fd, ast::Program* prog) {
         i = i + 1;
     }
 
-    /* Fall-through epilogue: restore the frame and return. */
+    /* Fall-through epilogue: restore the callee-saved registers and frame. */
+    emit_x86_restore_callee(o, &locals);
     ce::out_str(o, "    leave\n");
     ce::out_str(o, "    ret\n");
     xloc_free(&locals);

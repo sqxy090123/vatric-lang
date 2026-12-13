@@ -310,7 +310,11 @@ i32 main() {
     /* 2c) Resolve qualified `A::B` references now that the enum table is known. */
     ast::resolve_paths(&a, prog);
 
-    /* 2d) Phase A1: constant folding + dead code elimination. Done at the AST
+    /* 2d) Phase A2: inline small leaf functions (e.g. rotr). Runs before the
+     * fold so inlined constants such as `32 - 6` are simplified afterwards. */
+    ast::inline_program(&a, prog);
+
+    /* 2e) Phase A1: constant folding + dead code elimination. Done at the AST
      * level so the C, native x86 and VM backends all share the same pass. */
     ast::optimize_program(&a, prog);
 
