@@ -686,6 +686,17 @@ void emit_c_expr(CEmitCtx* cx, Out* o, ast::Expr* e) {
                 }
             }
         }
+        ast::Expr::ArrayLit(elems, n) => {
+            /* `{ e0, e1, ... }` -- C's array initialiser syntax, verbatim. */
+            out_str(o, "{ ");
+            u64 i = 0;
+            while (i < n) {
+                emit_c_expr(cx, o, elems[i]);
+                if (i + 1 < n) { out_str(o, ", "); }
+                i = i + 1;
+            }
+            out_str(o, " }");
+        }
         _ => { }
     }
 }

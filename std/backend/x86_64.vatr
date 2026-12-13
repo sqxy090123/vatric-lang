@@ -1776,6 +1776,41 @@ void emit_x86_stmt(ce::Out* o, XLocals* t, ast::Stmt* s, u64 nparams) {
              * the pass-1 sizing scan. */
             u64 off = xloc_add(t, name, ty);
             if (init != 0) {
+                u8 handled = 0;
+                match (*init) {
+                    ast::Expr::ArrayLit(elems, ne) => {
+                        /* Array initialiser: zero-fill the slot (so any trailing
+                         * elements stay 0, matching C), then store each element
+                         * at base + i*stride. stride is the ELEMENT size. */
+                        handled = 1;
+                        u64 i2 = xloc_idx(t, name);
+                        u64 sz = t->sizes[i2];
+                        u64 k = 0;
+                        while (k < sz) {
+                            ce::out_str(o, "    mov qword ptr [rbp - ");
+                            ce::out_u64(o, off - k);
+                            ce::out_str(o, "], 0\n");
+                            k = k + 8;
+                        }
+                        u64 stride = x_stride(&t->tb, ty);
+                        u64 j = 0;
+                        while (j < ne) {
+                            emit_x86_expr(o, t, elems[j], nparams);
+                            if (stride == 1) {
+                                ce::out_str(o, "    mov byte ptr [rbp - ");
+                                ce::out_u64(o, off - j);
+                                ce::out_str(o, "], al\n");
+                            } else {
+                                ce::out_str(o, "    mov [rbp - ");
+                                ce::out_u64(o, off - j * stride);
+                                ce::out_str(o, "], rax\n");
+                            }
+                            j = j + 1;
+                        }
+                    }
+                    _ => { }
+                }
+                if (handled == 0) {
                 if (x_is_struct(&t->tb, ty) != 0) {
                     /* Struct-by-value init: copy the source struct's bytes
                      * into the destination local (address model). */
@@ -1792,14 +1827,18 @@ void emit_x86_stmt(ce::Out* o, XLocals* t, ast::Stmt* s, u64 nparams) {
                     ce::out_u64(o, off);
                     ce::out_str(o, "], rax\n");
                 }
+                }
             } else {
-                /* Zero-fill the slot (struct/array locals occupy >8 bytes). */
+                /* Zero-fill the slot. Struct/array locals grow UPWARD from
+                 * [rbp-off] (field/element 0 at [rbp-off], the next at
+                 * [rbp-(off-stride)]), matching xloc_add's [off-sz+1 .. off]
+                 * reservation, so zero the bytes at off, off-8, ... */
                 u64 i2 = xloc_idx(t, name);
                 u64 sz = t->sizes[i2];
                 u64 k = 0;
                 while (k < sz) {
                     ce::out_str(o, "    mov qword ptr [rbp - ");
-                    ce::out_u64(o, off + k);
+                    ce::out_u64(o, off - k);
                     ce::out_str(o, "], 0\n");
                     k = k + 8;
                 }

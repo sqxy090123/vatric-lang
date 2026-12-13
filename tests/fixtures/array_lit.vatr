@@ -1,0 +1,17 @@
+/* array_lit.vatr -- local array literal initialisation.
+ *
+ * `[i64; 4] K = { ... };` must be lowered to per-element stores on every
+ * backend, and the elements must read back correctly. Sums the four SHA-256 K
+ * constants: (0x428a2f98 + 0x71374491 + 0xb5c0fbcf + 0xe9b5dba5) & 0xFF = 157.
+ */
+
+i64 main() {
+    [i64; 4] K = { 0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5 };
+    i64 s = 0;
+    i64 i = 0;
+    while (i < 4) {
+        s = s + K[i];
+        i = i + 1;
+    }
+    return s;
+}

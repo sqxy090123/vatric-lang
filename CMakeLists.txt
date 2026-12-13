@@ -101,3 +101,9 @@ add_test(NAME consts
     COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_consts.sh
     $<TARGET_FILE:vatricc> $<TARGET_FILE:vatrvm>)
 
+# Local array literal initialisation (`[T; N] name = { ... };`) on the
+# self-hosted compiler: elements must read back correctly on native, C and VM.
+add_test(NAME array_lit
+    COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_array_lit.sh
+    $<TARGET_FILE:vatricc> $<TARGET_FILE:vatrvm>)
+

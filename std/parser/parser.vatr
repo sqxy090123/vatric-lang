@@ -847,6 +847,32 @@ ast::Stmt* parse_match_stmt(Parser* p) {
  * node. Codegen reads the size back out of the string to reserve that many
  * contiguous slots; Cemit emits `elem_ty name[size];`. Requires a compile-time
  * integer-literal size (baked into the type string). */
+/* `{ e0, e1, ... }` -- an array initialiser. Returns an Expr::ArrayLit; each
+ * backend lowers it to per-element stores into the array's stack slot. A
+ * trailing comma is allowed. */
+ast::Expr* parse_array_literal(Parser* p) {
+    p_expect(p, lx::TokenKind::LBRACE, "expected '{' to open array initialiser");
+    if (p->failed != 0) { return 0; }
+    ast::Expr** elems = ast::new_expr_array(p->a, p->toks->length);
+    u64 n = 0;
+    if (p_check(p, lx::TokenKind::RBRACE) == 0) {
+        while (true) {
+            ast::Expr* e = parse_expr(p);
+            if (p->failed != 0) { return 0; }
+            elems[n] = e;
+            n = n + 1;
+            if (p_match(p, lx::TokenKind::COMMA) != 0) {
+                if (p_check(p, lx::TokenKind::RBRACE) != 0) { break; }
+                continue;
+            }
+            break;
+        }
+    }
+    p_expect(p, lx::TokenKind::RBRACE, "expected '}' to close array initialiser");
+    if (p->failed != 0) { return 0; }
+    return ast::new_array_lit(p->a, elems, n);
+}
+
 ast::Stmt* parse_array_decl(Parser* p) {
     p_advance(p); /* '[' */
     byte* elem = p_typename(p);
@@ -861,6 +887,12 @@ ast::Stmt* parse_array_decl(Parser* p) {
     if (p->failed != 0) { return 0; }
     lx::Token name = p_expect(p, lx::TokenKind::IDENT, "expected variable name after array type");
     if (p->failed != 0) { return 0; }
+    ast::Expr* init = 0;
+    if (p_check(p, lx::TokenKind::EQUAL) != 0) {
+        p_advance(p); /* '=' */
+        init = parse_array_literal(p);
+        if (p->failed != 0) { return 0; }
+    }
     p_expect(p, lx::TokenKind::SEMI, "expected ';' after array declaration");
     if (p->failed != 0) { return 0; }
     i64 nsize = 0;
@@ -908,7 +940,7 @@ ast::Stmt* parse_array_decl(Parser* p) {
     }
     tystr[k] = ']'; k = k + 1;
     tystr[k] = 0;
-    return ast::new_var_decl(p->a, name.value, tystr, 0);
+    return ast::new_var_decl(p->a, name.value, tystr, init);
 }
 
 /* Token at a lookahead offset from the cursor (an EOF token if past the end).

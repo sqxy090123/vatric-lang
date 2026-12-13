@@ -42,7 +42,10 @@ enum Expr {
     EnumAsInt(Expr*),
     AsCast(Expr*, byte*)   /* `expr as ty` -- carries the target type; codegen
                             * lowers f64<->i64 (F2I/I2F) or pass-through */,
-    Path(byte**, u64, Expr**, u64)
+    Path(byte**, u64, Expr**, u64),
+    ArrayLit(Expr**, u64)   /* `{ e0, e1, ... }` -- an array initialiser. It only
+                             * ever appears as a VarDecl init; each backend lowers
+                             * it to per-element stores into the array slot. */
 }
 
 /* Statements. */
@@ -266,6 +269,13 @@ Expr* new_enum_construct(mem::Arena* a, byte* enum_name, byte* variant_name,
 Expr* new_path(mem::Arena* a, byte** segs, u64 nsegs, Expr** args, u64 nargs) {
     Expr* e = mem::arena_alloc(a, node_sz());
     *e = Expr::Path(segs, nsegs, args, nargs);
+    return e;
+}
+
+/* `{ e0, e1, ... }` array initialiser. */
+Expr* new_array_lit(mem::Arena* a, Expr** elems, u64 n) {
+    Expr* e = mem::arena_alloc(a, node_sz());
+    *e = Expr::ArrayLit(elems, n);
     return e;
 }
 
@@ -538,6 +548,11 @@ Expr* resolve_expr(mem::Arena* a, Program* p, Expr* e) {
         }
         Expr::EnumAsInt(inner) => { return new_enum_as_int(a, resolve_expr(a, p, inner)); }
         Expr::AsCast(inner, ty) => { return new_as_cast(a, resolve_expr(a, p, inner), ty); }
+        Expr::ArrayLit(elems, n) => {
+            u64 i = 0;
+            while (i < n) { elems[i] = resolve_expr(a, p, elems[i]); i = i + 1; }
+            return new_array_lit(a, elems, n);
+        }
         _ => { return e; }
     }
 }
@@ -761,6 +776,11 @@ Expr* opt_expr(mem::Arena* a, Expr* e) {
         }
         Expr::EnumAsInt(inner) => { return new_enum_as_int(a, opt_expr(a, inner)); }
         Expr::AsCast(inner, ty) => { return new_as_cast(a, opt_expr(a, inner), ty); }
+        Expr::ArrayLit(elems, n) => {
+            u64 i = 0;
+            while (i < n) { elems[i] = opt_expr(a, elems[i]); i = i + 1; }
+            return new_array_lit(a, elems, n);
+        }
         _ => { return e; }
     }
 }
@@ -926,6 +946,11 @@ u64 inl_count_expr(Expr* e) {
         Expr::LogNot(x) => { return 1 + inl_count_expr(x); }
         Expr::EnumAsInt(x) => { return 1 + inl_count_expr(x); }
         Expr::AsCast(x, ty) => { return 1 + inl_count_expr(x); }
+        Expr::ArrayLit(elems, n) => {
+            u64 s = 0; u64 i = 0;
+            while (i < n) { s = s + inl_count_expr(elems[i]); i = i + 1; }
+            return s;
+        }
         Expr::Call(name, args, n) => {
             u64 s = 1; u64 i = 0;
             while (i < n) { s = s + inl_count_expr(args[i]); i = i + 1; }
@@ -1001,6 +1026,11 @@ u8 inl_has_call_expr(Expr* e) {
         Expr::LogNot(x) => { return inl_has_call_expr(x); }
         Expr::EnumAsInt(x) => { return inl_has_call_expr(x); }
         Expr::AsCast(x, ty) => { return inl_has_call_expr(x); }
+        Expr::ArrayLit(elems, n) => {
+            u64 i = 0;
+            while (i < n) { if (inl_has_call_expr(elems[i]) != 0) { return 1; } i = i + 1; }
+            return 0;
+        }
         Expr::EnumConstruct(en, vn, args, n) => {
             u8 h = 0; u64 i = 0;
             while (i < n) { h = inl_or(h, inl_has_call_expr(args[i])); i = i + 1; }
@@ -1211,6 +1241,11 @@ Expr* inl_expr(mem::Arena* a, InlineTbl* t, Expr* e) {
         Expr::LogNot(x) => { return new_lognot(a, inl_expr(a, t, x)); }
         Expr::EnumAsInt(x) => { return new_enum_as_int(a, inl_expr(a, t, x)); }
         Expr::AsCast(x, ty) => { return new_as_cast(a, inl_expr(a, t, x), ty); }
+        Expr::ArrayLit(elems, n) => {
+            Expr** na = new_expr_array(a, n); u64 i = 0;
+            while (i < n) { na[i] = inl_expr(a, t, elems[i]); i = i + 1; }
+            return new_array_lit(a, na, n);
+        }
         Expr::EnumConstruct(en, vn, args, n) => {
             Expr** na = new_expr_array(a, n); u64 i = 0;
             while (i < n) { na[i] = inl_expr(a, t, args[i]); i = i + 1; }

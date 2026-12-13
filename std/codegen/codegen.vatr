@@ -1656,6 +1656,35 @@ void emit_stmt(VecU8* c, Ctx* ctx, ast::Stmt* s) {
             /* Strict typing: an f64 initializer cannot be assigned to a
              * non-f64 (integer) variable -- no implicit conversion. */
             if (init != 0) {
+                u8 handled = 0;
+                match (*init) {
+                    ast::Expr::ArrayLit(elems, ne) => {
+                        /* Array initialiser: the array occupies N contiguous
+                         * slots (element i at slot+i). Zero every slot first so
+                         * a short initialiser leaves the tail 0 (matching C),
+                         * then store each provided element. */
+                        handled = 1;
+                        u64 nsl = size_of_type(ctx, ty) / 8;
+                        if (nsl < 1) { nsl = 1; }
+                        u64 zj = 0;
+                        while (zj < nsl) {
+                            emit_u8(c, op_push_u64());
+                            emit_u64(c, 0);
+                            emit_u8(c, op_store());
+                            emit_slot(c, slot + zj);
+                            zj = zj + 1;
+                        }
+                        u64 j = 0;
+                        while (j < ne) {
+                            emit_expr(c, ctx, elems[j]);
+                            emit_u8(c, op_store());
+                            emit_slot(c, slot + j);
+                            j = j + 1;
+                        }
+                    }
+                    _ => { }
+                }
+                if (handled == 0) {
                 u8 declf = 0;
                 if (lx::streq(ty, "f64") != 0) { declf = 1; }
                 u8 initf = expr_is_float(ctx, init);
@@ -1667,6 +1696,7 @@ void emit_stmt(VecU8* c, Ctx* ctx, ast::Stmt* s) {
                 emit_expr(c, ctx, init);
                 emit_u8(c, op_store());
                 emit_slot(c, slot);
+                }
             }
         }
         ast::Stmt::AssignStmt(name, value) => {

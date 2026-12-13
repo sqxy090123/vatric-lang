@@ -643,7 +643,10 @@ enum Expr {
     EnumAsInt(Expr*),
     AsCast(Expr*, byte*)   
 ,
-    Path(byte**, u64, Expr**, u64)
+    Path(byte**, u64, Expr**, u64),
+    ArrayLit(Expr**, u64)   
+
+
 }
 
 
@@ -867,6 +870,13 @@ Expr* new_enum_construct(Arena* a, byte* enum_name, byte* variant_name,
 Expr* new_path(Arena* a, byte** segs, u64 nsegs, Expr** args, u64 nargs) {
     Expr* e = arena_alloc(a, node_sz());
     *e = Expr::Path(segs, nsegs, args, nargs);
+    return e;
+}
+
+
+Expr* new_array_lit(Arena* a, Expr** elems, u64 n) {
+    Expr* e = arena_alloc(a, node_sz());
+    *e = Expr::ArrayLit(elems, n);
     return e;
 }
 
@@ -1139,6 +1149,11 @@ Expr* resolve_expr(Arena* a, Program* p, Expr* e) {
         }
         Expr::EnumAsInt(inner) => { return new_enum_as_int(a, resolve_expr(a, p, inner)); }
         Expr::AsCast(inner, ty) => { return new_as_cast(a, resolve_expr(a, p, inner), ty); }
+        Expr::ArrayLit(elems, n) => {
+            u64 i = 0;
+            while (i < n) { elems[i] = resolve_expr(a, p, elems[i]); i = i + 1; }
+            return new_array_lit(a, elems, n);
+        }
         _ => { return e; }
     }
 }
@@ -1362,6 +1377,11 @@ Expr* opt_expr(Arena* a, Expr* e) {
         }
         Expr::EnumAsInt(inner) => { return new_enum_as_int(a, opt_expr(a, inner)); }
         Expr::AsCast(inner, ty) => { return new_as_cast(a, opt_expr(a, inner), ty); }
+        Expr::ArrayLit(elems, n) => {
+            u64 i = 0;
+            while (i < n) { elems[i] = opt_expr(a, elems[i]); i = i + 1; }
+            return new_array_lit(a, elems, n);
+        }
         _ => { return e; }
     }
 }
@@ -1527,6 +1547,11 @@ u64 inl_count_expr(Expr* e) {
         Expr::LogNot(x) => { return 1 + inl_count_expr(x); }
         Expr::EnumAsInt(x) => { return 1 + inl_count_expr(x); }
         Expr::AsCast(x, ty) => { return 1 + inl_count_expr(x); }
+        Expr::ArrayLit(elems, n) => {
+            u64 s = 0; u64 i = 0;
+            while (i < n) { s = s + inl_count_expr(elems[i]); i = i + 1; }
+            return s;
+        }
         Expr::Call(name, args, n) => {
             u64 s = 1; u64 i = 0;
             while (i < n) { s = s + inl_count_expr(args[i]); i = i + 1; }
@@ -1602,6 +1627,11 @@ u8 inl_has_call_expr(Expr* e) {
         Expr::LogNot(x) => { return inl_has_call_expr(x); }
         Expr::EnumAsInt(x) => { return inl_has_call_expr(x); }
         Expr::AsCast(x, ty) => { return inl_has_call_expr(x); }
+        Expr::ArrayLit(elems, n) => {
+            u64 i = 0;
+            while (i < n) { if (inl_has_call_expr(elems[i]) != 0) { return 1; } i = i + 1; }
+            return 0;
+        }
         Expr::EnumConstruct(en, vn, args, n) => {
             u8 h = 0; u64 i = 0;
             while (i < n) { h = inl_or(h, inl_has_call_expr(args[i])); i = i + 1; }
@@ -1812,6 +1842,11 @@ Expr* inl_expr(Arena* a, InlineTbl* t, Expr* e) {
         Expr::LogNot(x) => { return new_lognot(a, inl_expr(a, t, x)); }
         Expr::EnumAsInt(x) => { return new_enum_as_int(a, inl_expr(a, t, x)); }
         Expr::AsCast(x, ty) => { return new_as_cast(a, inl_expr(a, t, x), ty); }
+        Expr::ArrayLit(elems, n) => {
+            Expr** na = new_expr_array(a, n); u64 i = 0;
+            while (i < n) { na[i] = inl_expr(a, t, elems[i]); i = i + 1; }
+            return new_array_lit(a, na, n);
+        }
         Expr::EnumConstruct(en, vn, args, n) => {
             Expr** na = new_expr_array(a, n); u64 i = 0;
             while (i < n) { na[i] = inl_expr(a, t, args[i]); i = i + 1; }
@@ -2746,6 +2781,32 @@ Stmt* parse_match_stmt(Parser* p) {
 
 
 
+
+
+
+Expr* parse_array_literal(Parser* p) {
+    p_expect(p, TokenKind::LBRACE, "expected '{' to open array initialiser");
+    if (p->failed != 0) { return 0; }
+    Expr** elems = new_expr_array(p->a, p->toks->length);
+    u64 n = 0;
+    if (p_check(p, TokenKind::RBRACE) == 0) {
+        while (true) {
+            Expr* e = parse_expr(p);
+            if (p->failed != 0) { return 0; }
+            elems[n] = e;
+            n = n + 1;
+            if (p_match(p, TokenKind::COMMA) != 0) {
+                if (p_check(p, TokenKind::RBRACE) != 0) { break; }
+                continue;
+            }
+            break;
+        }
+    }
+    p_expect(p, TokenKind::RBRACE, "expected '}' to close array initialiser");
+    if (p->failed != 0) { return 0; }
+    return new_array_lit(p->a, elems, n);
+}
+
 Stmt* parse_array_decl(Parser* p) {
     p_advance(p); 
     byte* elem = p_typename(p);
@@ -2760,6 +2821,12 @@ Stmt* parse_array_decl(Parser* p) {
     if (p->failed != 0) { return 0; }
     Token name = p_expect(p, TokenKind::IDENT, "expected variable name after array type");
     if (p->failed != 0) { return 0; }
+    Expr* init = 0;
+    if (p_check(p, TokenKind::EQUAL) != 0) {
+        p_advance(p); 
+        init = parse_array_literal(p);
+        if (p->failed != 0) { return 0; }
+    }
     p_expect(p, TokenKind::SEMI, "expected ';' after array declaration");
     if (p->failed != 0) { return 0; }
     i64 nsize = 0;
@@ -2807,7 +2874,7 @@ Stmt* parse_array_decl(Parser* p) {
     }
     tystr[k] = ']'; k = k + 1;
     tystr[k] = 0;
-    return new_var_decl(p->a, name.value, tystr, 0);
+    return new_var_decl(p->a, name.value, tystr, init);
 }
 
 
@@ -5241,6 +5308,35 @@ void emit_stmt(VecU8* c, Ctx* ctx, Stmt* s) {
             
 
             if (init != 0) {
+                u8 handled = 0;
+                match (*init) {
+                    Expr::ArrayLit(elems, ne) => {
+                        
+
+
+
+                        handled = 1;
+                        u64 nsl = size_of_type(ctx, ty) / 8;
+                        if (nsl < 1) { nsl = 1; }
+                        u64 zj = 0;
+                        while (zj < nsl) {
+                            emit_u8(c, op_push_u64());
+                            emit_u64(c, 0);
+                            emit_u8(c, op_store());
+                            emit_slot(c, slot + zj);
+                            zj = zj + 1;
+                        }
+                        u64 j = 0;
+                        while (j < ne) {
+                            emit_expr(c, ctx, elems[j]);
+                            emit_u8(c, op_store());
+                            emit_slot(c, slot + j);
+                            j = j + 1;
+                        }
+                    }
+                    _ => { }
+                }
+                if (handled == 0) {
                 u8 declf = 0;
                 if (streq(ty, "f64") != 0) { declf = 1; }
                 u8 initf = expr_is_float(ctx, init);
@@ -5252,6 +5348,7 @@ void emit_stmt(VecU8* c, Ctx* ctx, Stmt* s) {
                 emit_expr(c, ctx, init);
                 emit_u8(c, op_store());
                 emit_slot(c, slot);
+                }
             }
         }
         Stmt::AssignStmt(name, value) => {
@@ -7069,6 +7166,17 @@ void emit_c_expr(CEmitCtx* cx, Out* o, Expr* e) {
                     out_str(o, ")");
                 }
             }
+        }
+        Expr::ArrayLit(elems, n) => {
+            
+            out_str(o, "{ ");
+            u64 i = 0;
+            while (i < n) {
+                emit_c_expr(cx, o, elems[i]);
+                if (i + 1 < n) { out_str(o, ", "); }
+                i = i + 1;
+            }
+            out_str(o, " }");
         }
         _ => { }
     }
@@ -9375,6 +9483,41 @@ void emit_x86_stmt(Out* o, XLocals* t, Stmt* s, u64 nparams) {
 
             u64 off = xloc_add(t, name, ty);
             if (init != 0) {
+                u8 handled = 0;
+                match (*init) {
+                    Expr::ArrayLit(elems, ne) => {
+                        
+
+
+                        handled = 1;
+                        u64 i2 = xloc_idx(t, name);
+                        u64 sz = t->sizes[i2];
+                        u64 k = 0;
+                        while (k < sz) {
+                            out_str(o, "    mov qword ptr [rbp - ");
+                            out_u64(o, off - k);
+                            out_str(o, "], 0\n");
+                            k = k + 8;
+                        }
+                        u64 stride = x_stride(&t->tb, ty);
+                        u64 j = 0;
+                        while (j < ne) {
+                            emit_x86_expr(o, t, elems[j], nparams);
+                            if (stride == 1) {
+                                out_str(o, "    mov byte ptr [rbp - ");
+                                out_u64(o, off - j);
+                                out_str(o, "], al\n");
+                            } else {
+                                out_str(o, "    mov [rbp - ");
+                                out_u64(o, off - j * stride);
+                                out_str(o, "], rax\n");
+                            }
+                            j = j + 1;
+                        }
+                    }
+                    _ => { }
+                }
+                if (handled == 0) {
                 if (x_is_struct(&t->tb, ty) != 0) {
                     
 
@@ -9391,14 +9534,18 @@ void emit_x86_stmt(Out* o, XLocals* t, Stmt* s, u64 nparams) {
                     out_u64(o, off);
                     out_str(o, "], rax\n");
                 }
+                }
             } else {
                 
+
+
+
                 u64 i2 = xloc_idx(t, name);
                 u64 sz = t->sizes[i2];
                 u64 k = 0;
                 while (k < sz) {
                     out_str(o, "    mov qword ptr [rbp - ");
-                    out_u64(o, off + k);
+                    out_u64(o, off - k);
                     out_str(o, "], 0\n");
                     k = k + 8;
                 }
