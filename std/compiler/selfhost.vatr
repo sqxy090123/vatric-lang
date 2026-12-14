@@ -9294,6 +9294,68 @@ void emit_x86_store_value(Out* o, XLocals* t, Expr* value, u64 nparams, byte* ty
 
 
 
+
+
+
+
+i64 x_intlit_val(Expr* e) {
+    match (*e) {
+        Expr::IntLit(v) => { return v; }
+        _ => { return 0; }
+    }
+}
+
+
+
+
+
+u8 x_expr_eq(Expr* a, Expr* b) {
+    match (*a) {
+        Expr::IntLit(av) => {
+            match (*b) {
+                Expr::IntLit(bv) => { if (av == bv) { return 1; } return 0; }
+                _ => { return 0; }
+            }
+        }
+        Expr::Var(an) => {
+            match (*b) {
+                Expr::Var(bn) => { if (streq(an, bn) != 0) { return 1; } return 0; }
+                _ => { return 0; }
+            }
+        }
+        Expr::Binary(al, ao, ar) => {
+            match (*b) {
+                Expr::Binary(bl, bo, br) => {
+                    if (ao != bo) { return 0; }
+                    if (x_expr_eq(al, bl) == 0) { return 0; }
+                    return x_expr_eq(ar, br);
+                }
+                _ => { return 0; }
+            }
+        }
+        Expr::Index(ab, ai) => {
+            match (*b) {
+                Expr::Index(bb, bi) => {
+                    if (x_expr_eq(ab, bb) == 0) { return 0; }
+                    return x_expr_eq(ai, bi);
+                }
+                _ => { return 0; }
+            }
+        }
+        Expr::Member(ab, af, ad) => {
+            match (*b) {
+                Expr::Member(bb, bf, bd) => {
+                    if (ad != bd) { return 0; }
+                    if (streq(af, bf) == 0) { return 0; }
+                    return x_expr_eq(ab, bb);
+                }
+                _ => { return 0; }
+            }
+        }
+        _ => { return 0; }
+    }
+}
+
 void emit_x86_expr(Out* o, XLocals* t, Expr* e, u64 nparams) {
     
 
@@ -9415,18 +9477,95 @@ void emit_x86_expr(Out* o, XLocals* t, Expr* e, u64 nparams) {
                 out_u64(o, end_lab);
                 out_str(o, ":\n");
             } else {
-                emit_x86_expr(o, t, lhs, nparams);
-                emit_op_save(o, t);
-                emit_x86_expr(o, t, rhs, nparams);
-                out_str(o, "    mov rcx, rax\n");
-                emit_op_restore_rax(o, t);
-                emit_x86_binop(o, op);
                 
 
 
-                if ((x_expr_is_u32(t, lhs) != 0 || x_expr_is_u32(t, rhs) != 0)
-                    && x_u32_op_needs_mask(op) != 0) {
-                    out_str(o, "    mov eax, eax\n");
+
+
+
+
+
+
+
+
+
+
+
+                u8 handled = 0;
+                if (op == BinOp::OP_BITOR) {
+                    match (*lhs) {
+                        Expr::Binary(ll, lop, lr) => {
+                            match (*rhs) {
+                                Expr::Binary(rl, rop, rr) => {
+                                    
+                                    if (handled == 0 && lop == BinOp::OP_BITAND && rop == BinOp::OP_SHL) {
+                                        match (*ll) {
+                                            Expr::Binary(al, aop, ar) => {
+                                                if (aop == BinOp::OP_SHR) {
+                                                    i64 rn = x_intlit_val(ar);
+                                                    i64 rm = x_intlit_val(rr);
+                                                    i64 rmask = x_intlit_val(lr);
+                                                    if (rn >= 1 && rn <= 63 && rm >= 1 && rm <= 63 && rn + rm == 64) {
+                                                        if (rmask == (1 << rm) - 1) {
+                                                            if (x_expr_eq(al, rl) != 0 && x_prom_expr_bad(al) == 0) {
+                                                                emit_x86_expr(o, t, al, nparams);
+                                                                out_str(o, "    ror rax, ");
+                                                                out_i64(o, rn);
+                                                                out_str(o, "\n");
+                                                                handled = 1;
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                    
+                                    if (handled == 0 && lop == BinOp::OP_SHL && rop == BinOp::OP_BITAND) {
+                                        i64 rn = x_intlit_val(lr);
+                                        i64 rmask = x_intlit_val(rr);
+                                        match (*rl) {
+                                            Expr::Binary(bl, bop, br) => {
+                                                if (bop == BinOp::OP_SHR) {
+                                                    i64 rm = x_intlit_val(br);
+                                                    if (rn >= 1 && rn <= 63 && rm >= 1 && rm <= 63 && rn + rm == 64) {
+                                                        if (rmask == (1 << rn) - 1) {
+                                                            if (x_expr_eq(ll, bl) != 0 && x_prom_expr_bad(ll) == 0) {
+                                                                emit_x86_expr(o, t, ll, nparams);
+                                                                out_str(o, "    rol rax, ");
+                                                                out_i64(o, rn);
+                                                                out_str(o, "\n");
+                                                                handled = 1;
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if (handled == 0) {
+                    emit_x86_expr(o, t, lhs, nparams);
+                    emit_op_save(o, t);
+                    emit_x86_expr(o, t, rhs, nparams);
+                    out_str(o, "    mov rcx, rax\n");
+                    emit_op_restore_rax(o, t);
+                    emit_x86_binop(o, op);
+                    
+
+
+                    if ((x_expr_is_u32(t, lhs) != 0 || x_expr_is_u32(t, rhs) != 0)
+                        && x_u32_op_needs_mask(op) != 0) {
+                        out_str(o, "    mov eax, eax\n");
+                    }
                 }
             }
         }

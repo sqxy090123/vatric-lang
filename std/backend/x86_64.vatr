@@ -1530,6 +1530,68 @@ void emit_x86_store_value(ce::Out* o, XLocals* t, ast::Expr* value, u64 nparams,
  * spilled: lhs -> rax, `push rax`, rhs -> rax, `mov rcx, rax`, `pop rax`, so
  * arbitrary nesting depth works with no register allocation (each level's lhs
  * is saved on the machine stack while its rhs is computed). */
+/* Extract an integer literal's value, or 0 when `e` is not an IntLit. Rotation
+ * shift amounts are 1..63 and masks are >= 1, so 0 is a safe "not a literal"
+ * sentinel (a negated decimal literal like -1 types as unsigned in this
+ * language, so it can't be used here). */
+i64 x_intlit_val(ast::Expr* e) {
+    match (*e) {
+        ast::Expr::IntLit(v) => { return v; }
+        _ => { return 0; }
+    }
+}
+
+/* Structural equality of two expression trees (used to confirm the two halves
+ * of a mask-safe rotation share the same operand, e.g. `V[d]^V[a]`). Only the
+ * pure node kinds the rotation can contain are compared; anything else is
+ * reported unequal so the optimization simply doesn't fire (stays conservative). */
+u8 x_expr_eq(ast::Expr* a, ast::Expr* b) {
+    match (*a) {
+        ast::Expr::IntLit(av) => {
+            match (*b) {
+                ast::Expr::IntLit(bv) => { if (av == bv) { return 1; } return 0; }
+                _ => { return 0; }
+            }
+        }
+        ast::Expr::Var(an) => {
+            match (*b) {
+                ast::Expr::Var(bn) => { if (lx::streq(an, bn) != 0) { return 1; } return 0; }
+                _ => { return 0; }
+            }
+        }
+        ast::Expr::Binary(al, ao, ar) => {
+            match (*b) {
+                ast::Expr::Binary(bl, bo, br) => {
+                    if (ao != bo) { return 0; }
+                    if (x_expr_eq(al, bl) == 0) { return 0; }
+                    return x_expr_eq(ar, br);
+                }
+                _ => { return 0; }
+            }
+        }
+        ast::Expr::Index(ab, ai) => {
+            match (*b) {
+                ast::Expr::Index(bb, bi) => {
+                    if (x_expr_eq(ab, bb) == 0) { return 0; }
+                    return x_expr_eq(ai, bi);
+                }
+                _ => { return 0; }
+            }
+        }
+        ast::Expr::Member(ab, af, ad) => {
+            match (*b) {
+                ast::Expr::Member(bb, bf, bd) => {
+                    if (ad != bd) { return 0; }
+                    if (lx::streq(af, bf) == 0) { return 0; }
+                    return x_expr_eq(ab, bb);
+                }
+                _ => { return 0; }
+            }
+        }
+        _ => { return 0; }
+    }
+}
+
 void emit_x86_expr(ce::Out* o, XLocals* t, ast::Expr* e, u64 nparams) {
     /* Null-expression guard: statements like `return;` (no value) and some
      * statement forms carry a null Expr*. The C backend guards `if (e == 0)`
@@ -1651,18 +1713,95 @@ void emit_x86_expr(ce::Out* o, XLocals* t, ast::Expr* e, u64 nparams) {
                 ce::out_u64(o, end_lab);
                 ce::out_str(o, ":\n");
             } else {
-                emit_x86_expr(o, t, lhs, nparams);
-                emit_op_save(o, t);
-                emit_x86_expr(o, t, rhs, nparams);
-                ce::out_str(o, "    mov rcx, rax\n");
-                emit_op_restore_rax(o, t);
-                emit_x86_binop(o, op);
-                /* u32 auto-truncation: clear the high 32 bits after an op that
-                 * can overflow (ADD/SUB/MUL/SHL) when an operand is u32, so the
-                 * result wraps like the VM/C backends. */
-                if ((x_expr_is_u32(t, lhs) != 0 || x_expr_is_u32(t, rhs) != 0)
-                    && x_u32_op_needs_mask(op) != 0) {
-                    ce::out_str(o, "    mov eax, eax\n");
+                /* --- rotr/rotl mask-pattern -> single ror/rol ---------------
+                 * A BLAKE2b-style logical rotation is written mask-safe because
+                 * the native `>>` is an arithmetic shift (sar):
+                 *   rotr(x,n) = ((x >> n) & ((1<<(64-n))-1)) | (x << (64-n))
+                 * After inlining + constant folding this reaches the backend as
+                 *   OP_BITOR( OP_BITAND( OP_SHR(A,n), mask ), OP_SHL(B,m) )
+                 * with n, m, mask IntLit, n+m == 64, mask == (1<<m)-1, A == B.
+                 * That value is exactly `ror A, n` (a logical rotate, since the
+                 * mask turns the arithmetic shift logical). Emit the single
+                 * instruction instead of the shift/and/shift/or dance. The guard
+                 * requires A to be call-free: the source evaluates A twice while
+                 * the rotate evaluates it once, so this is only equivalent when
+                 * A has no side effects. rotl mirrors the shape:
+                 *   (A << n) | ((B >> m) & ((1<<n)-1))  ==  rol A, n            */
+                u8 handled = 0;
+                if (op == ast::BinOp::OP_BITOR) {
+                    match (*lhs) {
+                        ast::Expr::Binary(ll, lop, lr) => {
+                            match (*rhs) {
+                                ast::Expr::Binary(rl, rop, rr) => {
+                                    /* rotr: ((A >> n) & mask) | (B << m) */
+                                    if (handled == 0 && lop == ast::BinOp::OP_BITAND && rop == ast::BinOp::OP_SHL) {
+                                        match (*ll) {
+                                            ast::Expr::Binary(al, aop, ar) => {
+                                                if (aop == ast::BinOp::OP_SHR) {
+                                                    i64 rn = x_intlit_val(ar);
+                                                    i64 rm = x_intlit_val(rr);
+                                                    i64 rmask = x_intlit_val(lr);
+                                                    if (rn >= 1 && rn <= 63 && rm >= 1 && rm <= 63 && rn + rm == 64) {
+                                                        if (rmask == (1 << rm) - 1) {
+                                                            if (x_expr_eq(al, rl) != 0 && x_prom_expr_bad(al) == 0) {
+                                                                emit_x86_expr(o, t, al, nparams);
+                                                                ce::out_str(o, "    ror rax, ");
+                                                                ce::out_i64(o, rn);
+                                                                ce::out_str(o, "\n");
+                                                                handled = 1;
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                    /* rotl: (A << n) | ((B >> m) & mask) */
+                                    if (handled == 0 && lop == ast::BinOp::OP_SHL && rop == ast::BinOp::OP_BITAND) {
+                                        i64 rn = x_intlit_val(lr);
+                                        i64 rmask = x_intlit_val(rr);
+                                        match (*rl) {
+                                            ast::Expr::Binary(bl, bop, br) => {
+                                                if (bop == ast::BinOp::OP_SHR) {
+                                                    i64 rm = x_intlit_val(br);
+                                                    if (rn >= 1 && rn <= 63 && rm >= 1 && rm <= 63 && rn + rm == 64) {
+                                                        if (rmask == (1 << rn) - 1) {
+                                                            if (x_expr_eq(ll, bl) != 0 && x_prom_expr_bad(ll) == 0) {
+                                                                emit_x86_expr(o, t, ll, nparams);
+                                                                ce::out_str(o, "    rol rax, ");
+                                                                ce::out_i64(o, rn);
+                                                                ce::out_str(o, "\n");
+                                                                handled = 1;
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if (handled == 0) {
+                    emit_x86_expr(o, t, lhs, nparams);
+                    emit_op_save(o, t);
+                    emit_x86_expr(o, t, rhs, nparams);
+                    ce::out_str(o, "    mov rcx, rax\n");
+                    emit_op_restore_rax(o, t);
+                    emit_x86_binop(o, op);
+                    /* u32 auto-truncation: clear the high 32 bits after an op
+                     * that can overflow (ADD/SUB/MUL/SHL) when an operand is
+                     * u32, so the result wraps like the VM/C backends. */
+                    if ((x_expr_is_u32(t, lhs) != 0 || x_expr_is_u32(t, rhs) != 0)
+                        && x_u32_op_needs_mask(op) != 0) {
+                        ce::out_str(o, "    mov eax, eax\n");
+                    }
                 }
             }
         }
