@@ -443,7 +443,7 @@ vatrvm    -> demo.vatbc -> exit 202   (count_primes(50)+collatz_len(27)+fib(10)+
   - Parser（`std/parser/parser.vatr`）：`parse_array_decl` 解析 `[elem; size]`，把 size 用**除法乘法恒等式**（`digit = (n/p10) - (n/(p10*10))*10`，因当时无 `%`）编码进类型串 `"[elem; N]"`，支持多位数（`[i64; 1024]`）。
   - Cemit（`std/cemit/cemit.vatr`）：`emit_array_vardecl` 发射 C 原生数组 `elem_ctype name[N];`（`[N]` 必须在 name 后，不能走 `out_ctype`）；索引 `a[i]` 复用已有 `Index -> base[idx]`。
   - Codegen（`std/codegen/codegen.vatr`）：数组占 `N` 个连续 8 字节槽；索引 = `ADDR base_slot + i*8` + `STOREF/DEREF`（复用指针索引机制）。
-  - **stride 决策——限死 8 字节元素**：VM 值栈是 8 字节定长槽，`i64/u64/指针` 数组的步长与 C 原生布局比特级一致；`i32/byte` 等窄元素在 C 紧凑排列、在 VM 占整槽，会静默错配，故**两个后端一致编译期拒绝**（`small-element arrays not supported yet`），等未来加内存对齐再放行。
+  - **stride 决策——限死 8 字节元素**：VM 值栈是 8 字节定长槽，`i64/u64/指针` 数组的步长与 C 原生布局比特级一致；`i32/byte` 等窄元素在 C 紧凑排列、在 VM 占整槽，会静默错配，故 **C 后端与 VM 后端一致编译期拒绝**（`small-element arrays not supported yet`），等未来加内存对齐再放行。**注意三后端不一致（已知，Batch 28.5 待办）**：原生 x86 后端其实**支持** `[byte; N]`（可 emit 字节数组 + `movzx` 变址查表，实测 `[byte;256]` 原生正确、C/VM 报 `small-element arrays not supported`），因此含窄元素数组的程序只能在原生后端编译。作为 **Batch 28.5 待办**：给 C/VM 补窄元素数组支持，恢复三后端一致（收益主要是缓存足迹，指令数不变，排在寄存器分配之后）。
   - **极限验收**：`enum Op{...}` + `[i64; 3] table` + `table[Op::SUB as i64]` 索引，VM 与 C 后端**都返回 20**；1024 元素最高索引、u64 元素、单函数多数组全通过。
 - **取模 `%`**（Batch 9.1，全层）：此前 Vatric 词法器无 `%` token、BinOp 无 `OP_REM`，源码里任何 `%` 都产生非法 token（曾迫使 digit 提取用除法恒等式绕过）。现补齐：lexer `PERCENT` → ast `OP_MOD` → parser 优先级 8（与 `*`/`/` 同级、左结合）→ cemit 发射 C 原生 `%` → codegen `op_mod()=0x0F=VBC_OP_IMOD`（C VM 早已 dispatch IMOD，`(int64_t)a % (int64_t)b` 与 C 的 `%` 比特级一致，含负数截断语义）。
 - **顺带修掉两个真实 bug**：
