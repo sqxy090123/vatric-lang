@@ -9164,6 +9164,40 @@ void emit_x86_store_at(Out* o, byte* ty) {
 }
 
 
+
+void emit_x86_index_base_addr(Out* o, XLocals* t, Expr* base, u64 nparams) {
+    byte* bty = x_type_of(t, base);
+    u64 bn = 0;
+    while (bty[bn] != 0) { bn = bn + 1; }
+    u8 base_is_ptr = 0;
+    if (bn > 0 && bty[bn - 1] == '*') { base_is_ptr = 1; }
+    if (base_is_ptr != 0) {
+        emit_x86_expr(o, t, base, nparams);
+    } else {
+        emit_x86_addr(o, t, base, nparams);
+    }
+}
+
+
+
+
+
+void emit_x86_scale_add(Out* o, XLocals* t, u64 stride) {
+    emit_op_restore_rcx(o, t);   
+    if (stride == 2 || stride == 4 || stride == 8) {
+        out_str(o, "    lea rax, [rcx + rax*");
+        out_u64(o, stride);
+        out_str(o, "]\n");
+    } else if (stride == 1) {
+        out_str(o, "    add rax, rcx\n");
+    } else {
+        out_str(o, "    imul rax, ");
+        out_u64(o, stride);
+        out_str(o, "\n    add rax, rcx\n");
+    }
+}
+
+
 void emit_x86_addr(Out* o, XLocals* t, Expr* e, u64 nparams) {
     match (*e) {
         Expr::Var(name) => {
@@ -9199,26 +9233,12 @@ void emit_x86_addr(Out* o, XLocals* t, Expr* e, u64 nparams) {
         Expr::Index(base, idx) => {
             byte* bty = x_type_of(t, base);
             u64 stride = x_stride(&t->tb, bty);
-            u64 bn = 0;
-            while (bty[bn] != 0) { bn = bn + 1; }
-            u8 base_is_ptr = 0;
-            if (bn > 0 && bty[bn - 1] == '*') { base_is_ptr = 1; }
-            if (base_is_ptr != 0) {
-                
-                emit_x86_expr(o, t, base, nparams);
-            } else {
-                
-                emit_x86_addr(o, t, base, nparams);
-            }
+            
+
+            emit_x86_index_base_addr(o, t, base, nparams);
             emit_op_save(o, t);
             emit_x86_expr(o, t, idx, nparams);
-            if (stride != 1) {
-                out_str(o, "    imul rax, ");
-                out_u64(o, stride);
-                out_str(o, "\n");
-            }
-            emit_op_restore_rcx(o, t);
-            out_str(o, "    add rax, rcx\n");
+            emit_x86_scale_add(o, t, stride);
         }
         Expr::Deref(inner) => {
             emit_x86_expr(o, t, inner, nparams);
@@ -9255,7 +9275,45 @@ void emit_x86_store_to(Out* o, XLocals* t, Expr* target,
 
 
 
+
+
+
+
+
+u8 x_try_fused_index_load(Out* o, XLocals* t, Expr* e, u64 nparams) {
+    match (*e) {
+        Expr::Index(base, idx) => {
+            byte* bty = x_type_of(t, base);
+            u64 stride = x_stride(&t->tb, bty);
+            if (stride != 1 && stride != 2 && stride != 4 && stride != 8) { return 0; }
+            byte* ety = x_elem_ty(bty);
+            if (x_is_struct(&t->tb, ety) != 0) { return 0; }
+            u8 is_byte = 0;
+            u64 n = 0;
+            while (ety[n] != 0) { n = n + 1; }
+            if (n == 4 && ety[0] == 'b' && ety[1] == 'y' && ety[2] == 't' && ety[3] == 'e') { is_byte = 1; }
+            if (n == 2 && ety[0] == 'u' && ety[1] == '8') { is_byte = 1; }
+            emit_x86_index_base_addr(o, t, base, nparams);   
+            emit_op_save(o, t);
+            emit_x86_expr(o, t, idx, nparams);               
+            emit_op_restore_rcx(o, t);                       
+            if (is_byte != 0) {
+                out_str(o, "    movzx rax, byte ptr [rcx + rax*");
+                out_u64(o, stride);
+                out_str(o, "]\n");
+            } else {
+                out_str(o, "    mov rax, [rcx + rax*");
+                out_u64(o, stride);
+                out_str(o, "]\n");
+            }
+            return 1;
+        }
+        _ => { return 0; }
+    }
+}
+
 void emit_x86_load_value(Out* o, XLocals* t, Expr* e, u64 nparams) {
+    if (x_try_fused_index_load(o, t, e, nparams) != 0) { return; }
     emit_x86_addr(o, t, e, nparams);
     byte* ty = x_type_of(t, e);
     if (x_is_struct(&t->tb, ty) == 0) {
@@ -9945,24 +10003,10 @@ void emit_x86_stmt(Out* o, XLocals* t, Stmt* s, u64 nparams) {
         Stmt::IndexStore(base, idx, value) => {
             byte* bty = x_type_of(t, base);
             u64 stride = x_stride(&t->tb, bty);
-            u64 bn = 0;
-            while (bty[bn] != 0) { bn = bn + 1; }
-            u8 base_is_ptr = 0;
-            if (bn > 0 && bty[bn - 1] == '*') { base_is_ptr = 1; }
-            if (base_is_ptr != 0) {
-                emit_x86_expr(o, t, base, nparams);
-            } else {
-                emit_x86_addr(o, t, base, nparams);
-            }
+            emit_x86_index_base_addr(o, t, base, nparams);
             emit_op_save(o, t);
             emit_x86_expr(o, t, idx, nparams);
-            if (stride != 1) {
-                out_str(o, "    imul rax, ");
-                out_u64(o, stride);
-                out_str(o, "\n");
-            }
-            emit_op_restore_rcx(o, t);
-            out_str(o, "    add rax, rcx\n");
+            emit_x86_scale_add(o, t, stride);
             
 
 
