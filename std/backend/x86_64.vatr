@@ -1914,64 +1914,108 @@ void emit_x86_call(ce::Out* o, XLocals* t, byte* name, ast::Expr** args,
     }
     u64 areg_off = 0;
     if (sret != 0) { areg_off = 1; }
-
-    if (nargs > xloc_max_args()) {
-        ce::out_str(o, "    /* N1: >6 args unsupported this step */\n");
-    }
-    u64 n = nargs;
-    if (n > xloc_max_args()) { n = xloc_max_args(); }
-    /* One register is consumed by the hidden sret pointer. */
-    if (n > xloc_max_args() - areg_off) { n = xloc_max_args() - areg_off; }
+    /* Number of args passed in registers (6, or 5 when one is the sret ptr). */
+    u64 cap = xloc_max_args() - areg_off;
 
     /* Spill the caller's live rcx into its fixed frame slot BEFORE evaluating
      * any argument. Argument expressions (emit_x86_expr) may use rcx as scratch
      * or make nested calls, and a fixed rbp-relative slot is immune to the rsp
-     * movement the push/pop sequence below introduces. */
+     * movement the push/pop/push sequences below introduce. */
     ce::out_str(o, "    mov [rbp - ");
     ce::out_u64(o, t->save_rcx);
     ce::out_str(o, "], rcx\n");
 
-    /* 1) Evaluate each argument left to right and PUSH it onto the physical
-     *    stack. A nested call inside an argument (e.g. vt_push(toks,
-     *    make_token(...))) recurses and pushes ITS args to a strictly lower
-     *    stack region, then pops them back, leaving rsp where this loop left
-     *    it -- so no argument can clobber an earlier one. */
     u64 i = 0;
-    while (i < n) {
+    if (nargs <= cap) {
+        /* --- Register-only path (<=6 args, the common case). Evaluate each
+         * argument left to right and PUSH it. A nested call inside an argument
+         * recurses and pushes ITS args to a lower stack region, then pops them
+         * back, leaving rsp where this loop left it -- so no argument clobbers
+         * an earlier one. Then pop into the SysV integer registers in reverse
+         * (the last-pushed arg is on top), skipping rdi when sret. All pushes
+         * are undone, so rsp is back at its 16-aligned frame position. */
+        while (i < nargs) {
+            emit_x86_expr(o, t, args[i], nparams);
+            ce::out_str(o, "    push rax\n");
+            i = i + 1;
+        }
+        if (sret != 0) {
+            ce::out_str(o, "    lea rdi, [rbp - ");
+            ce::out_u64(o, t->sret_tmp);
+            ce::out_str(o, "]\n");
+        }
+        i = nargs;
+        while (i > 0) {
+            i = i - 1;
+            ce::out_str(o, "    pop ");
+            ce::out_str(o, X_ARGREG(i + areg_off));
+            ce::out_str(o, "\n");
+        }
+        ce::out_str(o, "    call ");
+        ce::out_str(o, name);
+        ce::out_str(o, "\n");
+        ce::out_str(o, "    mov rcx, [rbp - ");
+        ce::out_u64(o, t->save_rcx);
+        ce::out_str(o, "]\n");
+        return;
+    }
+
+    /* --- System V stack-argument path (>6 args). Evaluate every argument left
+     * to right into a scratch block on the stack so evaluation order stays
+     * left-to-right. After the loop r10 = scratch base and arg[i] lives at
+     * [r10 + 8*(nargs-1-i)]. r10 is caller-saved scratch that the (call-free)
+     * surrounding expression code never relies on across this call. */
+    while (i < nargs) {
         emit_x86_expr(o, t, args[i], nparams);
         ce::out_str(o, "    push rax\n");
         i = i + 1;
     }
-
-    /* 2) For sret, load the hidden result-buffer pointer into rdi now (the
-     *    pops below only touch rsi/rdx/.../r9, so rdi survives). */
+    ce::out_str(o, "    mov r10, rsp\n");
     if (sret != 0) {
         ce::out_str(o, "    lea rdi, [rbp - ");
         ce::out_u64(o, t->sret_tmp);
         ce::out_str(o, "]\n");
     }
-
-    /* 3) Pop the args into the SysV integer registers in REVERSE order (the
-     *    last-pushed arg is on top of the stack), skipping rdi when sret. All n
-     *    pushes are undone, so rsp is back at its 16-aligned frame position. */
-    i = n;
-    while (i > 0) {
-        i = i - 1;
-        ce::out_str(o, "    pop ");
+    /* First `cap` args into the integer registers (shifted by one for sret). */
+    i = 0;
+    while (i < cap) {
+        ce::out_str(o, "    mov ");
         ce::out_str(o, X_ARGREG(i + areg_off));
-        ce::out_str(o, "\n");
+        ce::out_str(o, ", [r10 + ");
+        ce::out_u64(o, 8 * (nargs - 1 - i));
+        ce::out_str(o, "]\n");
+        i = i + 1;
     }
-
-    /* 4) Call. rsp is 16-aligned. The result returns in rax (for sret, rax is
-     *    the result-buffer address the callee echoed back). */
+    /* Remaining args onto the stack, pushed in reverse so that arg[cap] ends up
+     * at [rsp], arg[cap+1] at [rsp+8], ... -- the order SysV requires: the
+     * callee reads them at [rbp+16], [rbp+24], ... */
+    i = nargs;
+    while (i > cap) {
+        i = i - 1;
+        ce::out_str(o, "    mov rax, [r10 + ");
+        ce::out_u64(o, 8 * (nargs - 1 - i));
+        ce::out_str(o, "]\n");
+        ce::out_str(o, "    push rax\n");
+    }
+    /* After pushing, rsp = aligned - 8*(nargs scratch + (nargs-cap) stack args).
+     * Keep the call site 16-aligned: pad 8 when that word count is odd (only
+     * happens with sret, where cap is odd). */
+    u64 pushed_words = 2 * nargs - cap;
+    u64 pad = 0;
+    if ((pushed_words % 2) != 0) {
+        pad = 8;
+        ce::out_str(o, "    sub rsp, 8\n");
+    }
     ce::out_str(o, "    call ");
     ce::out_str(o, name);
     ce::out_str(o, "\n");
-
-    /* 5) Reload rcx. rax is left untouched so it still holds the return value. */
+    /* Reload rcx (rax keeps the result), then drop scratch + stack args + pad. */
     ce::out_str(o, "    mov rcx, [rbp - ");
     ce::out_u64(o, t->save_rcx);
     ce::out_str(o, "]\n");
+    ce::out_str(o, "    add rsp, ");
+    ce::out_u64(o, 8 * pushed_words + pad);
+    ce::out_str(o, "\n");
 }
 
 /* Emit one statement of a function body. VarDecl slots were pre-assigned in
@@ -2651,13 +2695,26 @@ void emit_x86_func(ce::Out* o, ast::FuncDecl* fd, ast::Program* prog) {
         ce::out_u64(o, locals.sret_slot);
         ce::out_str(o, "], rdi\n");
     }
+    /* The first xloc_max_args()-areg0 args arrive in the integer registers; the
+     * rest are on the stack per SysV: arg[regcap] at [rbp+16], arg[regcap+1] at
+     * [rbp+24], ... (16 = 8 for the pushed return address + 8 for saved rbp). */
+    u64 regcap = xloc_max_args() - areg0;
     i = 0;
-    while (i < fd->nparams && (i + areg0) < xloc_max_args()) {
-        ce::out_str(o, "    mov [rbp - ");
-        ce::out_u64(o, locals.offsets[i]);
-        ce::out_str(o, "], ");
-        ce::out_str(o, X_ARGREG(i + areg0));
-        ce::out_str(o, "\n");
+    while (i < fd->nparams) {
+        if ((i + areg0) < xloc_max_args()) {
+            ce::out_str(o, "    mov [rbp - ");
+            ce::out_u64(o, locals.offsets[i]);
+            ce::out_str(o, "], ");
+            ce::out_str(o, X_ARGREG(i + areg0));
+            ce::out_str(o, "\n");
+        } else {
+            ce::out_str(o, "    mov rax, [rbp + ");
+            ce::out_u64(o, 16 + 8 * (i - regcap));
+            ce::out_str(o, "]\n");
+            ce::out_str(o, "    mov [rbp - ");
+            ce::out_u64(o, locals.offsets[i]);
+            ce::out_str(o, "], rax\n");
+        }
         i = i + 1;
     }
 

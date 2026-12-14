@@ -9678,14 +9678,8 @@ void emit_x86_call(Out* o, XLocals* t, byte* name, Expr** args,
     }
     u64 areg_off = 0;
     if (sret != 0) { areg_off = 1; }
-
-    if (nargs > xloc_max_args()) {
-        out_str(o, "    \n");
-    }
-    u64 n = nargs;
-    if (n > xloc_max_args()) { n = xloc_max_args(); }
     
-    if (n > xloc_max_args() - areg_off) { n = xloc_max_args() - areg_off; }
+    u64 cap = xloc_max_args() - areg_off;
 
     
 
@@ -9695,47 +9689,97 @@ void emit_x86_call(Out* o, XLocals* t, byte* name, Expr** args,
     out_u64(o, t->save_rcx);
     out_str(o, "], rcx\n");
 
-    
-
-
-
-
     u64 i = 0;
-    while (i < n) {
-        emit_x86_expr(o, t, args[i], nparams);
-        out_str(o, "    push rax\n");
-        i = i + 1;
+    if (nargs <= cap) {
+        
+
+
+
+
+
+
+        while (i < nargs) {
+            emit_x86_expr(o, t, args[i], nparams);
+            out_str(o, "    push rax\n");
+            i = i + 1;
+        }
+        if (sret != 0) {
+            out_str(o, "    lea rdi, [rbp - ");
+            out_u64(o, t->sret_tmp);
+            out_str(o, "]\n");
+        }
+        i = nargs;
+        while (i > 0) {
+            i = i - 1;
+            out_str(o, "    pop ");
+            out_str(o, X_ARGREG(i + areg_off));
+            out_str(o, "\n");
+        }
+        out_str(o, "    call ");
+        out_str(o, name);
+        out_str(o, "\n");
+        out_str(o, "    mov rcx, [rbp - ");
+        out_u64(o, t->save_rcx);
+        out_str(o, "]\n");
+        return;
     }
 
     
 
+
+
+
+    while (i < nargs) {
+        emit_x86_expr(o, t, args[i], nparams);
+        out_str(o, "    push rax\n");
+        i = i + 1;
+    }
+    out_str(o, "    mov r10, rsp\n");
     if (sret != 0) {
         out_str(o, "    lea rdi, [rbp - ");
         out_u64(o, t->sret_tmp);
         out_str(o, "]\n");
     }
-
     
-
-
-    i = n;
-    while (i > 0) {
-        i = i - 1;
-        out_str(o, "    pop ");
+    i = 0;
+    while (i < cap) {
+        out_str(o, "    mov ");
         out_str(o, X_ARGREG(i + areg_off));
-        out_str(o, "\n");
+        out_str(o, ", [r10 + ");
+        out_u64(o, 8 * (nargs - 1 - i));
+        out_str(o, "]\n");
+        i = i + 1;
     }
-
     
 
+
+    i = nargs;
+    while (i > cap) {
+        i = i - 1;
+        out_str(o, "    mov rax, [r10 + ");
+        out_u64(o, 8 * (nargs - 1 - i));
+        out_str(o, "]\n");
+        out_str(o, "    push rax\n");
+    }
+    
+
+
+    u64 pushed_words = 2 * nargs - cap;
+    u64 pad = 0;
+    if ((pushed_words % 2) != 0) {
+        pad = 8;
+        out_str(o, "    sub rsp, 8\n");
+    }
     out_str(o, "    call ");
     out_str(o, name);
     out_str(o, "\n");
-
     
     out_str(o, "    mov rcx, [rbp - ");
     out_u64(o, t->save_rcx);
     out_str(o, "]\n");
+    out_str(o, "    add rsp, ");
+    out_u64(o, 8 * pushed_words + pad);
+    out_str(o, "\n");
 }
 
 
@@ -10415,13 +10459,26 @@ void emit_x86_func(Out* o, FuncDecl* fd, Program* prog) {
         out_u64(o, locals.sret_slot);
         out_str(o, "], rdi\n");
     }
+    
+
+
+    u64 regcap = xloc_max_args() - areg0;
     i = 0;
-    while (i < fd->nparams && (i + areg0) < xloc_max_args()) {
-        out_str(o, "    mov [rbp - ");
-        out_u64(o, locals.offsets[i]);
-        out_str(o, "], ");
-        out_str(o, X_ARGREG(i + areg0));
-        out_str(o, "\n");
+    while (i < fd->nparams) {
+        if ((i + areg0) < xloc_max_args()) {
+            out_str(o, "    mov [rbp - ");
+            out_u64(o, locals.offsets[i]);
+            out_str(o, "], ");
+            out_str(o, X_ARGREG(i + areg0));
+            out_str(o, "\n");
+        } else {
+            out_str(o, "    mov rax, [rbp + ");
+            out_u64(o, 16 + 8 * (i - regcap));
+            out_str(o, "]\n");
+            out_str(o, "    mov [rbp - ");
+            out_u64(o, locals.offsets[i]);
+            out_str(o, "], rax\n");
+        }
         i = i + 1;
     }
 

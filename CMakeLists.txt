@@ -132,6 +132,12 @@ add_test(NAME aes
     COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_aes.sh
     $<TARGET_FILE:vatricc> $<TARGET_FILE:vatrvm>)
 
+# >6-argument SysV stack passing: a recursive 8-parameter function (7th/8th
+# args on the stack) must yield 203 on native, C and VM.
+add_test(NAME params8
+    COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_params8.sh
+    $<TARGET_FILE:vatricc> $<TARGET_FILE:vatrvm>)
+
 # Native x86-64 self-hosting fixed point: the native backend bootstraps
 # independently (asm via as + gcc-as-linker, no C codegen). stage2.s == stage3.s
 # byte-for-byte, and stage2 compiles the fixtures to the known results.

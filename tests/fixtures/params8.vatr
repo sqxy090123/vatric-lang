@@ -1,0 +1,20 @@
+/* params8.vatr -- exercises SysV stack-argument passing (>6 params).
+ *
+ * f8 takes 8 i64 parameters, so the 7th and 8th (g, h) are passed on the
+ * stack and read back from [rbp+16]/[rbp+24] by the callee. It is recursive so
+ * the inliner keeps it as a real call (and the recursive call itself passes 8
+ * args, exercising the stack path from both main and the function itself).
+ *
+ * main: f8(1,2,3,4,5,6,7,8) -> a!=0 so recurse with a=0 ->
+ *       base case returns b*2+c*3+d*4+e*5+f*6+g*7+h*8
+ *       = 4+9+16+25+36+49+64 = 203. */
+i64 f8(i64 a, i64 b, i64 c, i64 d, i64 e, i64 f, i64 g, i64 h) {
+    if (a == 0) {
+        return b*2 + c*3 + d*4 + e*5 + f*6 + g*7 + h*8;
+    }
+    return f8(0, b, c, d, e, f, g, h);
+}
+
+i64 main() {
+    return f8(1, 2, 3, 4, 5, 6, 7, 8) & 0xFF;
+}
