@@ -2707,17 +2707,23 @@ void emit_x86_func(ce::Out* o, ast::FuncDecl* fd, ast::Program* prog) {
      *
      * STACK ALIGNMENT: the System V AMD64 ABI requires rsp % 16 == 0 at the
      * `call` instruction (the callee then sees rsp % 16 == 8 once its return
-     * address is pushed, which is what glibc's aligned-SSE paths assume). The
-     * prologue's `push rbp` leaves rsp % 16 == 8, so the frame size must be
-     * == 8 (mod 16) to bring rsp back to % 16 == 0 at each call. util_base is
-     * 16-aligned and 80 + maxbind*8 is a multiple of 16, so the raw sum is a
-     * multiple of 16; round it UP to the next value == 8 (mod 16). Args use
-     * fixed frame slots (never pushes), so rsp stays put through the body. */
+     * address is pushed, which is what glibc's aligned-SSE paths assume, e.g.
+     * `movaps` in `_int_malloc`). At function entry rsp % 16 == 8 (the caller
+     * just pushed the 8-byte return address); `push rbp` makes it 0; then
+     * `sub rsp, frame` must leave rsp % 16 == 0, i.e. the frame size must be a
+     * multiple of 16 (frame % 16 == 0). util_base is 16-aligned and
+     * 80 + maxbind*8 is a multiple of 16, so the raw sum is already a multiple
+     * of 16; round it UP to the next multiple of 16. Args use fixed frame slots
+     * (never pushes), so rsp stays put through the body.
+     *
+     * (A previous version used frame % 16 == 8 -- WRONG: that left rsp % 16 == 8
+     * at every call, an ABI violation that faults on glibc paths using movaps;
+     * it only "worked" when malloc served from the tcache fast path.) */
     ce::out_str(o, "    push rbp\n");
     ce::out_str(o, "    mov rbp, rsp\n");
     u64 frame = locals.sret_tmp + 48;
     u64 frem = frame % 16;
-    u64 target = 8;
+    u64 target = 0;
     if (frem != target) { frame = frame + ((target + 16 - frem) % 16); }
     ce::out_str(o, "    sub rsp, ");
     ce::out_u64(o, frame);

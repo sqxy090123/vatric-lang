@@ -10744,11 +10744,17 @@ void emit_x86_func(Out* o, FuncDecl* fd, Program* prog) {
 
 
 
+
+
+
+
+
+
     out_str(o, "    push rbp\n");
     out_str(o, "    mov rbp, rsp\n");
     u64 frame = locals.sret_tmp + 48;
     u64 frem = frame % 16;
-    u64 target = 8;
+    u64 target = 0;
     if (frem != target) { frame = frame + ((target + 16 - frem) % 16); }
     out_str(o, "    sub rsp, ");
     out_u64(o, frame);
