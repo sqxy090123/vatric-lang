@@ -638,6 +638,19 @@ future interactions.
     Scope1 曾实现“void 直通赋值体”内联 `g`：静态 call 11→4、perf −17%（143→119ms），但 `.s` +58.5% → 按 20% 代码体积止损回退。
     通用语句级内联(拼接语句 + return→临时 + 变量重命名) 是 Batch 28 的主要杠杆。
 
+  - 【P0 栈对齐（ABI）双洞 + 环境相关复现（Batch 27 后回归抢修）】第三方审计在干净 clone+llvm-14+Release 下 native 后端 SIGSEGV
+    （ctest 5/16），本机同条件却 16/16。**关键：本机 glibc 2.36 的 malloc 走 tcache 快路径、不执行 `_int_malloc` 的 `movaps`，所以真实存在的
+    ABI 错误在本机不触发；审计环境（glibc 2.35/AMD EPYC）才崩**。故“本机 16/16”并非缓存污染，而是环境掩盖——以后不能仅凭本机 ctest
+    全绿断言 ABI 正确，必须加静态汇编检查。两个洞都已修：
+    (1) prologue `frame % 16 == 8`（`target=8`）使每个 call 处 rsp%16==8 → 改 `target=0`（frame%16==0，提交 15823ba）。
+    (2) 实参暂存 `push rax`：外层已 push arg0 时，求值 arg1 里的嵌套 `call` 在 rsp%16==8 处发出（`h(1,g(5))`），g 帧持续错位→
+        `call malloc` 崩。深度≥5 操作数栈回退 `push rax` 同理。修法：`XLocals.pending_stack` 记录净压栈字节，所有 call 经
+        `emit_aligned_call`，`pending_stack%16!=0` 时在 call 前后补 `sub/add rsp,8`（提交 2f17b25）。
+    **验收用静态检查而非“跑通测试”**：`scripts/check_align.py`（CFG mod-16 数据流）扫描 native 汇编，`call` 处 rsp 必须%16==0；
+    selfhost.vatr 修复前 197 个未对齐 call 点、修复后 0；已接入 `test_native_bootstrap.sh` 第 8 阶段作硬门。三内核校验和不变
+    （sha256_bench=239、blake2b_bench=182、aes_bench=185）。注意 `examples/sha256.vatr` 退出码=191 是既有值，与 239 基准（那是
+    `sha256_bench`）无关、非回归。VM 嵌套 sret（`outer(make(7))` VM=8≠45）是另一独立缺陷，另开提交。
+
 [Todo — Future]
 - 原生 Windows 支持:当前原生后端强绑定 Linux(SysV ABI、ELF、Linux syscall,如 __vatr_print 的 write 系统调用)。
   未来要支持 Windows,需实现 Windows x64 ABI(整数参数用 rcx/rdx/r8/r9,而非 rdi/rsi/rdx/rcx/r8/r9;还有
