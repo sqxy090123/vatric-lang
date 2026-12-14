@@ -1512,6 +1512,12 @@ struct InlineTbl {
     FuncDecl** fds;
     u64 count;
     u64 cap;
+    
+
+    byte** vnames;
+    FuncDecl** vfds;
+    u64 vcount;
+    u64 vcap;
 }
 
 FuncDecl** new_func_array(Arena* a, u64 cap) {
@@ -1687,6 +1693,94 @@ u8 inl_has_call_stmt(Stmt* s) {
     }
 }
 
+
+
+
+
+u64 inl_count_calls_expr(Expr* e, byte* name) {
+    if (e == 0) { return 0; }
+    match (*e) {
+        Expr::Call(nm, args, n) => {
+            u64 s = 0;
+            if (ast_name_eq(nm, name) != 0) { s = 1; }
+            u64 i = 0;
+            while (i < n) { s = s + inl_count_calls_expr(args[i], name); i = i + 1; }
+            return s;
+        }
+        Expr::Binary(l, op, r) => { return inl_count_calls_expr(l, name) + inl_count_calls_expr(r, name); }
+        Expr::Index(b, idx) => { return inl_count_calls_expr(b, name) + inl_count_calls_expr(idx, name); }
+        Expr::Member(b, f, d) => { return inl_count_calls_expr(b, name); }
+        Expr::AddrOf(x) => { return inl_count_calls_expr(x, name); }
+        Expr::Deref(x) => { return inl_count_calls_expr(x, name); }
+        Expr::Neg(x) => { return inl_count_calls_expr(x, name); }
+        Expr::BitNot(x) => { return inl_count_calls_expr(x, name); }
+        Expr::LogNot(x) => { return inl_count_calls_expr(x, name); }
+        Expr::EnumAsInt(x) => { return inl_count_calls_expr(x, name); }
+        Expr::AsCast(x, ty) => { return inl_count_calls_expr(x, name); }
+        Expr::ArrayLit(elems, n) => { u64 s = 0; u64 i = 0; while (i < n) { s = s + inl_count_calls_expr(elems[i], name); i = i + 1; } return s; }
+        Expr::EnumConstruct(en, vn, args, n) => { u64 s = 0; u64 i = 0; while (i < n) { s = s + inl_count_calls_expr(args[i], name); i = i + 1; } return s; }
+        Expr::Path(segs, ns, args, n) => { u64 s = 0; u64 i = 0; while (i < n) { s = s + inl_count_calls_expr(args[i], name); i = i + 1; } return s; }
+        _ => { return 0; }
+    }
+}
+u64 inl_count_calls_stmt(Stmt* s, byte* name) {
+    if (s == 0) { return 0; }
+    match (*s) {
+        Stmt::VarDecl(nm, ty, init) => { return inl_count_calls_expr(init, name); }
+        Stmt::AssignStmt(nm, v) => { return inl_count_calls_expr(v, name); }
+        Stmt::ReturnStmt(v) => { return inl_count_calls_expr(v, name); }
+        Stmt::ExprStmt(e) => { return inl_count_calls_expr(e, name); }
+        Stmt::ForContinue(step) => { return inl_count_calls_stmt(step, name); }
+        Stmt::DerefAssign(t, v) => { return inl_count_calls_expr(t, name) + inl_count_calls_expr(v, name); }
+        Stmt::MemberAssign(b, f, d, v) => { return inl_count_calls_expr(b, name) + inl_count_calls_expr(v, name); }
+        Stmt::IndexStore(b, idx, v) => { return inl_count_calls_expr(b, name) + inl_count_calls_expr(idx, name) + inl_count_calls_expr(v, name); }
+        Stmt::IfStmt(c, tb, ntb, eb, neb) => {
+            u64 s = inl_count_calls_expr(c, name); u64 i = 0;
+            while (i < ntb) { s = s + inl_count_calls_stmt(tb[i], name); i = i + 1; }
+            i = 0;
+            while (i < neb) { s = s + inl_count_calls_stmt(eb[i], name); i = i + 1; }
+            return s;
+        }
+        Stmt::WhileStmt(c, body, nbody) => {
+            u64 s = inl_count_calls_expr(c, name); u64 i = 0;
+            while (i < nbody) { s = s + inl_count_calls_stmt(body[i], name); i = i + 1; }
+            return s;
+        }
+        Stmt::MatchStmt(e, arms, nargs) => {
+            u64 s = inl_count_calls_expr(e, name); u64 i = 0;
+            while (i < nargs) {
+                MatchArm* arm = arms[i];
+                u64 b = 0;
+                while (b < arm->nbody) { s = s + inl_count_calls_stmt(arm->body[b], name); b = b + 1; }
+                i = i + 1;
+            }
+            return s;
+        }
+        Stmt::BlockStmt(body, n) => {
+            u64 s = 0; u64 i = 0;
+            while (i < n) { s = s + inl_count_calls_stmt(body[i], name); i = i + 1; }
+            return s;
+        }
+        _ => { return 0; }
+    }
+}
+u64 inl_count_calls_prog(Program* p, byte* name) {
+    u64 s = 0;
+    u64 i = 0;
+    while (i < p->nfuncs) {
+        FuncDecl* fd = p->funcs[i];
+        u64 j = 0;
+        while (j < fd->nbody) { s = s + inl_count_calls_stmt(fd->body[j], name); j = j + 1; }
+        i = i + 1;
+    }
+    i = 0;
+    while (i < p->nglobals) {
+        s = s + inl_count_calls_expr(p->globals[i]->init, name);
+        i = i + 1;
+    }
+    return s;
+}
+
 u8 inl_body_ok(Program* p, FuncDecl* fd) {
     if (fd->nbody < 1) { return 0; }
     if (inl_is_struct_ty(p, fd->ret) != 0) { return 0; }
@@ -1729,6 +1823,68 @@ u8 inl_body_ok(Program* p, FuncDecl* fd) {
         i = i + 1;
     }
     if (nodes >= 50) { return 0; }
+    return 1;
+}
+
+
+
+
+
+
+
+u64 inl_count_var_expr(Expr* e, byte* name) {
+    if (e == 0) { return 0; }
+    match (*e) {
+        Expr::Var(nm) => { if (ast_name_eq(nm, name) != 0) { return 1; } return 0; }
+        Expr::Binary(l, op, r) => { return inl_count_var_expr(l, name) + inl_count_var_expr(r, name); }
+        Expr::Index(b, idx) => { return inl_count_var_expr(b, name) + inl_count_var_expr(idx, name); }
+        Expr::Member(b, f, d) => { return inl_count_var_expr(b, name); }
+        Expr::AddrOf(x) => { return inl_count_var_expr(x, name); }
+        Expr::Deref(x) => { return inl_count_var_expr(x, name); }
+        Expr::Neg(x) => { return inl_count_var_expr(x, name); }
+        Expr::BitNot(x) => { return inl_count_var_expr(x, name); }
+        Expr::LogNot(x) => { return inl_count_var_expr(x, name); }
+        Expr::EnumAsInt(x) => { return inl_count_var_expr(x, name); }
+        Expr::AsCast(x, ty) => { return inl_count_var_expr(x, name); }
+        _ => { return 0; }
+    }
+}
+
+u64 inl_count_var_stmt(Stmt* s, byte* name) {
+    match (*s) {
+        Stmt::IndexStore(b, idx, v) => { return inl_count_var_expr(b, name) + inl_count_var_expr(idx, name) + inl_count_var_expr(v, name); }
+        Stmt::MemberAssign(b, f, d, v) => { return inl_count_var_expr(b, name) + inl_count_var_expr(v, name); }
+        Stmt::DerefAssign(tg, v) => { return inl_count_var_expr(tg, name) + inl_count_var_expr(v, name); }
+        _ => { return 0; }
+    }
+}
+
+
+
+
+
+
+u8 inl_void_ok(Program* p, FuncDecl* fd) {
+    if (fd->nbody < 1) { return 0; }
+    u64 i = 0;
+    while (i < fd->nparams) {
+        if (inl_is_struct_ty(p, fd->params[i].ty) != 0) { return 0; }
+        i = i + 1;
+    }
+    u64 nodes = 0;
+    i = 0;
+    while (i < fd->nbody) {
+        u8 ok = 0;
+        match (*(fd->body[i])) {
+            Stmt::IndexStore(b, idx, v) => { nodes = nodes + 1 + inl_count_expr(b) + inl_count_expr(idx) + inl_count_expr(v); ok = 1; }
+            Stmt::MemberAssign(b, f, d, v) => { nodes = nodes + 1 + inl_count_expr(b) + inl_count_expr(v); ok = 1; }
+            Stmt::DerefAssign(tg, v) => { nodes = nodes + 1 + inl_count_expr(tg) + inl_count_expr(v); ok = 1; }
+            _ => { ok = 0; }
+        }
+        if (ok == 0) { return 0; }
+        i = i + 1;
+    }
+    if (nodes >= 200) { return 0; }
     return 1;
 }
 
@@ -1810,6 +1966,75 @@ FuncDecl* inl_lookup(InlineTbl* t, byte* name) {
     return 0;
 }
 
+FuncDecl* inl_void_lookup(InlineTbl* t, byte* name) {
+    u64 i = 0;
+    while (i < t->vcount) {
+        if (ast_name_eq(t->vnames[i], name) != 0) { return t->vfds[i]; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+
+
+Stmt* inl_subst_assign(Arena* a, InlineTbl* t, byte** en, Expr** ev, u64 envn, Stmt* s) {
+    match (*s) {
+        Stmt::IndexStore(b, idx, v) => {
+            return new_index_store(a,
+                inl_expr(a, t, inl_subst(a, en, ev, envn, b)),
+                inl_expr(a, t, inl_subst(a, en, ev, envn, idx)),
+                inl_expr(a, t, inl_subst(a, en, ev, envn, v)));
+        }
+        Stmt::MemberAssign(b, f, d, v) => {
+            return new_member_assign(a, inl_expr(a, t, inl_subst(a, en, ev, envn, b)), f, d,
+                inl_expr(a, t, inl_subst(a, en, ev, envn, v)));
+        }
+        Stmt::DerefAssign(tg, v) => {
+            return new_deref_assign(a, inl_expr(a, t, inl_subst(a, en, ev, envn, tg)),
+                inl_expr(a, t, inl_subst(a, en, ev, envn, v)));
+        }
+        _ => { return s; }
+    }
+}
+
+
+
+
+
+Stmt* inl_build_void(Arena* a, InlineTbl* t, FuncDecl* fd, Expr** args) {
+    u64 cap = fd->nparams + 8;
+    byte** en = new_name_array(a, cap);
+    Expr** ev = new_expr_array(a, cap);
+    u64 i = 0;
+    while (i < fd->nparams) {
+        Expr* arg = args[i];
+        u8 simple = 0;
+        match (*arg) {
+            Expr::IntLit(_) => { simple = 1; }
+            Expr::Var(_) => { simple = 1; }
+            _ => { }
+        }
+        if (simple == 0) {
+            u64 uses = 0;
+            u64 j = 0;
+            while (j < fd->nbody) { uses = uses + inl_count_var_stmt(fd->body[j], fd->params[i].name); j = j + 1; }
+            if (uses > 1) { return 0; }
+        }
+        en[i] = fd->params[i].name;
+        ev[i] = arg;
+        i = i + 1;
+    }
+    Stmt** out = new_stmt_array(a, fd->nbody);
+    i = 0;
+    while (i < fd->nbody) {
+        Stmt* ns = inl_subst_assign(a, t, en, ev, fd->nparams, fd->body[i]);
+        if (inl_has_call_stmt(ns) != 0) { return 0; }
+        out[i] = ns;
+        i = i + 1;
+    }
+    return new_block(a, out, fd->nbody);
+}
+
 
 Expr* inl_expr(Arena* a, InlineTbl* t, Expr* e) {
     if (e == 0) { return 0; }
@@ -1867,7 +2092,23 @@ Stmt* inl_stmt(Arena* a, InlineTbl* t, Stmt* s) {
         Stmt::VarDecl(name, ty, init) => { return new_var_decl(a, name, ty, inl_expr(a, t, init)); }
         Stmt::AssignStmt(name, v) => { return new_assign(a, name, inl_expr(a, t, v)); }
         Stmt::ReturnStmt(v) => { return new_return(a, inl_expr(a, t, v)); }
-        Stmt::ExprStmt(e) => { return new_expr_stmt(a, inl_expr(a, t, e)); }
+        Stmt::ExprStmt(e) => {
+            
+
+            match (*e) {
+                Expr::Call(name, args, n) => {
+                    FuncDecl* vfd = inl_void_lookup(t, name);
+                    if (vfd != 0) {
+                        if (n == vfd->nparams) {
+                            Stmt* blk = inl_build_void(a, t, vfd, args);
+                            if (blk != 0) { return blk; }
+                        }
+                    }
+                }
+                _ => { }
+            }
+            return new_expr_stmt(a, inl_expr(a, t, e));
+        }
         Stmt::IfStmt(c, tb, ntb, eb, neb) => {
             return new_if(a, inl_expr(a, t, c), inl_block(a, t, tb, ntb), ntb, inl_block(a, t, eb, neb), neb);
         }
@@ -1917,7 +2158,25 @@ void inline_program(Arena* a, Program* p) {
         }
         i = i + 1;
     }
-    if (t.count == 0) { return; }
+    
+
+    t.vcap = p->nfuncs + 1;
+    t.vnames = new_name_array(a, t.vcap);
+    t.vfds = new_func_array(a, t.vcap);
+    t.vcount = 0;
+    i = 0;
+    while (i < p->nfuncs) {
+        FuncDecl* fd = p->funcs[i];
+        if (inl_void_ok(p, fd) != 0) {
+            if (inl_count_calls_prog(p, fd->name) >= 2) {
+                t.vnames[t.vcount] = fd->name;
+                t.vfds[t.vcount] = fd;
+                t.vcount = t.vcount + 1;
+            }
+        }
+        i = i + 1;
+    }
+    if (t.count == 0 && t.vcount == 0) { return; }
     i = 0;
     while (i < p->nfuncs) {
         FuncDecl* fd = p->funcs[i];
