@@ -5037,8 +5037,15 @@ void emit_expr(VecU8* c, Ctx* ctx, Expr* e) {
         Expr::Var(name) => {
             u64 slot = ctx_lookup(ctx, name);
             if (slot != 255) {
-                emit_u8(c, op_load());
-                emit_slot(c, slot);
+                
+
+                if (is_array_type(ctx_type_of(ctx, slot)) != 0) {
+                    emit_u8(c, op_addr());
+                    emit_slot(c, slot);
+                } else {
+                    emit_u8(c, op_load());
+                    emit_slot(c, slot);
+                }
             } else {
                 
 
@@ -9341,13 +9348,15 @@ void emit_x86_expr(Out* o, XLocals* t, Expr* e, u64 nparams) {
 
                         byte* vt = xloc_type(t, name);
                         u8 is_struct = x_is_struct(&t->tb, vt);
+                        u8 is_agg = is_struct;
+                        if (vt[0] == '[') { is_agg = 1; }  
                         u64 idx = xloc_idx(t, name);
                         u64 pr = x_prom_lookup(t, idx);
                         if (pr != 0) {
                             out_str(o, "    mov rax, ");
                             out_str(o, x_prom_regname(pr - 1));
                             out_str(o, "\n");
-                        } else if (is_struct != 0 && idx >= t->nparams) {
+                        } else if (is_agg != 0 && idx >= t->nparams) {
                             out_str(o, "    lea rax, [rbp - ");
                             out_u64(o, off);
                             out_str(o, "]\n");

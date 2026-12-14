@@ -1,0 +1,105 @@
+/* blake2b_bench.vatr -- 100000 chained BLAKE2b compressions (benchmark).
+ *
+ * Same compression core as blake2b.vatr, but main() runs 100000 DEPENDENT
+ * compressions: each round feeds the running hash state back into the message
+ * word, so the chain cannot be unrolled or constant-folded. The initial seed is
+ * written to and read back from a heap allocation (malloc), so gcc -O3 cannot
+ * see through it. Deterministic (seed 0x42), so all backends must agree on the
+ * final checksum. main returns acc & 0xFF.
+ */
+
+[u64; 16] V;
+[u64; 8]  H;
+[u64; 16] M;
+[i64; 160] SIG;
+
+u64 rotr(u64 x, u64 n) {
+    return ((x >> n) & ((1 << (64 - n)) - 1)) | (x << (64 - n));
+}
+
+void g(i64 a, i64 b, i64 c, i64 d, u64 x, u64 y) {
+    V[a] = V[a] + V[b] + x;
+    V[d] = rotr(V[d] ^ V[a], 32);
+    V[c] = V[c] + V[d];
+    V[b] = rotr(V[b] ^ V[c], 24);
+    V[a] = V[a] + V[b] + y;
+    V[d] = rotr(V[d] ^ V[a], 16);
+    V[c] = V[c] + V[d];
+    V[b] = rotr(V[b] ^ V[c], 63);
+}
+
+void compress(u64 t) {
+    i64 i = 0;
+    while (i < 8) { V[i] = H[i]; i = i + 1; }
+    V[8]  = 0x6a09e667f3bcc908;
+    V[9]  = 0xbb67ae8584caa73b;
+    V[10] = 0x3c6ef372fe94f82b;
+    V[11] = 0xa54ff53a5f1d36f1;
+    V[12] = 0x510e527fade682d1;
+    V[13] = 0x9b05688c2b3e6c1f;
+    V[14] = 0x1f83d9abfb41bd6b;
+    V[15] = 0x5be0cd19137e2179;
+    V[12] = V[12] ^ t;
+    V[14] = V[14] ^ 0xFFFFFFFFFFFFFFFF;
+    i64 r = 0;
+    while (r < 12) {
+        i64 bb = (r % 10) * 16;
+        g(0, 4, 8, 12, M[SIG[bb + 0]],  M[SIG[bb + 1]]);
+        g(1, 5, 9, 13, M[SIG[bb + 2]],  M[SIG[bb + 3]]);
+        g(2, 6, 10, 14, M[SIG[bb + 4]], M[SIG[bb + 5]]);
+        g(3, 7, 11, 15, M[SIG[bb + 6]], M[SIG[bb + 7]]);
+        g(0, 5, 10, 15, M[SIG[bb + 8]], M[SIG[bb + 9]]);
+        g(1, 6, 11, 12, M[SIG[bb + 10]], M[SIG[bb + 11]]);
+        g(2, 7, 8, 13, M[SIG[bb + 12]], M[SIG[bb + 13]]);
+        g(3, 4, 9, 14, M[SIG[bb + 14]], M[SIG[bb + 15]]);
+        r = r + 1;
+    }
+    i = 0;
+    while (i < 8) { H[i] = H[i] ^ V[i] ^ V[i + 8]; i = i + 1; }
+}
+
+i64 main() {
+    [i64; 160] siglit = {
+        0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,
+        14,10,4,8,9,15,13,6,1,12,0,2,11,7,5,3,
+        11,8,12,0,5,2,15,13,10,14,3,6,7,1,9,4,
+        7,9,3,1,13,12,11,14,2,6,5,10,4,0,15,8,
+        9,0,5,7,2,4,10,15,14,1,11,12,6,8,3,13,
+        2,12,6,10,0,11,8,3,4,13,7,5,15,14,1,9,
+        12,5,1,15,14,13,4,10,0,7,6,3,9,2,8,11,
+        13,11,7,14,12,1,3,9,5,0,15,4,8,6,2,10,
+        6,15,14,9,11,3,0,8,12,2,13,7,1,4,10,5,
+        10,2,8,4,7,6,1,5,15,11,9,14,3,12,13,0
+    };
+    i64 i = 0;
+    while (i < 160) { SIG[i] = siglit[i]; i = i + 1; }
+
+    /* anti-fold: seed through the heap */
+    i64* sp = malloc(8);
+    sp[0] = 0x42;
+    i64 seed = sp[0];
+    free(sp);
+
+    H[0] = 0x6a09e667f3bcc908 ^ 0x01010020;
+    H[1] = 0xbb67ae8584caa73b;
+    H[2] = 0x3c6ef372fe94f82b;
+    H[3] = 0xa54ff53a5f1d36f1;
+    H[4] = 0x510e527fade682d1;
+    H[5] = 0x9b05688c2b3e6c1f;
+    H[6] = 0x1f83d9abfb41bd6b;
+    H[7] = 0x5be0cd19137e2179;
+
+    i = 0;
+    while (i < 16) { M[i] = 0; i = i + 1; }
+    M[0] = seed;
+
+    u64 acc = 0;
+    i64 k = 0;
+    while (k < 100000) {
+        M[0] = M[0] ^ (H[0] + k);   /* feed running state + counter back */
+        compress(128);
+        acc = acc + H[0];
+        k = k + 1;
+    }
+    return acc & 0xFF;
+}

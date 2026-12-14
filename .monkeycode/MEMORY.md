@@ -604,6 +604,24 @@ future interactions.
   - 已知限制：多模块靠 `selfhost_merge.py` 合并为单文件后再编（无增量/多目标文件链接）；原生后端零寄存器分配，
     SHA-256 约 gcc -O3 的 ~15%；f64/GPU 等特性覆盖有限。
 
+### Blake2b + 数组退化/栈传参缺口（Batch 26）
+- Date: 2026-12-14
+- Context: 用纯 Vatric 实现 BLAKE2b-256，暴露并修复后端缺口
+- Category: Architecture / Build
+- Instructions:
+  - 【数组退化 bug（已修）】局部数组作为实参传给指针参数时，原生(x86) 与 VM 都错误地加载 a[0]（首元素）而非 &a。
+    只读调用被内联掩盖；带写入调用才暴露（VM 报 pointer store 到 a[0]+i*8）。修法：局部数组作为值(实参/返回)时发地址——
+    原生 `emit_x86_expr` 的 Var：`is_agg`(结构体或 `ty[0]=='['`) && `idx>=nparams` → `lea rax,[rbp-off]`；
+    VM `emit_expr` 的 Var：`is_array_type(type)` → `op_addr` 否则 `op_load`。
+  - 【>6 参数栈传参 bug（未修，仅规避）】SysV 第 7+ 参数经栈传；原生后端调用方只把实参弹进 6 个寄存器、被调用方前序也不
+    从栈拷贝 → >6 参函数(未被内联)拿到垃圾。自举编译器所有函数 ≤6 参故未触发。Blake2b 用全局状态(V/H/M/SIG)+ ≤6 参函数
+    规避。最小修法：调用方按 SysV 在栈保留第 7+ 参(16 字节对齐)、被调用方前序从 `[rbp+16+…]` 拷入参数槽。
+  - 【u64 `>>` 是算术移位】原生 `sar`、VM `SHR` 都算术移位、不区分 u64/i64（bit63 置位时结果错）。ROTR 必须用掩码安全写法
+    `((x>>n)&((1<<(64-n))-1))|(x<<(64-n))`。u64 加法三后端自然回绕（补码）。
+  - 【Blake2b 结果】`tests/fixtures/blake2b.vatr` 与 Python `hashlib.blake2b(digest_size=32)` 逐字节一致
+    （校验和=32 字节摘要求和&0xFF：abc=115、""=157，返回 115^157=238），三后端一致（CTest `blake2b`）。
+    基准 `examples/blake2b_bench.vatr`（10 万次链式，malloc 种子防折叠，校验和 182）：C-O3 19ms / C-O2 126ms / 原生 246ms / VM 6702ms。
+
 [Todo — Future]
 - 原生 Windows 支持:当前原生后端强绑定 Linux(SysV ABI、ELF、Linux syscall,如 __vatr_print 的 write 系统调用)。
   未来要支持 Windows,需实现 Windows x64 ABI(整数参数用 rcx/rdx/r8/r9,而非 rdi/rsi/rdx/rcx/r8/r9;还有

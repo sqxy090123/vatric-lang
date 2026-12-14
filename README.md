@@ -639,6 +639,25 @@ Vatric 的三大后端在自举编译器下实现了 100% 语义一致。`tests/
 - 性能：原生后端零寄存器分配（表达式全栈求值 + 深度索引 callee-saved 操作数栈 + 无 call 循环提升），SHA-256 基准约为 `gcc -O3` 的 ~15%（~6.7x 差距）。
 - 未实现特性：f64/部分高级特性在原生后端的覆盖有限；GPU/CUDA 走独立路径。
 
+## Batch 26：纯 Vatric 密码学内核（Blake2b）
+
+`tests/fixtures/blake2b.vatr` 用纯 Vatric 实现 BLAKE2b-256 单块压缩（RFC 7693）：IV + 参数块、12 轮 G 函数混合（64 位加法 / ROTR / XOR）、最终 XOR 折叠。与 Python `hashlib.blake2b(digest_size=32)` 逐字节一致（校验和 = 32 字节摘要求和 `& 0xFF`：`"abc"`=115、`""`=157；程序返回 `115 ^ 157 = 238`）。三后端一致（`tests/test_blake2b.sh`，CTest `blake2b`）。
+
+- **ROTR 掩码安全写法**：`((x >> n) & ((1 << (64-n)) - 1)) | (x << (64-n))` —— 因为原生（`sar`）与 VM（`SHR`）后端对 `>>` 一律算术移位、不区分 u64；掩码清掉符号扩展位，使旋转在三后端都是真正的 64 位循环。64 位加法三后端自然回绕（补码）。
+- **性能基准**（`examples/blake2b_bench.vatr`，10 万次链式压缩，malloc 种子防折叠，校验和 182 三后端一致）：
+
+| 后端 | 100k 压缩耗时 |
+|---|---:|
+| C `-O3` | 19 ms |
+| C `-O2` | 126 ms |
+| **原生 x86-64** | **246 ms** |
+| VM | 6702 ms |
+
+### 本轮发现并修复/记录的后端缺口
+
+- **数组退化（array decay，已修复）**：把局部数组作为实参传给指针参数时，原生与 VM 后端都错误地加载 `a[0]`（首元素）而非 `&a`（地址）——只读调用因被内联而掩盖，带写入的调用才暴露。已修复：原生 `std/backend/x86_64.vatr`、VM `std/codegen/codegen.vatr` 在局部数组作为值时发射地址（`lea` / `ADDR`）。
+- **>6 个参数的栈传参（未修复，本轮仅规避）**：SysV 第 7 个及以后的参数应经栈传递，但原生后端调用方只把实参弹进 6 个寄存器、被调用方前序也不从栈拷贝——>6 参数的函数（未被内联时）拿到垃圾。自举编译器自身所有函数 ≤6 参数故未触发。Blake2b 用**全局状态 + ≤6 参数函数**规避（不传数组、不超 6 参）。最小修复方案：调用方按 SysV 顺序在栈上保留第 7+ 参数（16 字节对齐）、被调用方前序从 `[rbp+16+…]` 拷入参数槽——聚焦的 ABI 改动，待专门一轮实现。
+
 ## 测试
 
 - `tests/test_lexer.c`、`tests/test_parser.c`、`tests/test_typecheck.c`：单元测试
@@ -653,5 +672,6 @@ Vatric 的三大后端在自举编译器下实现了 100% 语义一致。`tests/
 - `tests/test_five_paths.sh`（v1.2.0）：五路径语义一致性——母编译器→C→gcc / 原生→C→gcc / 原生→x86-64→as+gcc / C 种子→VM→vatrvm / 原生→VM→vatrvm，断言同一 fixture 的退出码完全一致（`enum_match` / `rand_nest_loop`）。
 - `tests/test_consts.sh` / `test_array_lit.sh` / `test_globals.sh` / `test_memory_hard.sh`（Batch 23-24，自举编译器三后端一致性）：顶层 `const` → 42；局部数组字面量 → 157；全局计数器 + 全局数组 → 48；1 MB 内存硬内核 → 96。（LLVM 引导种子不解析顶层数组全局，故这四个走自举编译器的原生 / C / VM 三后端。）
 - `scripts/test_native_bootstrap.sh`（Batch 25，原生三阶段自举）：原生后端独立自举，`stage2.s == stage3.s` 字节一致，stage2 编译 `enum_match`(159) / `rand_nest_loop`(206) / `memory_hard`(96) 全部正确。
+- `tests/test_blake2b.sh`（Batch 26，纯 Vatric 密码学）：BLAKE2b-256 的 `"abc"` / `""` 摘要在原生 / C / VM 三后端与 Python 一致（`115 ^ 157 = 238`）。
 
 运行：`ctest --test-dir build`

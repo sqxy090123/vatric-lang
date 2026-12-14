@@ -1358,8 +1358,15 @@ void emit_expr(VecU8* c, Ctx* ctx, ast::Expr* e) {
         ast::Expr::Var(name) => {
             u64 slot = ctx_lookup(ctx, name);
             if (slot != 255) {
-                emit_u8(c, op_load());
-                emit_slot(c, slot);
+                /* A local array's value is its ADDRESS (decay), like C: pass it
+                 * to a pointer parameter or return it, not its first element. */
+                if (is_array_type(ctx_type_of(ctx, slot)) != 0) {
+                    emit_u8(c, op_addr());
+                    emit_slot(c, slot);
+                } else {
+                    emit_u8(c, op_load());
+                    emit_slot(c, slot);
+                }
             } else {
                 /* Not a local: a global (GLOAD by index). An unresolved name
                  * yields index 255, which the VM rejects, like the old

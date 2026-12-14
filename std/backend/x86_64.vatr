@@ -1584,13 +1584,15 @@ void emit_x86_expr(ce::Out* o, XLocals* t, ast::Expr* e, u64 nparams) {
                          * load their value as before. */
                         byte* vt = xloc_type(t, name);
                         u8 is_struct = x_is_struct(&t->tb, vt);
+                        u8 is_agg = is_struct;
+                        if (vt[0] == '[') { is_agg = 1; }  /* array: value = address */
                         u64 idx = xloc_idx(t, name);
                         u64 pr = x_prom_lookup(t, idx);
                         if (pr != 0) {
                             ce::out_str(o, "    mov rax, ");
                             ce::out_str(o, x_prom_regname(pr - 1));
                             ce::out_str(o, "\n");
-                        } else if (is_struct != 0 && idx >= t->nparams) {
+                        } else if (is_agg != 0 && idx >= t->nparams) {
                             ce::out_str(o, "    lea rax, [rbp - ");
                             ce::out_u64(o, off);
                             ce::out_str(o, "]\n");
