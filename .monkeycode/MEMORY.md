@@ -613,22 +613,30 @@ future interactions.
     只读调用被内联掩盖；带写入调用才暴露（VM 报 pointer store 到 a[0]+i*8）。修法：局部数组作为值(实参/返回)时发地址——
     原生 `emit_x86_expr` 的 Var：`is_agg`(结构体或 `ty[0]=='['`) && `idx>=nparams` → `lea rax,[rbp-off]`；
     VM `emit_expr` 的 Var：`is_array_type(type)` → `op_addr` 否则 `op_load`。
-  - 【>6 参数栈传参 bug（未修，仅规避）】SysV 第 7+ 参数经栈传；原生后端调用方只把实参弹进 6 个寄存器、被调用方前序也不
-    从栈拷贝 → >6 参函数(未被内联)拿到垃圾。自举编译器所有函数 ≤6 参故未触发。Blake2b 用全局状态(V/H/M/SIG)+ ≤6 参函数
-    规避。最小修法：调用方按 SysV 在栈保留第 7+ 参(16 字节对齐)、被调用方前序从 `[rbp+16+…]` 拷入参数槽。
+  - 【>6 参数栈传参（Batch 27 已修）】SysV 第 7+ 参数经栈传。Batch 27 前原生调用方只弹 6 寄存器、被调方不拷栈参→>6 参拿垃圾
+    （Blake2b 曾用全局状态+≤6 参规避）。已按 SysV 修：调用方 >6 参左到右先压栈暂存、前 6 个进 rdi/rsi/rdx/rcx/r8/r9、其余逆序压栈
+    使 arg[6] 落 [rsp]、16 字节对齐、返回后 add rsp 清栈；被调方从 [rbp+16+8*(i-regcap)] 拷栈参。CTest `params8`（8 参递归=203）。
   - 【u64 `>>` 是算术移位】原生 `sar`、VM `SHR` 都算术移位、不区分 u64/i64（bit63 置位时结果错）。ROTR 必须用掩码安全写法
     `((x>>n)&((1<<(64-n))-1))|(x<<(64-n))`。u64 加法三后端自然回绕（补码）。
   - 【Blake2b 结果】`tests/fixtures/blake2b.vatr` 与 Python `hashlib.blake2b(digest_size=32)` 逐字节一致
     （校验和=32 字节摘要求和&0xFF：abc=115、""=157，返回 115^157=238），三后端一致（CTest `blake2b`）。
     基准 `examples/blake2b_bench.vatr`（10 万次链式，malloc 种子防折叠，校验和 182）：C-O3 19ms / C-O2 126ms / 原生 246ms / VM 6702ms。
-  - 【VM 局部槽上限 255（未修，规避）】VM 的 `LOAD/STORE/ADDR` 槽号是 u8（`emit_slot`=`low8`，运行时 `rd_u8`），函数内局部槽 >255 会截断：
-    `[i64;256]` 局部数组把其后的局部变量挤到 ≥256 槽、回绕并别名到数组元素。规避：用全局数组（指针下标寻址，不占局部槽）+ 256 条直接赋值，
-    代替 256 元素局部数组字面量。最小修法：槽号 u8→u16（`emit_slot`、运行时 `rd_u16`、对应 opcode 操作数宽度）。
+  - 【VM 局部槽上限 255（Batch 27 已修）】原 `LOAD/STORE/ADDR` 槽号是 u8（`emit_slot`=`low8`、运行时 `rd_u8`），函数内局部槽 >255
+    截断、`[i64;256]` 局部数组会别名后续局部变量。已扩为 u16：`emit_slot` 发 2 字节 LE、运行时 `rd_u16`、`.vatbc` 版本 1→2
+    （旧字节码被拒）、`ctx_lookup` 未找到哨兵 255→0xFFFFFFFF（255 已是合法槽）。CTest `slot256`（[i64;256]+后续局部=4）。
   - 【符号名 ST 冲突】全局名 `ST` 会让原生后端发的 `lea rax,[rip+ST]` 被 GAS 当成 x87 `st` 寄存器 → "not a valid base/index expression"。
     避免用 `ST`/`st` 等作全局名（AES 用 `STATE`）。
   - 【AES 结果】`tests/fixtures/aes.vatr` 纯 Vatric AES-128（密钥扩展/SubBytes/ShiftRows/MixColumns/AddRoundKey），FIPS-197 附录 B 向量
     key=00..0f,pt=001122..eeff → ct=69c4e0d86a7b0430d8cdb78070b4c55a，三后端一致（CTest `aes`，返回密文和&0xFF=29）。
     基准 `examples/aes_bench.vatr`（10 万次链式，校验和 185）：C-O3 69ms / 原生 459ms / VM 7999ms。
+  - 【窄元素数组仅原生支持（Batch 27 实测）】`[byte;N]`：**原生 x86 支持**（可 emit 字节数组 + `movzx` 变址），但 **C 后端与 VM 后端
+    都报** "small-element arrays not supported yet (only 8-byte elements)"。故共享 fixture 不能改字节数组（单源、三后端都要编，会破坏
+    C/VM 一致）。AES S 盒保持 `[i64;256]`——查表已是单条 `mov rax,[rcx+rax*8]`（Batch 27 任务 3 的变址融合），字节化指令数不变、只省
+    缓存足迹（2KB→256B，S 盒本就 L1 常驻，收益边际）。要启用字节 S 盒需先给 C/VM 加窄元素数组支持。
+  - 【小函数内联器只吃“纯叶直通”（Batch 27 调查）】`inl_body_ok` 仅内联 `VarDecl* + return 纯表达式`（无赋值/控制流/call）。
+    `g`(B2b, 8 条 `V[...]=...` 赋值)、`xtime`(if/else)、`gf3`(调 xtime)、`sub_bytes`(while) 等都被 **G5/G6 语句体限制**拒绝——**不是阈值**。
+    Scope1 曾实现“void 直通赋值体”内联 `g`：静态 call 11→4、perf −17%（143→119ms），但 `.s` +58.5% → 按 20% 代码体积止损回退。
+    通用语句级内联(拼接语句 + return→临时 + 变量重命名) 是 Batch 28 的主要杠杆。
 
 [Todo — Future]
 - 原生 Windows 支持:当前原生后端强绑定 Linux(SysV ABI、ELF、Linux syscall,如 __vatr_print 的 write 系统调用)。
