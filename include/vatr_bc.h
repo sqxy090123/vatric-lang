@@ -48,8 +48,8 @@ typedef enum {
     VBC_OP_PUSH_U64 = 0x03,  /* u64          -> v                            */
     VBC_OP_PUSH_F64 = 0x04,  /* f64          -> v                            */
     VBC_OP_PUSH_STR = 0x05,  /* u32 const_idx -> ptr                         */
-    VBC_OP_LOAD = 0x06,      /* u8 slot      -> locals[slot]                 */
-    VBC_OP_STORE = 0x07,     /* u8 slot      v ->                            */
+    VBC_OP_LOAD = 0x06,      /* u16 slot     -> locals[slot]                 */
+    VBC_OP_STORE = 0x07,     /* u16 slot     v ->                            */
     VBC_OP_DUP = 0x08,       /* -            a -> a,a                        */
     VBC_OP_POP = 0x09,       /* -            a ->                            */
     VBC_OP_ADD = 0x0A,       /* -            a,b -> a+b                      */
@@ -83,7 +83,7 @@ typedef enum {
     VBC_OP_CALL = 0x26,      /* u32 func_idx args -> ret                    */
     VBC_OP_RET = 0x27,       /* -            ret -> (caller)                 */
     VBC_OP_RETV = 0x28,      /* -            -        return void            */
-    VBC_OP_ADDR = 0x29,      /* u8 slot      -        -> &locals[slot]       */
+    VBC_OP_ADDR = 0x29,      /* u16 slot     -        -> &locals[slot]       */
     VBC_OP_DEREF = 0x2A,     /* u8 size      ptr      -> value               */
     VBC_OP_STOREF = 0x2B,    /* u8 size      ptr,val  -> (store)             */
     VBC_OP_CALL_NATIVE = 0x2C, /* u16 id u8 nargs u8 rettype args -> ret     */
@@ -148,12 +148,15 @@ typedef struct VatrBcModule {
     uint32_t entry;        /* index of `main` (function 0) */
 } VatrBcModule;
 
-/* Module magic "VBC\x01" + version 1. */
+/* Module magic "VBC\x01" + version 2. Version 2 widened the LOAD/STORE/ADDR
+ * slot operand from u8 to u16 (so a function may address >255 local slots, e.g.
+ * a [i64;256] local array followed by more locals). Version-1 .vatbc files are
+ * rejected by the VM and must be recompiled. */
 #define VATR_BC_MAGIC0 'V'
 #define VATR_BC_MAGIC1 'B'
 #define VATR_BC_MAGIC2 'C'
 #define VATR_BC_MAGIC3 0x01
-#define VATR_BC_VERSION 1
+#define VATR_BC_VERSION 2
 
 /*
  * Compile a type-checked program to an in-memory VBC module.

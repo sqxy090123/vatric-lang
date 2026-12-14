@@ -138,6 +138,12 @@ add_test(NAME params8
     COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_params8.sh
     $<TARGET_FILE:vatricc> $<TARGET_FILE:vatrvm>)
 
+# >255 local slots (u16 LOAD/STORE/ADDR): a local [i64;256] array followed by
+# more locals must not alias on the VM; exit 4 on native, C and VM.
+add_test(NAME slot256
+    COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_slot256.sh
+    $<TARGET_FILE:vatricc> $<TARGET_FILE:vatrvm>)
+
 # Native x86-64 self-hosting fixed point: the native backend bootstraps
 # independently (asm via as + gcc-as-linker, no C codegen). stage2.s == stage3.s
 # byte-for-byte, and stage2 compiles the fixtures to the known results.

@@ -814,7 +814,7 @@ u8 expr_is_float(Ctx* ctx, ast::Expr* e) {
         ast::Expr::FloatLit(_) => { return 1; }
         ast::Expr::Var(name) => {
             u64 slot = ctx_lookup(ctx, name);
-            if (slot != 255) {
+            if (slot != 0xFFFFFFFF) {
                 if (lx::streq(ctx_type_of(ctx, slot), "f64") != 0) { return 1; }
                 return 0;
             }
@@ -855,7 +855,7 @@ u8 expr_is_u32(Ctx* ctx, ast::Expr* e) {
     match (*e) {
         ast::Expr::Var(name) => {
             u64 slot = ctx_lookup(ctx, name);
-            if (slot != 255) {
+            if (slot != 0xFFFFFFFF) {
                 if (lx::streq(ctx_type_of(ctx, slot), "u32") != 0) { return 1; }
                 return 0;
             }
@@ -976,14 +976,17 @@ u64 ctx_declare(Ctx* ctx, byte* name, byte* ty) {
 
 /* Look up a variable's slot by name, innermost scope first. Because inner
  * scopes occupy higher slot indices, walking high->low returns the shadowing
- * (innermost) binding. Returns 255 if not found (treated as an error). */
+ * (innermost) binding. Returns 0xFFFFFFFF if not found. (The sentinel is not
+ * 255 any more: with u16 slots a real variable can legitimately live at slot
+ * 255, e.g. after a [i64;255] array. ctx_type_of already bounds-checks, so the
+ * sentinel is safe to pass through the type query.) */
 u64 ctx_lookup(Ctx* ctx, byte* name) {
     u64 i = ctx->nlocals;
     while (i > 0) {
         i = i - 1;
         if (lx::streq(ctx->names[i], name) != 0) { return i; }
     }
-    return 255;
+    return 0xFFFFFFFF;
 }
 
 /* Index of a GLOBAL variable by name, or 255 if not a global. Globals live in
@@ -1076,8 +1079,13 @@ byte* ctx_type_of(Ctx* ctx, u64 slot) {
     return "";
 }
 
-/* Emit a local slot index (u64 counter) as a single byte via low8. */
-void emit_slot(VecU8* c, u64 slot) { pushb(c, low8(slot)); }
+/* Emit a local slot index as a 16-bit little-endian operand (u16), so a
+ * function may address more than 255 local slots (e.g. a [i64;256] local array
+ * followed by further locals). LOAD/STORE/ADDR all use this width. */
+void emit_slot(VecU8* c, u64 slot) {
+    pushb(c, low8(slot));
+    pushb(c, low8(slot >> 8));
+}
 
 /* ---- function table (name -> index) for CALL resolution ---- */
 /* Per-function metadata produced by compile_program, consumed by the driver
@@ -1357,7 +1365,7 @@ void emit_expr(VecU8* c, Ctx* ctx, ast::Expr* e) {
         }
         ast::Expr::Var(name) => {
             u64 slot = ctx_lookup(ctx, name);
-            if (slot != 255) {
+            if (slot != 0xFFFFFFFF) {
                 /* A local array's value is its ADDRESS (decay), like C: pass it
                  * to a pointer parameter or return it, not its first element. */
                 if (is_array_type(ctx_type_of(ctx, slot)) != 0) {
@@ -1711,7 +1719,7 @@ void emit_stmt(VecU8* c, Ctx* ctx, ast::Stmt* s) {
             emit_expr(c, ctx, value);
             /* Assigning to a u32 variable truncates the value to 32 bits (the
              * VM slot holds a masked i64). */
-            if (slot != 255) {
+            if (slot != 0xFFFFFFFF) {
                 if (lx::streq(ctx_type_of(ctx, slot), "u32") != 0) {
                     emit_u8(c, op_push_u64());
                     emit_u64(c, 0xFFFFFFFF);

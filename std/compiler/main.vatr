@@ -54,7 +54,7 @@ void assemble(cg::VecU8* file, cg::VecU8* code, cg::VecFunc* funcs, byte** strta
     cg::pushb(file, 'B');
     cg::pushb(file, 'C');
     cg::pushb(file, 0x01);
-    cg::pushb(file, 1);          /* version */
+    cg::pushb(file, 2);          /* version (2: u16 LOAD/STORE/ADDR slots) */
     cg::pushb(file, 0);          /* endian: little */
     cg::emit_u32(file, 0);       /* reserved */
     /* Constant pool: one VBC_T_STR entry per distinct string literal. Each

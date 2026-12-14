@@ -33,6 +33,14 @@ static int rd_u8(const uint8_t *p, size_t len, size_t *off, uint8_t *out) {
     return 0;
 }
 
+/* Little-endian 16-bit operand (LOAD/STORE/ADDR slot, version 2+). */
+static int rd_u16(const uint8_t *p, size_t len, size_t *off, uint16_t *out) {
+    if (*off + 2 > len) return -1;
+    *out = (uint16_t)((uint16_t)p[*off] | ((uint16_t)p[*off + 1] << 8));
+    *off += 2;
+    return 0;
+}
+
 static int rd_u32(const uint8_t *p, size_t len, size_t *off, uint32_t *out) {
     if (*off + 4 > len) return -1;
     *out = (uint32_t)p[*off] | ((uint32_t)p[*off + 1] << 8) |
@@ -546,26 +554,26 @@ int vatr_vm_run(const VatrVm *vm, int trace, int64_t *ret, VatrError *err) {
         }
 
         case VBC_OP_LOAD: {
-            uint8_t slot;
+            uint16_t slot;
             size_t o = pc + 1;
-            if (rd_u8(code, code_len, &o, &slot)) VM_FAIL("truncated LOAD");
+            if (rd_u16(code, code_len, &o, &slot)) VM_FAIL("truncated LOAD");
             uint32_t base = frames[fc - 1].base;
             uint32_t n_loc = vm->funcs[frames[fc - 1].func].n_locals;
             if ((uint32_t)slot >= n_loc) VM_FAIL("local slot %u out of range", slot);
             PUSH(stack[base + slot]);
-            pc += 2;
+            pc += 3;
             break;
         }
         case VBC_OP_STORE: {
-            uint8_t slot;
+            uint16_t slot;
             size_t o = pc + 1;
-            if (rd_u8(code, code_len, &o, &slot)) VM_FAIL("truncated STORE");
+            if (rd_u16(code, code_len, &o, &slot)) VM_FAIL("truncated STORE");
             uint32_t base = frames[fc - 1].base;
             uint32_t n_loc = vm->funcs[frames[fc - 1].func].n_locals;
             if ((uint32_t)slot >= n_loc) VM_FAIL("local slot %u out of range", slot);
             uint64_t v; POP1(v);
             stack[base + slot] = v;
-            pc += 2;
+            pc += 3;
             break;
         }
 
@@ -743,14 +751,14 @@ int vatr_vm_run(const VatrVm *vm, int trace, int64_t *ret, VatrError *err) {
         }
 
         case VBC_OP_ADDR: {
-            uint8_t slot;
+            uint16_t slot;
             size_t o = pc + 1;
-            if (rd_u8(code, code_len, &o, &slot)) VM_FAIL("truncated ADDR");
+            if (rd_u16(code, code_len, &o, &slot)) VM_FAIL("truncated ADDR");
             uint32_t base = frames[fc - 1].base;
             uint32_t n_loc = vm->funcs[frames[fc - 1].func].n_locals;
             if ((uint32_t)slot >= n_loc) VM_FAIL("local slot %u out of range", slot);
             PUSH((uint64_t)(uintptr_t)&stack[base + slot]);
-            pc += 2;
+            pc += 3;
             break;
         }
         case VBC_OP_DEREF: {

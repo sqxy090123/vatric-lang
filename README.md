@@ -314,6 +314,7 @@ vatrvm --trace prog.vatbc                       # 逐指令打印 [PC: 0xXXXX] O
 
 - 64 位栈机：值栈 65536 槽、调用深度上限 1024。
 - 指令：算术/比较（有符号/无符号/浮点双 opcode）、`LOAD/STORE/DUP/POP`、`JMP/JZ/JNZ`、`CALL/RET/RETV`、字面量 `PUSH_I64/PUSH_U64/PUSH_F64/PUSH_STR`、指针 `ADDR/DEREF/STOREF`、`CALL_NATIVE`、枚举 `NEW_ENUM/GET_TAG/GET_PAYLOAD`。
+- 字节码格式版本 **2**：`LOAD/STORE/ADDR` 的局部槽号操作数从 u8 扩为 **u16**（little-endian），使一个函数可寻址 >255 个局部槽（例如 `[i64;256]` 局部数组之后再声明局部变量，后者落在槽 256+）。`.vatbc` 头部版本字节为 2；旧版（版本 1）`.vatbc` 会被 `vatrvm` 拒绝（`VM: unsupported version 1`），需重新编译。`ctx_lookup` 的“未找到”哨兵也从 255 改为 `0xFFFFFFFF`（u16 槽下 255 已是合法槽号）。
 - 支持：数值/字符串字面量、`let/var/const`、`if/else`、`while`、`for`（编译期转为 `if`+`JMP`）、函数调用（含递归）、整数/浮点算术与比较、**取模 `%`**、指针解引用/取址、**局部数组 `[elem; N]`（8 字节元素：i64/u64/指针）**、FFI（`puts`/`malloc`/`free`/`__vatr_print`）、带载荷枚举与模式匹配。
 - 暂不支持：struct、**窄元素数组（`i32`/`byte` 元素——VM 的 8 字节槽无法与 C 的紧凑布局一致，编译期报 `small-element arrays not supported yet`）**、`parallel_for/spawn/sync`、GPU kernel —— 编译期报 `VM backend not supported yet`。
 - 运行时安全：除 0、栈溢出、调用深度超限、非法 Opcode、越界跳转、指针越界/悬垂解引用、**局部数组索引越界**均打印 `VM Runtime Error` 并退出，绝不触发宿主机 SEGV。数组越界由 `VBC_OP_BOUNDS_CHECK`(0x40) 在 VM 层精准拦截，报 `array index out of bounds (idx=X, size=Y)`（size 从编译期类型串 `[elem; N]` 得知，仅 VM 后端、仅定长局部数组；C 后端保持原生语义）。

@@ -49,6 +49,14 @@ static void buf_u8(Buf *x, uint8_t v) {
     x->b[x->len++] = v;
 }
 
+/* Little-endian 16-bit operand (LOAD/STORE/ADDR slot). */
+static void buf_le16(Buf *x, uint16_t v) {
+    buf_reserve(x, 2);
+    if (x->oom) return;
+    x->b[x->len++] = (uint8_t)(v & 0xFF);
+    x->b[x->len++] = (uint8_t)((v >> 8) & 0xFF);
+}
+
 static void buf_le32(Buf *x, uint32_t v) {
     buf_reserve(x, 4);
     if (x->oom) return;
@@ -371,7 +379,7 @@ static void emit_expr(VbcCtx *c, Buf *code, const VatrNode *e) {
             return;
         }
         op(code, VBC_OP_LOAD);
-        buf_u8(code, (uint8_t)slot);
+        buf_le16(code, (uint16_t)slot);
         break;
     }
     case VATR_NODE_BINARY: {
@@ -385,7 +393,7 @@ static void emit_expr(VbcCtx *c, Buf *code, const VatrNode *e) {
                 int slot = scope_lookup(c, &lhs->u.ident.name);
                 if (slot < 0) { fail(c, e, "VM backend: assignment to unknown var"); return; }
                 op(code, VBC_OP_STORE);
-                buf_u8(code, (uint8_t)slot);
+                buf_le16(code, (uint16_t)slot);
                 return;
             }
             /* `*p = v` or `x[i] = v` (pointer lvalue): store through a pointer. */
@@ -499,7 +507,7 @@ static void emit_expr(VbcCtx *c, Buf *code, const VatrNode *e) {
                 int slot = scope_lookup(c, &opd->u.ident.name);
                 if (slot < 0) { fail(c, e, "VM backend: address-of unknown var"); return; }
                 op(code, VBC_OP_ADDR);
-                buf_u8(code, (uint8_t)slot);
+                buf_le16(code, (uint16_t)slot);
             } else if (opd->kind == VATR_NODE_UNARY &&
                        opd->u.unary.op == VATR_TOK_STAR) {
                 /* `&(*p)` == p */
@@ -668,11 +676,11 @@ static void emit_stmt(VbcCtx *c, Buf *code, const VatrNode *s) {
     case VATR_NODE_LET: {
         /* allocate the next local slot for this variable */
         uint16_t slot = c->n_locals++;
-        if (slot > 255) { fail(c, s, "VM backend: too many locals"); return; }
+        if (slot >= 65535) { fail(c, s, "VM backend: too many locals"); return; }
         scope_bind(c, &s->u.let.name, slot);
         if (s->u.let.init) emit_expr(c, code, s->u.let.init);
         op(code, VBC_OP_STORE);
-        buf_u8(code, (uint8_t)slot);
+        buf_le16(code, (uint16_t)slot);
         break;
     }
 
@@ -730,12 +738,12 @@ static void emit_stmt(VbcCtx *c, Buf *code, const VatrNode *s) {
         if (s->u.for_stmt.init) {
             if (s->u.for_stmt.init->kind == VATR_NODE_LET) {
                 uint16_t slot = c->n_locals++;
-                if (slot > 255) { fail(c, s, "VM backend: too many locals"); }
+                if (slot >= 65535) { fail(c, s, "VM backend: too many locals"); }
                 scope_bind(c, &s->u.for_stmt.init->u.let.name, slot);
                 if (s->u.for_stmt.init->u.let.init)
                     emit_expr(c, code, s->u.for_stmt.init->u.let.init);
                 op(code, VBC_OP_STORE);
-                buf_u8(code, (uint8_t)slot);
+                buf_le16(code, (uint16_t)slot);
             } else {
                 emit_expr(c, code, s->u.for_stmt.init);
                 op(code, VBC_OP_POP);
@@ -837,15 +845,15 @@ static void emit_stmt(VbcCtx *c, Buf *code, const VatrNode *s) {
         scope_push(c);
         uint16_t t_ptr = c->n_locals++;
         uint16_t t_tag = c->n_locals++;
-        if (t_tag > 255) { fail(c, s, "VM backend: too many locals"); break; }
+        if (t_tag >= 65535) { fail(c, s, "VM backend: too many locals"); break; }
         emit_expr(c, code, s->u.match.subject); /* push enum ptr */
         op(code, VBC_OP_STORE);
-        buf_u8(code, (uint8_t)t_ptr);
+        buf_le16(code, (uint16_t)t_ptr);
         op(code, VBC_OP_LOAD);
-        buf_u8(code, (uint8_t)t_ptr);
+        buf_le16(code, (uint16_t)t_ptr);
         op(code, VBC_OP_GET_TAG);
         op(code, VBC_OP_STORE);
-        buf_u8(code, (uint8_t)t_tag);
+        buf_le16(code, (uint16_t)t_tag);
 
         size_t *jmp_at = (size_t *)vatr_arena_calloc(
             c->m->arena, s->u.match.arms.count ? s->u.match.arms.count : 1,
@@ -856,7 +864,7 @@ static void emit_stmt(VbcCtx *c, Buf *code, const VatrNode *s) {
             if (!arm->u.match_arm.is_wildcard) {
                 /* tag == const?  else skip this arm */
                 op(code, VBC_OP_LOAD);
-                buf_u8(code, (uint8_t)t_tag);
+                buf_le16(code, (uint16_t)t_tag);
                 const VatrEnumVariantInfo *vi = bc_enum_variant(
                     c, edef, &arm->u.match_arm.variant_name);
                 uint64_t tagv =
@@ -872,7 +880,7 @@ static void emit_stmt(VbcCtx *c, Buf *code, const VatrNode *s) {
                 for (size_t j = 0; j < arm->u.match_arm.bindings.count; j++) {
                     const VatrNode *b = arm->u.match_arm.bindings.items[j];
                     uint16_t slot = c->n_locals++;
-                    if (slot > 255) {
+                    if (slot >= 65535) {
                         fail(c, s, "VM backend: too many locals");
                         break;
                     }
@@ -886,13 +894,13 @@ static void emit_stmt(VbcCtx *c, Buf *code, const VatrNode *s) {
                                     ? vj->payloads[j]->size
                                     : 8;
                     op(code, VBC_OP_LOAD);
-                    buf_u8(code, (uint8_t)t_ptr);
+                    buf_le16(code, (uint16_t)t_ptr);
                     op(code, VBC_OP_GET_PAYLOAD);
                     buf_u8(code, (uint8_t)j);
                     buf_u8(code, (uint8_t)off);
                     buf_u8(code, (uint8_t)sz);
                     op(code, VBC_OP_STORE);
-                    buf_u8(code, (uint8_t)slot);
+                    buf_le16(code, (uint16_t)slot);
                 }
                 emit_block(c, code, arm->u.match_arm.body);
                 scope_pop(c);

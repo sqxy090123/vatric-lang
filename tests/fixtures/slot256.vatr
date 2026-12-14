@@ -1,0 +1,19 @@
+/* slot256.vatr -- >255 local slots (u16 LOAD/STORE/ADDR operands).
+ *
+ * A local [i64;256] array occupies slots 0..255; the following locals x, y,
+ * ok then live at slots 256, 257, 258. With a u8 slot operand those high slots
+ * truncated to 0/1/2 and aliased array elements (e.g. writing x clobbered
+ * arr[0]). Every check below must pass, so main returns 4 on native, C and VM. */
+i64 main() {
+    [i64;256] arr;
+    arr[0] = 111;
+    arr[255] = 99;
+    i64 x = 222;
+    i64 y = 333;
+    i64 ok = 0;
+    if (arr[0] == 111) { ok = ok + 1; }
+    if (arr[255] == 99) { ok = ok + 1; }
+    if (x == 222) { ok = ok + 1; }
+    if (y == 333) { ok = ok + 1; }
+    return ok;
+}
