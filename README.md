@@ -653,10 +653,24 @@ Vatric 的三大后端在自举编译器下实现了 100% 语义一致。`tests/
 | **原生 x86-64** | **246 ms** |
 | VM | 6702 ms |
 
+### AES-128 轮函数（FIPS-197）
+
+`tests/fixtures/aes.vatr` 用纯 Vatric 实现 AES-128 单块加密（FIPS-197）：密钥扩展、SubBytes（S 盒）、ShiftRows、MixColumns（GF(2^8) xtime）、AddRoundKey。用 FIPS-197 附录 B 向量验证：key=`00..0f`、plaintext=`00112233445566778899aabbccddeeff` → ciphertext=`69c4e0d86a7b0430d8cdb78070b4c55a`（与独立 Python 实现一致）；程序返回 16 字节密文求和 `& 0xFF = 29`，三后端一致（`tests/test_aes.sh`，CTest `aes`）。
+
+- **性能基准**（`examples/aes_bench.vatr`，10 万次链式加密，malloc 种子防折叠，校验和 185 三后端一致）：
+
+| 后端 | 100k 加密耗时 |
+|---|---:|
+| C `-O3` | 69 ms |
+| **原生 x86-64** | **459 ms** |
+| VM | 7999 ms |
+
 ### 本轮发现并修复/记录的后端缺口
 
 - **数组退化（array decay，已修复）**：把局部数组作为实参传给指针参数时，原生与 VM 后端都错误地加载 `a[0]`（首元素）而非 `&a`（地址）——只读调用因被内联而掩盖，带写入的调用才暴露。已修复：原生 `std/backend/x86_64.vatr`、VM `std/codegen/codegen.vatr` 在局部数组作为值时发射地址（`lea` / `ADDR`）。
 - **>6 个参数的栈传参（未修复，本轮仅规避）**：SysV 第 7 个及以后的参数应经栈传递，但原生后端调用方只把实参弹进 6 个寄存器、被调用方前序也不从栈拷贝——>6 参数的函数（未被内联时）拿到垃圾。自举编译器自身所有函数 ≤6 参数故未触发。Blake2b 用**全局状态 + ≤6 参数函数**规避（不传数组、不超 6 参）。最小修复方案：调用方按 SysV 顺序在栈上保留第 7+ 参数（16 字节对齐）、被调用方前序从 `[rbp+16+…]` 拷入参数槽——聚焦的 ABI 改动，待专门一轮实现。
+- **VM 局部槽上限 255（未修复，本轮规避）**：VM 的 `LOAD/STORE/ADDR` 槽号是 u8（`emit_slot` = `low8`，运行时 `rd_u8`），一个函数内局部槽超过 255 会截断——例如 `[i64;256]` 局部数组会把其后的局部变量挤到 ≥256 槽并回绕、别名到数组元素。AES 的 S 盒原本用 256 元素局部数组字面量，在 VM 上被此限制破坏（校验和错、越界崩溃）。规避：改用 256 条直接 `SBOX[i]=v` 赋值（全局数组按下标指针寻址、不占局部槽）。最小修复：把槽号从 u8 扩到 u16（改 `emit_slot`、运行时 `rd_u16` 及对应 opcode 操作数宽度）。
+- **符号名 `ST` 与 GAS x87 寄存器冲突（踩坑记录）**：全局数组命名为 `ST` 时，原生后端发出的 `lea rax,[rip + ST]` 被 GAS 把 `ST` 当成 x87 `st` 寄存器而报 `not a valid base/index expression`。避免用 `ST`/`st` 等作全局名（已改为 `STATE`）。
 
 ## 测试
 
@@ -673,5 +687,6 @@ Vatric 的三大后端在自举编译器下实现了 100% 语义一致。`tests/
 - `tests/test_consts.sh` / `test_array_lit.sh` / `test_globals.sh` / `test_memory_hard.sh`（Batch 23-24，自举编译器三后端一致性）：顶层 `const` → 42；局部数组字面量 → 157；全局计数器 + 全局数组 → 48；1 MB 内存硬内核 → 96。（LLVM 引导种子不解析顶层数组全局，故这四个走自举编译器的原生 / C / VM 三后端。）
 - `scripts/test_native_bootstrap.sh`（Batch 25，原生三阶段自举）：原生后端独立自举，`stage2.s == stage3.s` 字节一致，stage2 编译 `enum_match`(159) / `rand_nest_loop`(206) / `memory_hard`(96) 全部正确。
 - `tests/test_blake2b.sh`（Batch 26，纯 Vatric 密码学）：BLAKE2b-256 的 `"abc"` / `""` 摘要在原生 / C / VM 三后端与 Python 一致（`115 ^ 157 = 238`）。
+- `tests/test_aes.sh`（Batch 26，纯 Vatric 密码学）：AES-128 的 FIPS-197 向量密文在三后端一致（`29`）。
 
 运行：`ctest --test-dir build`

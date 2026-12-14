@@ -621,6 +621,14 @@ future interactions.
   - 【Blake2b 结果】`tests/fixtures/blake2b.vatr` 与 Python `hashlib.blake2b(digest_size=32)` 逐字节一致
     （校验和=32 字节摘要求和&0xFF：abc=115、""=157，返回 115^157=238），三后端一致（CTest `blake2b`）。
     基准 `examples/blake2b_bench.vatr`（10 万次链式，malloc 种子防折叠，校验和 182）：C-O3 19ms / C-O2 126ms / 原生 246ms / VM 6702ms。
+  - 【VM 局部槽上限 255（未修，规避）】VM 的 `LOAD/STORE/ADDR` 槽号是 u8（`emit_slot`=`low8`，运行时 `rd_u8`），函数内局部槽 >255 会截断：
+    `[i64;256]` 局部数组把其后的局部变量挤到 ≥256 槽、回绕并别名到数组元素。规避：用全局数组（指针下标寻址，不占局部槽）+ 256 条直接赋值，
+    代替 256 元素局部数组字面量。最小修法：槽号 u8→u16（`emit_slot`、运行时 `rd_u16`、对应 opcode 操作数宽度）。
+  - 【符号名 ST 冲突】全局名 `ST` 会让原生后端发的 `lea rax,[rip+ST]` 被 GAS 当成 x87 `st` 寄存器 → "not a valid base/index expression"。
+    避免用 `ST`/`st` 等作全局名（AES 用 `STATE`）。
+  - 【AES 结果】`tests/fixtures/aes.vatr` 纯 Vatric AES-128（密钥扩展/SubBytes/ShiftRows/MixColumns/AddRoundKey），FIPS-197 附录 B 向量
+    key=00..0f,pt=001122..eeff → ct=69c4e0d86a7b0430d8cdb78070b4c55a，三后端一致（CTest `aes`，返回密文和&0xFF=29）。
+    基准 `examples/aes_bench.vatr`（10 万次链式，校验和 185）：C-O3 69ms / 原生 459ms / VM 7999ms。
 
 [Todo — Future]
 - 原生 Windows 支持:当前原生后端强绑定 Linux(SysV ABI、ELF、Linux syscall,如 __vatr_print 的 write 系统调用)。

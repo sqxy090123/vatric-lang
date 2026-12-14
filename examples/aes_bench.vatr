@@ -1,0 +1,159 @@
+/* aes.vatr -- AES-128 single-block encryption, pure Vatric.
+ *
+ * FIPS-197 AES-128: key expansion, SubBytes (S-box), ShiftRows, MixColumns
+ * (GF(2^8) xtime), AddRoundKey. State is column-major (STATE[c*4+r] = row r,
+ * col c), matching the input byte order. Verified against the FIPS-197
+ * Appendix B vector:
+ *   key       = 000102030405060708090a0b0c0d0e0f
+ *   plaintext = 00112233445566778899aabbccddeeff
+ *   ciphertext= 69c4e0d86a7b0430d8cdb78070b4c55a
+ * checksum = sum of the 16 ciphertext bytes & 0xFF = 29.
+ *
+ * Uses global state and <=6-parameter functions (the native backend does not yet
+ * pass SysV stack args for 7th+ parameters; see README/MEMORY).
+ */
+
+[i64; 256] SBOX;
+[i64; 44] W;      /* key schedule: 44 32-bit words */
+[i64; 16] STATE;     /* AES state, 16 bytes */
+[i64; 16] KEY;
+
+i64 xtime(i64 a) {
+    a = a & 0xFF;
+    if ((a & 0x80) != 0) { a = ((a << 1) ^ 0x1b) & 0xFF; }
+    else { a = (a << 1) & 0xFF; }
+    return a;
+}
+
+i64 gf3(i64 a) { return xtime(a) ^ a; }
+
+void sub_bytes() {
+    i64 i = 0;
+    while (i < 16) { STATE[i] = SBOX[STATE[i]]; i = i + 1; }
+}
+
+void shift_rows() {
+    [i64; 16] tmp;
+    i64 c = 0;
+    while (c < 4) {
+        i64 r = 0;
+        while (r < 4) { tmp[c * 4 + r] = STATE[((c + r) % 4) * 4 + r]; r = r + 1; }
+        c = c + 1;
+    }
+    i64 i = 0;
+    while (i < 16) { STATE[i] = tmp[i]; i = i + 1; }
+}
+
+void mix_columns() {
+    i64 c = 0;
+    while (c < 4) {
+        i64 a0 = STATE[c * 4 + 0];
+        i64 a1 = STATE[c * 4 + 1];
+        i64 a2 = STATE[c * 4 + 2];
+        i64 a3 = STATE[c * 4 + 3];
+        STATE[c * 4 + 0] = xtime(a0) ^ gf3(a1) ^ a2 ^ a3;
+        STATE[c * 4 + 1] = a0 ^ xtime(a1) ^ gf3(a2) ^ a3;
+        STATE[c * 4 + 2] = a0 ^ a1 ^ xtime(a2) ^ gf3(a3);
+        STATE[c * 4 + 3] = gf3(a0) ^ a1 ^ a2 ^ xtime(a3);
+        c = c + 1;
+    }
+}
+
+void add_round_key(i64 rnd) {
+    i64 i = 0;
+    while (i < 16) {
+        i64 c = i / 4;
+        i64 r = i - c * 4;
+        i64 wv = W[rnd * 4 + c];
+        STATE[i] = STATE[i] ^ ((wv >> (24 - 8 * r)) & 0xFF);
+        i = i + 1;
+    }
+}
+
+void expand_key() {
+    i64 i = 0;
+    while (i < 4) {
+        W[i] = (KEY[i * 4] << 24) | (KEY[i * 4 + 1] << 16) | (KEY[i * 4 + 2] << 8) | KEY[i * 4 + 3];
+        i = i + 1;
+    }
+    [i64; 11] rcon = { 0x00, 0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1b, 0x36 };
+    i = 4;
+    while (i < 44) {
+        i64 t = W[i - 1];
+        if ((i % 4) == 0) {
+            t = ((t << 8) | ((t >> 24) & 0xFF)) & 0xFFFFFFFF;      /* RotWord */
+            t = (SBOX[(t >> 24) & 0xFF] << 24) | (SBOX[(t >> 16) & 0xFF] << 16)
+                | (SBOX[(t >> 8) & 0xFF] << 8) | SBOX[t & 0xFF];  /* SubWord */
+            t = t ^ (rcon[i / 4] << 24);                          /* Rcon */
+        }
+        W[i] = W[i - 4] ^ t;
+        i = i + 1;
+    }
+}
+
+void aes_encrypt() {
+    add_round_key(0);
+    i64 rnd = 1;
+    while (rnd < 10) {
+        sub_bytes();
+        shift_rows();
+        mix_columns();
+        add_round_key(rnd);
+        rnd = rnd + 1;
+    }
+    sub_bytes();
+    shift_rows();
+    add_round_key(10);
+}
+
+i64 main() {
+        SBOX[0]=0x63; SBOX[1]=0x7c; SBOX[2]=0x77; SBOX[3]=0x7b; SBOX[4]=0xf2; SBOX[5]=0x6b; SBOX[6]=0x6f; SBOX[7]=0xc5;
+    SBOX[8]=0x30; SBOX[9]=0x01; SBOX[10]=0x67; SBOX[11]=0x2b; SBOX[12]=0xfe; SBOX[13]=0xd7; SBOX[14]=0xab; SBOX[15]=0x76;
+    SBOX[16]=0xca; SBOX[17]=0x82; SBOX[18]=0xc9; SBOX[19]=0x7d; SBOX[20]=0xfa; SBOX[21]=0x59; SBOX[22]=0x47; SBOX[23]=0xf0;
+    SBOX[24]=0xad; SBOX[25]=0xd4; SBOX[26]=0xa2; SBOX[27]=0xaf; SBOX[28]=0x9c; SBOX[29]=0xa4; SBOX[30]=0x72; SBOX[31]=0xc0;
+    SBOX[32]=0xb7; SBOX[33]=0xfd; SBOX[34]=0x93; SBOX[35]=0x26; SBOX[36]=0x36; SBOX[37]=0x3f; SBOX[38]=0xf7; SBOX[39]=0xcc;
+    SBOX[40]=0x34; SBOX[41]=0xa5; SBOX[42]=0xe5; SBOX[43]=0xf1; SBOX[44]=0x71; SBOX[45]=0xd8; SBOX[46]=0x31; SBOX[47]=0x15;
+    SBOX[48]=0x04; SBOX[49]=0xc7; SBOX[50]=0x23; SBOX[51]=0xc3; SBOX[52]=0x18; SBOX[53]=0x96; SBOX[54]=0x05; SBOX[55]=0x9a;
+    SBOX[56]=0x07; SBOX[57]=0x12; SBOX[58]=0x80; SBOX[59]=0xe2; SBOX[60]=0xeb; SBOX[61]=0x27; SBOX[62]=0xb2; SBOX[63]=0x75;
+    SBOX[64]=0x09; SBOX[65]=0x83; SBOX[66]=0x2c; SBOX[67]=0x1a; SBOX[68]=0x1b; SBOX[69]=0x6e; SBOX[70]=0x5a; SBOX[71]=0xa0;
+    SBOX[72]=0x52; SBOX[73]=0x3b; SBOX[74]=0xd6; SBOX[75]=0xb3; SBOX[76]=0x29; SBOX[77]=0xe3; SBOX[78]=0x2f; SBOX[79]=0x84;
+    SBOX[80]=0x53; SBOX[81]=0xd1; SBOX[82]=0x00; SBOX[83]=0xed; SBOX[84]=0x20; SBOX[85]=0xfc; SBOX[86]=0xb1; SBOX[87]=0x5b;
+    SBOX[88]=0x6a; SBOX[89]=0xcb; SBOX[90]=0xbe; SBOX[91]=0x39; SBOX[92]=0x4a; SBOX[93]=0x4c; SBOX[94]=0x58; SBOX[95]=0xcf;
+    SBOX[96]=0xd0; SBOX[97]=0xef; SBOX[98]=0xaa; SBOX[99]=0xfb; SBOX[100]=0x43; SBOX[101]=0x4d; SBOX[102]=0x33; SBOX[103]=0x85;
+    SBOX[104]=0x45; SBOX[105]=0xf9; SBOX[106]=0x02; SBOX[107]=0x7f; SBOX[108]=0x50; SBOX[109]=0x3c; SBOX[110]=0x9f; SBOX[111]=0xa8;
+    SBOX[112]=0x51; SBOX[113]=0xa3; SBOX[114]=0x40; SBOX[115]=0x8f; SBOX[116]=0x92; SBOX[117]=0x9d; SBOX[118]=0x38; SBOX[119]=0xf5;
+    SBOX[120]=0xbc; SBOX[121]=0xb6; SBOX[122]=0xda; SBOX[123]=0x21; SBOX[124]=0x10; SBOX[125]=0xff; SBOX[126]=0xf3; SBOX[127]=0xd2;
+    SBOX[128]=0xcd; SBOX[129]=0x0c; SBOX[130]=0x13; SBOX[131]=0xec; SBOX[132]=0x5f; SBOX[133]=0x97; SBOX[134]=0x44; SBOX[135]=0x17;
+    SBOX[136]=0xc4; SBOX[137]=0xa7; SBOX[138]=0x7e; SBOX[139]=0x3d; SBOX[140]=0x64; SBOX[141]=0x5d; SBOX[142]=0x19; SBOX[143]=0x73;
+    SBOX[144]=0x60; SBOX[145]=0x81; SBOX[146]=0x4f; SBOX[147]=0xdc; SBOX[148]=0x22; SBOX[149]=0x2a; SBOX[150]=0x90; SBOX[151]=0x88;
+    SBOX[152]=0x46; SBOX[153]=0xee; SBOX[154]=0xb8; SBOX[155]=0x14; SBOX[156]=0xde; SBOX[157]=0x5e; SBOX[158]=0x0b; SBOX[159]=0xdb;
+    SBOX[160]=0xe0; SBOX[161]=0x32; SBOX[162]=0x3a; SBOX[163]=0x0a; SBOX[164]=0x49; SBOX[165]=0x06; SBOX[166]=0x24; SBOX[167]=0x5c;
+    SBOX[168]=0xc2; SBOX[169]=0xd3; SBOX[170]=0xac; SBOX[171]=0x62; SBOX[172]=0x91; SBOX[173]=0x95; SBOX[174]=0xe4; SBOX[175]=0x79;
+    SBOX[176]=0xe7; SBOX[177]=0xc8; SBOX[178]=0x37; SBOX[179]=0x6d; SBOX[180]=0x8d; SBOX[181]=0xd5; SBOX[182]=0x4e; SBOX[183]=0xa9;
+    SBOX[184]=0x6c; SBOX[185]=0x56; SBOX[186]=0xf4; SBOX[187]=0xea; SBOX[188]=0x65; SBOX[189]=0x7a; SBOX[190]=0xae; SBOX[191]=0x08;
+    SBOX[192]=0xba; SBOX[193]=0x78; SBOX[194]=0x25; SBOX[195]=0x2e; SBOX[196]=0x1c; SBOX[197]=0xa6; SBOX[198]=0xb4; SBOX[199]=0xc6;
+    SBOX[200]=0xe8; SBOX[201]=0xdd; SBOX[202]=0x74; SBOX[203]=0x1f; SBOX[204]=0x4b; SBOX[205]=0xbd; SBOX[206]=0x8b; SBOX[207]=0x8a;
+    SBOX[208]=0x70; SBOX[209]=0x3e; SBOX[210]=0xb5; SBOX[211]=0x66; SBOX[212]=0x48; SBOX[213]=0x03; SBOX[214]=0xf6; SBOX[215]=0x0e;
+    SBOX[216]=0x61; SBOX[217]=0x35; SBOX[218]=0x57; SBOX[219]=0xb9; SBOX[220]=0x86; SBOX[221]=0xc1; SBOX[222]=0x1d; SBOX[223]=0x9e;
+    SBOX[224]=0xe1; SBOX[225]=0xf8; SBOX[226]=0x98; SBOX[227]=0x11; SBOX[228]=0x69; SBOX[229]=0xd9; SBOX[230]=0x8e; SBOX[231]=0x94;
+    SBOX[232]=0x9b; SBOX[233]=0x1e; SBOX[234]=0x87; SBOX[235]=0xe9; SBOX[236]=0xce; SBOX[237]=0x55; SBOX[238]=0x28; SBOX[239]=0xdf;
+    SBOX[240]=0x8c; SBOX[241]=0xa1; SBOX[242]=0x89; SBOX[243]=0x0d; SBOX[244]=0xbf; SBOX[245]=0xe6; SBOX[246]=0x42; SBOX[247]=0x68;
+    SBOX[248]=0x41; SBOX[249]=0x99; SBOX[250]=0x2d; SBOX[251]=0x0f; SBOX[252]=0xb0; SBOX[253]=0x54; SBOX[254]=0xbb; SBOX[255]=0x16;
+    i64 i = 0;
+    while (i < 16) { KEY[i] = i; i = i + 1; }
+    expand_key();
+    i64* sp = malloc(8);
+    sp[0] = 0x42;
+    i64 seed = sp[0];
+    free(sp);
+    i = 0;
+    while (i < 16) { STATE[i] = (seed + i) & 0xFF; i = i + 1; }
+    u64 acc = 0;
+    i64 k = 0;
+    while (k < 100000) {
+        aes_encrypt();
+        acc = acc + STATE[0];
+        k = k + 1;
+    }
+    return acc & 0xFF;
+}
