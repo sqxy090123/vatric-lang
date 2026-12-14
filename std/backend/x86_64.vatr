@@ -609,6 +609,11 @@ struct XLocals {
     u64 match_depth;  /* current match nesting depth (for per-level bind regions) */
     u64 edepth;       /* current expression-evaluation depth (operand-stack index) */
     u64 maxdepth;     /* max operand-stack depth reached (how many callee regs to save) */
+    u64 pending_stack; /* net bytes currently pushed on the machine stack by the
+                        * operand-stack fallback (depth >= 5) and by in-flight
+                        * call-argument marshalling, measured from the frame's
+                        * 16-aligned baseline. Used at each call site to re-align
+                        * rsp with an 8-byte pad when it is not 16-aligned. */
     u64 util_base;    /* 16-aligned rbp offset where utility slots begin */
     XTbl tb;          /* struct-size / field-offset table (program-wide) */
     /* Loop/match nesting stack for break/continue. Each depth records the
@@ -669,6 +674,7 @@ void xloc_init(XLocals* t) {
     t->match_depth = 0;
     t->edepth = 0;
     t->maxdepth = 0;
+    t->pending_stack = 0;
     t->brk_lab = malloc(x_loop_max() * 8);
     t->cont_lab = malloc(x_loop_max() * 8);
     t->loop_depth = 0;
@@ -983,9 +989,13 @@ void x_prom_analyze(XLocals* t, ast::Expr* cond, ast::Stmt** body, u64 nbody) {
 /* Register operand stack. Expression sub-results that used to be spilled with
  * push/pop now live in CALLEE-SAVED registers, indexed by the current
  * evaluation depth: depth 0..4 -> rbx, r12, r13, r14, r15; depth >= 5 falls
- * back to the machine stack (balanced, so rsp stays put at call sites). Because
- * these registers are callee-saved, a nested call preserves the pending operand
- * -- the callee saves/restores them in its own prologue/epilogue. */
+ * back to the machine stack. The register spills are rsp-neutral, but the
+ * depth >= 5 fallback really does push, so a pending operand there can leave
+ * rsp 8-byte misaligned at a nested `call` (a real ABI violation -- this used
+ * to fault glibc's movaps in _int_malloc). pending_stack tracks that net push
+ * so emit_aligned_call can re-align rsp at every call. Because the registers
+ * are callee-saved, a nested call preserves the pending operand -- the callee
+ * saves/restores them in its own prologue/epilogue. */
 void emit_op_save(ce::Out* o, XLocals* t) {
     u64 d = t->edepth;
     if (d == 0) { ce::out_str(o, "    mov rbx, rax\n"); }
@@ -993,7 +1003,7 @@ void emit_op_save(ce::Out* o, XLocals* t) {
     else if (d == 2) { ce::out_str(o, "    mov r13, rax\n"); }
     else if (d == 3) { ce::out_str(o, "    mov r14, rax\n"); }
     else if (d == 4) { ce::out_str(o, "    mov r15, rax\n"); }
-    else { ce::out_str(o, "    push rax\n"); }
+    else { ce::out_str(o, "    push rax\n"); t->pending_stack = t->pending_stack + 8; }
     t->edepth = d + 1;
 }
 void emit_op_restore_rax(ce::Out* o, XLocals* t) {
@@ -1004,7 +1014,7 @@ void emit_op_restore_rax(ce::Out* o, XLocals* t) {
     else if (d == 2) { ce::out_str(o, "    mov rax, r13\n"); }
     else if (d == 3) { ce::out_str(o, "    mov rax, r14\n"); }
     else if (d == 4) { ce::out_str(o, "    mov rax, r15\n"); }
-    else { ce::out_str(o, "    pop rax\n"); }
+    else { ce::out_str(o, "    pop rax\n"); t->pending_stack = t->pending_stack - 8; }
 }
 void emit_op_restore_rcx(ce::Out* o, XLocals* t) {
     t->edepth = t->edepth - 1;
@@ -1014,7 +1024,30 @@ void emit_op_restore_rcx(ce::Out* o, XLocals* t) {
     else if (d == 2) { ce::out_str(o, "    mov rcx, r13\n"); }
     else if (d == 3) { ce::out_str(o, "    mov rcx, r14\n"); }
     else if (d == 4) { ce::out_str(o, "    mov rcx, r15\n"); }
-    else { ce::out_str(o, "    pop rcx\n"); }
+    else { ce::out_str(o, "    pop rcx\n"); t->pending_stack = t->pending_stack - 8; }
+}
+
+/* Emit `call <name>` with rsp forced 16-byte aligned, per the SysV ABI. The
+ * frame baseline is 16-aligned (prologue rounds the frame up to a multiple of
+ * 16), so rsp is aligned exactly when pending_stack is a multiple of 16. When
+ * an odd number of 8-byte words is still live on the machine stack (a depth>=5
+ * operand spill, or an outer call that already pushed an evaluated argument),
+ * pad with an 8-byte sub before the call and undo it after. The padding lives
+ * only across the call; pending_stack is restored to its entry value. */
+void emit_aligned_call(ce::Out* o, XLocals* t, byte* name) {
+    u64 pad = 0;
+    if ((t->pending_stack % 16) != 0) {
+        pad = 8;
+        ce::out_str(o, "    sub rsp, 8\n");
+        t->pending_stack = t->pending_stack + 8;
+    }
+    ce::out_str(o, "    call ");
+    ce::out_str(o, name);
+    ce::out_str(o, "\n");
+    if (pad != 0) {
+        ce::out_str(o, "    add rsp, 8\n");
+        t->pending_stack = t->pending_stack - 8;
+    }
 }
 
 /* Save/restore the callee-saved operand-stack registers (rbx,r12,r13,r14,r15)
@@ -1918,7 +1951,7 @@ void emit_x86_expr(ce::Out* o, XLocals* t, ast::Expr* e, u64 nparams) {
                 u64 total = 16 + nargs * 8;   /* tag(4)+pad(4) + n*8 */
                 emit_x86_load_u64(o, total);
                 ce::out_str(o, "    mov rdi, rax\n");
-                ce::out_str(o, "    call malloc\n");
+                emit_aligned_call(o, t, "malloc");
                 /* rcx = block pointer (malloc result). */
                 ce::out_str(o, "    mov rcx, rax\n");
                 /* store tag (4 bytes) at offset 0 */
@@ -1945,18 +1978,22 @@ void emit_x86_expr(ce::Out* o, XLocals* t, ast::Expr* e, u64 nparams) {
 
 /* Emit a call to `name(args)`; the result lands in rax (System V AMD64).
  *
- * Argument marshalling uses fixed frame scratch slots, NOT pushes, so rsp
- * never moves during setup and stays 16-byte aligned at the `call` (a hard
- * ABI requirement) with no pre-call padding. Arg slot i lives at
- * [rbp - scratch_base - 8*i].
+ * Argument marshalling DOES move rsp: each evaluated argument is pushed, then
+ * popped into its SysV register (<=6 args), or kept on the stack (>6 args). So
+ * rsp is not automatically 16-aligned at the `call`. Two things can leave an
+ * odd 8-byte word live: (1) an enclosing argument that was already pushed while
+ * a later argument makes a nested call, and (2) a depth>=5 operand spill. Both
+ * are reflected in pending_stack, and emit_aligned_call inserts an 8-byte pad
+ * around the `call` when pending_stack is not a multiple of 16. This is a hard
+ * ABI requirement: a misaligned rsp faults glibc's movaps in _int_malloc.
  *
  * Across the call only rcx needs preserving: it holds a pending rhs / shift
  * count from an enclosing binary op. rax is deliberately NOT saved -- either
  * it is dead, or an enclosing binary op already spilled its pending lhs with
  * `push rax` -- because the callee delivers its result in rax, so any restore
  * of rax after the call would clobber that return value. rcx is spilled to a
- * fixed frame slot (a lone `push rcx` would leave rsp misaligned by 8 at the
- * call), which keeps rsp put and thus 16-aligned. */
+ * fixed frame slot (a lone `push rcx` would itself move rsp), which keeps the
+ * pending_stack accounting simple. */
 void emit_x86_call(ce::Out* o, XLocals* t, byte* name, ast::Expr** args,
                     u64 nargs, u64 nparams) {
     /* sret: if the callee returns a >16-byte struct, the caller passes a
@@ -1988,13 +2025,17 @@ void emit_x86_call(ce::Out* o, XLocals* t, byte* name, ast::Expr** args,
         /* --- Register-only path (<=6 args, the common case). Evaluate each
          * argument left to right and PUSH it. A nested call inside an argument
          * recurses and pushes ITS args to a lower stack region, then pops them
-         * back, leaving rsp where this loop left it -- so no argument clobbers
-         * an earlier one. Then pop into the SysV integer registers in reverse
-         * (the last-pushed arg is on top), skipping rdi when sret. All pushes
-         * are undone, so rsp is back at its 16-aligned frame position. */
+         * back -- but while an already-evaluated argument sits pushed, the
+         * nested call's `call` executes with rsp 8-byte misaligned unless it is
+         * padded. pending_stack tracks the live pushes so emit_aligned_call
+         * re-aligns the nested call (this is exactly the h(1, g(5)) bug: arg0 is
+         * pushed, then arg1 calls g with rsp%16==8). After the loop, pop into
+         * the SysV integer registers in reverse (last-pushed on top), skipping
+         * rdi when sret; every push is undone before our own call. */
         while (i < nargs) {
             emit_x86_expr(o, t, args[i], nparams);
             ce::out_str(o, "    push rax\n");
+            t->pending_stack = t->pending_stack + 8;
             i = i + 1;
         }
         if (sret != 0) {
@@ -2008,10 +2049,9 @@ void emit_x86_call(ce::Out* o, XLocals* t, byte* name, ast::Expr** args,
             ce::out_str(o, "    pop ");
             ce::out_str(o, X_ARGREG(i + areg_off));
             ce::out_str(o, "\n");
+            t->pending_stack = t->pending_stack - 8;
         }
-        ce::out_str(o, "    call ");
-        ce::out_str(o, name);
-        ce::out_str(o, "\n");
+        emit_aligned_call(o, t, name);
         ce::out_str(o, "    mov rcx, [rbp - ");
         ce::out_u64(o, t->save_rcx);
         ce::out_str(o, "]\n");
@@ -2026,6 +2066,7 @@ void emit_x86_call(ce::Out* o, XLocals* t, byte* name, ast::Expr** args,
     while (i < nargs) {
         emit_x86_expr(o, t, args[i], nparams);
         ce::out_str(o, "    push rax\n");
+        t->pending_stack = t->pending_stack + 8;
         i = i + 1;
     }
     ce::out_str(o, "    mov r10, rsp\n");
@@ -2054,26 +2095,22 @@ void emit_x86_call(ce::Out* o, XLocals* t, byte* name, ast::Expr** args,
         ce::out_u64(o, 8 * (nargs - 1 - i));
         ce::out_str(o, "]\n");
         ce::out_str(o, "    push rax\n");
+        t->pending_stack = t->pending_stack + 8;
     }
-    /* After pushing, rsp = aligned - 8*(nargs scratch + (nargs-cap) stack args).
-     * Keep the call site 16-aligned: pad 8 when that word count is odd (only
-     * happens with sret, where cap is odd). */
+    /* After pushing, rsp sits 8*(nargs scratch + (nargs-cap) stack args) below
+     * the 16-aligned baseline, on top of whatever an enclosing context already
+     * pushed. emit_aligned_call pads 8 if the total live word count is odd, so
+     * the call site is 16-aligned regardless of the enclosing state. */
     u64 pushed_words = 2 * nargs - cap;
-    u64 pad = 0;
-    if ((pushed_words % 2) != 0) {
-        pad = 8;
-        ce::out_str(o, "    sub rsp, 8\n");
-    }
-    ce::out_str(o, "    call ");
-    ce::out_str(o, name);
-    ce::out_str(o, "\n");
-    /* Reload rcx (rax keeps the result), then drop scratch + stack args + pad. */
+    emit_aligned_call(o, t, name);
+    /* Reload rcx (rax keeps the result), then drop scratch + stack args. */
     ce::out_str(o, "    mov rcx, [rbp - ");
     ce::out_u64(o, t->save_rcx);
     ce::out_str(o, "]\n");
     ce::out_str(o, "    add rsp, ");
-    ce::out_u64(o, 8 * pushed_words + pad);
+    ce::out_u64(o, 8 * pushed_words);
     ce::out_str(o, "\n");
+    t->pending_stack = t->pending_stack - 8 * pushed_words;
 }
 
 /* Emit one statement of a function body. VarDecl slots were pre-assigned in

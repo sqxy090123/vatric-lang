@@ -8640,6 +8640,11 @@ struct XLocals {
     u64 match_depth;  
     u64 edepth;       
     u64 maxdepth;     
+    u64 pending_stack; 
+
+
+
+
     u64 util_base;    
     XTbl tb;          
     
@@ -8700,6 +8705,7 @@ void xloc_init(XLocals* t) {
     t->match_depth = 0;
     t->edepth = 0;
     t->maxdepth = 0;
+    t->pending_stack = 0;
     t->brk_lab = malloc(x_loop_max() * 8);
     t->cont_lab = malloc(x_loop_max() * 8);
     t->loop_depth = 0;
@@ -9017,6 +9023,10 @@ void x_prom_analyze(XLocals* t, Expr* cond, Stmt** body, u64 nbody) {
 
 
 
+
+
+
+
 void emit_op_save(Out* o, XLocals* t) {
     u64 d = t->edepth;
     if (d == 0) { out_str(o, "    mov rbx, rax\n"); }
@@ -9024,7 +9034,7 @@ void emit_op_save(Out* o, XLocals* t) {
     else if (d == 2) { out_str(o, "    mov r13, rax\n"); }
     else if (d == 3) { out_str(o, "    mov r14, rax\n"); }
     else if (d == 4) { out_str(o, "    mov r15, rax\n"); }
-    else { out_str(o, "    push rax\n"); }
+    else { out_str(o, "    push rax\n"); t->pending_stack = t->pending_stack + 8; }
     t->edepth = d + 1;
 }
 void emit_op_restore_rax(Out* o, XLocals* t) {
@@ -9035,7 +9045,7 @@ void emit_op_restore_rax(Out* o, XLocals* t) {
     else if (d == 2) { out_str(o, "    mov rax, r13\n"); }
     else if (d == 3) { out_str(o, "    mov rax, r14\n"); }
     else if (d == 4) { out_str(o, "    mov rax, r15\n"); }
-    else { out_str(o, "    pop rax\n"); }
+    else { out_str(o, "    pop rax\n"); t->pending_stack = t->pending_stack - 8; }
 }
 void emit_op_restore_rcx(Out* o, XLocals* t) {
     t->edepth = t->edepth - 1;
@@ -9045,7 +9055,30 @@ void emit_op_restore_rcx(Out* o, XLocals* t) {
     else if (d == 2) { out_str(o, "    mov rcx, r13\n"); }
     else if (d == 3) { out_str(o, "    mov rcx, r14\n"); }
     else if (d == 4) { out_str(o, "    mov rcx, r15\n"); }
-    else { out_str(o, "    pop rcx\n"); }
+    else { out_str(o, "    pop rcx\n"); t->pending_stack = t->pending_stack - 8; }
+}
+
+
+
+
+
+
+
+
+void emit_aligned_call(Out* o, XLocals* t, byte* name) {
+    u64 pad = 0;
+    if ((t->pending_stack % 16) != 0) {
+        pad = 8;
+        out_str(o, "    sub rsp, 8\n");
+        t->pending_stack = t->pending_stack + 8;
+    }
+    out_str(o, "    call ");
+    out_str(o, name);
+    out_str(o, "\n");
+    if (pad != 0) {
+        out_str(o, "    add rsp, 8\n");
+        t->pending_stack = t->pending_stack - 8;
+    }
 }
 
 
@@ -9949,7 +9982,7 @@ void emit_x86_expr(Out* o, XLocals* t, Expr* e, u64 nparams) {
                 u64 total = 16 + nargs * 8;   
                 emit_x86_load_u64(o, total);
                 out_str(o, "    mov rdi, rax\n");
-                out_str(o, "    call malloc\n");
+                emit_aligned_call(o, t, "malloc");
                 
                 out_str(o, "    mov rcx, rax\n");
                 
@@ -9973,6 +10006,10 @@ void emit_x86_expr(Out* o, XLocals* t, Expr* e, u64 nparams) {
         }
     }
 }
+
+
+
+
 
 
 
@@ -10023,9 +10060,13 @@ void emit_x86_call(Out* o, XLocals* t, byte* name, Expr** args,
 
 
 
+
+
+
         while (i < nargs) {
             emit_x86_expr(o, t, args[i], nparams);
             out_str(o, "    push rax\n");
+            t->pending_stack = t->pending_stack + 8;
             i = i + 1;
         }
         if (sret != 0) {
@@ -10039,10 +10080,9 @@ void emit_x86_call(Out* o, XLocals* t, byte* name, Expr** args,
             out_str(o, "    pop ");
             out_str(o, X_ARGREG(i + areg_off));
             out_str(o, "\n");
+            t->pending_stack = t->pending_stack - 8;
         }
-        out_str(o, "    call ");
-        out_str(o, name);
-        out_str(o, "\n");
+        emit_aligned_call(o, t, name);
         out_str(o, "    mov rcx, [rbp - ");
         out_u64(o, t->save_rcx);
         out_str(o, "]\n");
@@ -10057,6 +10097,7 @@ void emit_x86_call(Out* o, XLocals* t, byte* name, Expr** args,
     while (i < nargs) {
         emit_x86_expr(o, t, args[i], nparams);
         out_str(o, "    push rax\n");
+        t->pending_stack = t->pending_stack + 8;
         i = i + 1;
     }
     out_str(o, "    mov r10, rsp\n");
@@ -10085,26 +10126,22 @@ void emit_x86_call(Out* o, XLocals* t, byte* name, Expr** args,
         out_u64(o, 8 * (nargs - 1 - i));
         out_str(o, "]\n");
         out_str(o, "    push rax\n");
+        t->pending_stack = t->pending_stack + 8;
     }
     
 
 
+
     u64 pushed_words = 2 * nargs - cap;
-    u64 pad = 0;
-    if ((pushed_words % 2) != 0) {
-        pad = 8;
-        out_str(o, "    sub rsp, 8\n");
-    }
-    out_str(o, "    call ");
-    out_str(o, name);
-    out_str(o, "\n");
+    emit_aligned_call(o, t, name);
     
     out_str(o, "    mov rcx, [rbp - ");
     out_u64(o, t->save_rcx);
     out_str(o, "]\n");
     out_str(o, "    add rsp, ");
-    out_u64(o, 8 * pushed_words + pad);
+    out_u64(o, 8 * pushed_words);
     out_str(o, "\n");
+    t->pending_stack = t->pending_stack - 8 * pushed_words;
 }
 
 

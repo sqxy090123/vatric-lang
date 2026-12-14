@@ -115,6 +115,15 @@ check_fixture enum_match 159
 check_fixture rand_nest_loop 206
 check_fixture memory_hard 96
 
+# ---- Stage 8: static stack-alignment scan (the P0-2 invariant) ----
+# A passing test only proves the UB did not happen to fault; the generated asm
+# must also be ABI-clean. Scan stage1.s and stage3.s with the CFG mod-16
+# analyzer: zero `call` instructions may execute with rsp % 16 != 0.
+echo "[8/8] Static stack-alignment scan (scripts/check_align.py)..."
+python3 scripts/check_align.py "$S1" >/dev/null || fail "stage1.s has misaligned call sites"
+python3 scripts/check_align.py "$S3" >/dev/null || fail "stage3.s has misaligned call sites"
+pass "0 misaligned call sites in stage1.s and stage3.s"
+
 echo
 echo "=============================================="
 echo "  NATIVE SELF-HOSTING FIXED POINT: INTACT"
