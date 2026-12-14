@@ -120,3 +120,9 @@ add_test(NAME memory_hard
     COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_memory_hard.sh
     $<TARGET_FILE:vatricc> $<TARGET_FILE:vatrvm>)
 
+# Native x86-64 self-hosting fixed point: the native backend bootstraps
+# independently (asm via as + gcc-as-linker, no C codegen). stage2.s == stage3.s
+# byte-for-byte, and stage2 compiles the fixtures to the known results.
+add_test(NAME native_bootstrap
+    COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/scripts/test_native_bootstrap.sh)
+

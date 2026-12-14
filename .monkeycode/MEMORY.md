@@ -586,6 +586,24 @@ future interactions.
     用有副作用的 bump() 验证 native/C/VM 三条自举路径都短路(期望 exit 30;eager 会得 50)。全量 CTest 7/7、
     定点门 INTACT。注:不含 C 种子 VM 路径(种子 VM 不支持 &&/||)。
 
+### 原生三阶段自举（Batch 25）
+- Date: 2026-12-14
+- Context: 用原生 x86 后端做独立自举验证（Batch 25）
+- Category: Build / Architecture
+- Instructions:
+  - 原生后端可**独立自举**：不依赖 C 后端生成 C 代码；`as` 汇编、`gcc -no-pie` 仅作**链接器**。
+  - 三阶段链：mother(`build/vatricc` 构建)→ `VATR_TARGET=x86` 编 `selfhost.vatr` → `as`+`gcc` = `vatricc_native`(stage1)；
+    `vatricc_native` 再编 `selfhost.vatr` → `as`+`gcc` = `vatricc_native_stage2`(stage2)；stage2 再编 `selfhost.vatr` = `stage3.s`。
+  - 定点判定：`stage2.s == stage3.s` **字节一致**（实测 selfhost.vatr 的 .s = 1,845,637 B，s1==s2==s3 三者一致）。
+  - 脚本 `scripts/test_native_bootstrap.sh`（CTest `native_bootstrap`）：跑完整三阶段 + stage2 编 fixture
+    （enum_match 159 / rand_nest_loop 206 / memory_hard 96），耗时 ~3s。
+  - 与 C 链（`scripts/test_bootstrap.sh`）共享同一份 std/ 源码与前端（resolve/inline/opt）；区别仅在代码生成路径
+    （C 发 .c vs 原生发 .s），两条链都要求自举产物对同一输入逐字节复现。
+  - 通用编译命令：`VATR_TARGET=x86 VATR_IN=<f> VATR_OUT=<f>.s <compiler>` → `as -o x.o x.s` → `gcc -no-pie -o x x.o`。
+    注意 `build/vatricc`(LLVM 种子) 需 `ulimit -s 65536` 才能编 selfhost.vatr；gcc 构建的产品编译器不需要。
+  - 已知限制：多模块靠 `selfhost_merge.py` 合并为单文件后再编（无增量/多目标文件链接）；原生后端零寄存器分配，
+    SHA-256 约 gcc -O3 的 ~15%；f64/GPU 等特性覆盖有限。
+
 [Todo — Future]
 - 原生 Windows 支持:当前原生后端强绑定 Linux(SysV ABI、ELF、Linux syscall,如 __vatr_print 的 write 系统调用)。
   未来要支持 Windows,需实现 Windows x64 ABI(整数参数用 rcx/rdx/r8/r9,而非 rdi/rsi/rdx/rcx/r8/r9;还有

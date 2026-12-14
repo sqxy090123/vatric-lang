@@ -619,6 +619,26 @@ Vatric 的三大后端在自举编译器下实现了 100% 语义一致。`tests/
 
 三后端校验和完全一致（**96**）。完全独立的原生后端在 1 MB 全局内存随机读写上稳定 ~2 ms，验证了 `.data`/`.bss` + RIP 相对全局寻址能扛住内存带宽压测。
 
+## Batch 25：原生 x86 三阶段自举（native-bootstrap）
+
+`scripts/test_native_bootstrap.sh`（已挂入 CTest，`native_bootstrap`）证明**原生 x86-64 后端可以独立自举**——整条链只用原生后端发射汇编，`as` 汇编、`gcc` 仅作**链接器**（不生成 C 代码）：
+
+| 阶段 | 命令 | 产物 |
+|---|---|---|
+| mother | `build/vatricc std/compiler/main.vatr -o mother`（LLVM 种子构建） | mother |
+| stage1 | `mother` + `VATR_TARGET=x86` 编译 `selfhost.vatr` → `as` + `gcc -no-pie` | `vatricc_native` |
+| stage2 | `vatricc_native` 再编译 `selfhost.vatr` → `as` + `gcc -no-pie` | `vatricc_native_stage2` |
+| stage3 | `vatricc_native_stage2` 再编译 `selfhost.vatr` | `stage3.s` |
+
+**定点判定**：`stage2.s == stage3.s`（字节完全一致）。本机实测：`selfhost.vatr` 的 `.s` 为 **1,845,637 B**，`stage1.s == stage2.s == stage3.s` 三者字节一致；stage1 构建（含 `as`+`gcc`）约 1.0 s，stage2/stage3 发射约 0.4 s / 0.27 s。stage2 再编译 `enum_match`(159) / `rand_nest_loop`(206) / `memory_hard`(96) 三个 fixture，原生结果与既有基准完全一致。
+
+**与 C 后端自举链的关系**：`test_bootstrap.sh` 与 `test_native_bootstrap.sh` 共享同一份 `std/` 源码与前端（词法/语法/resolve/inline/opt），区别只在**代码生成路径**——前者走 C 后端（mother→`.c`→`gcc`，比较 `.c` 文本），后者走原生后端（`.s`→`as`+`gcc` 仅链接，比较 `.s` 文本）。两条链都要求自举产物对同一输入逐字节复现。
+
+**已知限制**：
+- 多模块链接：当前自举由 `selfhost_merge.py` 把 8 个模块合并为单文件 `selfhost.vatr` 再编译；尚无增量 / 多目标文件链接。
+- 性能：原生后端零寄存器分配（表达式全栈求值 + 深度索引 callee-saved 操作数栈 + 无 call 循环提升），SHA-256 基准约为 `gcc -O3` 的 ~15%（~6.7x 差距）。
+- 未实现特性：f64/部分高级特性在原生后端的覆盖有限；GPU/CUDA 走独立路径。
+
 ## 测试
 
 - `tests/test_lexer.c`、`tests/test_parser.c`、`tests/test_typecheck.c`：单元测试
@@ -632,5 +652,6 @@ Vatric 的三大后端在自举编译器下实现了 100% 语义一致。`tests/
 
 - `tests/test_five_paths.sh`（v1.2.0）：五路径语义一致性——母编译器→C→gcc / 原生→C→gcc / 原生→x86-64→as+gcc / C 种子→VM→vatrvm / 原生→VM→vatrvm，断言同一 fixture 的退出码完全一致（`enum_match` / `rand_nest_loop`）。
 - `tests/test_consts.sh` / `test_array_lit.sh` / `test_globals.sh` / `test_memory_hard.sh`（Batch 23-24，自举编译器三后端一致性）：顶层 `const` → 42；局部数组字面量 → 157；全局计数器 + 全局数组 → 48；1 MB 内存硬内核 → 96。（LLVM 引导种子不解析顶层数组全局，故这四个走自举编译器的原生 / C / VM 三后端。）
+- `scripts/test_native_bootstrap.sh`（Batch 25，原生三阶段自举）：原生后端独立自举，`stage2.s == stage3.s` 字节一致，stage2 编译 `enum_match`(159) / `rand_nest_loop`(206) / `memory_hard`(96) 全部正确。
 
 运行：`ctest --test-dir build`
