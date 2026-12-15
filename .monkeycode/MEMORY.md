@@ -655,6 +655,17 @@ future interactions.
     → 恒奇 → 必然补 pad，故 sret 的 >6 参调用旧代码整体错位 8（`sret6.vatr` 旧=16、新=18）。已改为压栈实参前补 pad，并把
     `sret6`（8 参返回 24 字节结构体=18）并入 `test_params8.sh` 作原生断言（VM 另因 struct 返回缺陷不纳入）。改栈传参逻辑时须记住此耦合。
 
+  - 【VM struct 按值（Batch 28.5 已实现，非"嵌套 sret 回归"）】审计曾把"VM `outer(make(7))`=8≠45"标为 P0 嵌套 sret bug，实为**已文档化的
+    "VM 不支持 struct 按值"**：单层 `make(7)` VM 就只返回首字段（7≠24），`Expr::Var`(struct) 走 `LOAD` 首槽。C/native 用 C struct / sret 正确；
+    `std/codegen/codegen.vatr` 未被 P0 提交触碰（非回归）。**修法（地址模型 + 定长槽拷贝，仅 VM codegen，不动 C/native/字节码格式）**：
+    ① `Expr::Var`(struct) 发 `ADDR`（rvalue=缓冲地址）；② 赋值 `a=b`、`var y=<struct>` 按 `size_of_type` 逐槽拷贝（`emit_copy_slots`，
+    用每函数预留的 2 个 scratch 槽 `cp_d/cp_s`）；③ 按值返回在 `return` 处 `malloc(size)` 堆副本再返回指针（malloc native 已注册 region，
+    嵌套安全）；④ 按值参数：调用方把 struct 实参按 `size/8` 槽压栈，被调者内联 param 槽接收；函数记录 `n_params` 改存**参数总槽数**
+    （VM 本就按 `base=sp-n_params` 当槽数用；全标量时=个数，故既有函数不变）。⑤ `expr_type(Call)` 用 `fret`（每函数返回类型表）解析。
+    **已知内存特性**：struct 按值返回的堆副本不回收（VM 无 GC）。验收：single/nested/combined/sret6 三后端一致（24/68/92/18，VM 原 7/107/114/1）；
+    三基准校验和不变（239/182/185）；`struct_byval`+`sret6` 并入 `test_params8.sh` 三后端断言；CTest 16/16；native_bootstrap 定点绿。
+    范围钉死：不做 struct 数组/嵌套 struct 按值扩展。
+
 [Todo — Future]
 - 原生 Windows 支持:当前原生后端强绑定 Linux(SysV ABI、ELF、Linux syscall,如 __vatr_print 的 write 系统调用)。
   未来要支持 Windows,需实现 Windows x64 ABI(整数参数用 rcx/rdx/r8/r9,而非 rdi/rsi/rdx/rcx/r8/r9;还有

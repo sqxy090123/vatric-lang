@@ -44,20 +44,34 @@ if [ "$rc_c" -ne 203 ] || [ "$rc_n" -ne 203 ] || [ "$rc_v" -ne 203 ]; then
 fi
 echo "PASS: params8"
 
-# --- sret6: a >6-arg call that ALSO returns a >16-byte struct (sret) ---
-# The 16-byte alignment pad must sit BELOW the stack arguments (the callee
-# reads stack arg k at rsp_at_call + 8k), so the first stack arg stays at the
-# rsp value at the `call`. If the pad were placed after the stack args, the
-# callee would read the pad slot as its first stack argument. Native-only:
-# the VM has a separate struct-return defect (sret6 is correct on x86 and C).
-FS="$SRC_ROOT/tests/fixtures/sret6.vatr"
-VATR_TARGET=x86 VATR_IN="$FS" VATR_OUT="$WORK/s6.s" "$NATIVE"
-as -o "$WORK/s6.o" "$WORK/s6.s"
-gcc -no-pie -o "$WORK/s6" "$WORK/s6.o"
-rc_s6=$(run_rc "$WORK/s6")
-echo "sret6 (native x86): $rc_s6 (expect 18)"
-if [ "$rc_s6" -ne 18 ]; then
-    echo "FAIL: sret6 (>6-arg + sret stack-arg alignment)"
-    exit 1
-fi
-echo "PASS: sret6"
+# Run a fixture through all three backends and assert a common exit code.
+check3() {   # check3 <fixture-name> <expected-rc>
+    local lab="$1" exp="$2"
+    local f="$SRC_ROOT/tests/fixtures/$lab.vatr"
+    VATR_TARGET=c   VATR_IN="$f" VATR_OUT="$WORK/${lab}.c" "$NATIVE"
+    gcc -O2 -o "$WORK/${lab}_c" "$WORK/${lab}.c"
+    local c=$(run_rc "$WORK/${lab}_c")
+    VATR_TARGET=x86 VATR_IN="$f" VATR_OUT="$WORK/${lab}.s" "$NATIVE"
+    as -o "$WORK/${lab}.o" "$WORK/${lab}.s"
+    gcc -no-pie -o "$WORK/${lab}_n" "$WORK/${lab}.o"
+    local n=$(run_rc "$WORK/${lab}_n")
+    VATR_IN="$f" VATR_OUT="$WORK/${lab}.vatbc" "$NATIVE"
+    local v=$(run_rc "$VATRVM" "$WORK/${lab}.vatbc")
+    echo "$lab: C=$c x86=$n vm=$v (expect $exp)"
+    if [ "$c" -ne "$exp" ] || [ "$n" -ne "$exp" ] || [ "$v" -ne "$exp" ]; then
+        echo "FAIL: $lab (C/x86/vm disagree)"
+        exit 1
+    fi
+    echo "PASS: $lab"
+}
+
+# sret6: a >6-arg call that ALSO returns a >16-byte struct. The 16-byte
+# alignment pad must sit BELOW the stack arguments (the callee reads stack arg k
+# at rsp_at_call + 8k), so the first stack arg stays at the rsp value at the
+# `call`. Before that fix the native binary read the pad as its first stack arg.
+check3 sret6 18
+
+# struct_byval: by-value struct return, by-value struct parameter, whole-struct
+# assignment, and a nested struct-returning call -- all three backends must
+# agree (the VM backend previously returned only the first field).
+check3 struct_byval 92

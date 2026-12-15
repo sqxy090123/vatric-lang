@@ -316,7 +316,8 @@ vatrvm --trace prog.vatbc                       # 逐指令打印 [PC: 0xXXXX] O
 - 指令：算术/比较（有符号/无符号/浮点双 opcode）、`LOAD/STORE/DUP/POP`、`JMP/JZ/JNZ`、`CALL/RET/RETV`、字面量 `PUSH_I64/PUSH_U64/PUSH_F64/PUSH_STR`、指针 `ADDR/DEREF/STOREF`、`CALL_NATIVE`、枚举 `NEW_ENUM/GET_TAG/GET_PAYLOAD`。
 - 字节码格式版本 **2**：`LOAD/STORE/ADDR` 的局部槽号操作数从 u8 扩为 **u16**（little-endian），使一个函数可寻址 >255 个局部槽（例如 `[i64;256]` 局部数组之后再声明局部变量，后者落在槽 256+）。`.vatbc` 头部版本字节为 2；旧版（版本 1）`.vatbc` 会被 `vatrvm` 拒绝（`VM: unsupported version 1`），需重新编译。`ctx_lookup` 的“未找到”哨兵也从 255 改为 `0xFFFFFFFF`（u16 槽下 255 已是合法槽号）。
 - 支持：数值/字符串字面量、`let/var/const`、`if/else`、`while`、`for`（编译期转为 `if`+`JMP`）、函数调用（含递归）、整数/浮点算术与比较、**取模 `%`**、指针解引用/取址、**局部数组 `[elem; N]`（8 字节元素：i64/u64/指针）**、FFI（`puts`/`malloc`/`free`/`__vatr_print`）、带载荷枚举与模式匹配。
-- 暂不支持：struct、**窄元素数组（`i32`/`byte` 元素——VM 的 8 字节槽无法与 C 的紧凑布局一致，编译期报 `small-element arrays not supported yet`）**、`parallel_for/spawn/sync`、GPU kernel —— 编译期报 `VM backend not supported yet`。
+- **struct 按值（已实现）**：`return <struct>`、`f(<struct> arg)`、`a = b`（整 struct 拷贝）均按 `size_of_type` 逐槽拷贝。结构体 rvalue 用地址模型（求值为其连续槽的地址）；按值**返回**时在堆上 `malloc` 一份副本并返回其指针（保证嵌套调用不覆盖外层正在构建的返回值），该副本**不回收**（VM 无 GC，运行期常驻）。验收：`struct_byval`、`sret6` 三后端一致（VM/C/x86）。
+- 暂不支持：**窄元素数组（`i32`/`byte` 元素——VM 的 8 字节槽无法与 C 的紧凑布局一致，编译期报 `small-element arrays not supported yet`）**、struct 数组/嵌套 struct 按值、`parallel_for/spawn/sync`、GPU kernel —— 编译期报 `VM backend not supported yet`。
 - 运行时安全：除 0、栈溢出、调用深度超限、非法 Opcode、越界跳转、指针越界/悬垂解引用、**局部数组索引越界**均打印 `VM Runtime Error` 并退出，绝不触发宿主机 SEGV。数组越界由 `VBC_OP_BOUNDS_CHECK`(0x40) 在 VM 层精准拦截，报 `array index out of bounds (idx=X, size=Y)`（size 从编译期类型串 `[elem; N]` 得知，仅 VM 后端、仅定长局部数组；C 后端保持原生语义）。
 - 与 LLVM 后端一致性：同一程序在两个后端的退出码一致（e2e 校验）。
 - FFI 限制：VM 后端的 FFI 仅支持内建注册的 C 函数（如 `puts`、`malloc`、`free`），暂不支持动态链接库（`dlopen`/`dlsym`）。
@@ -433,7 +434,7 @@ vatrvm    -> demo.vatbc -> exit 202   (count_primes(50)+collatz_len(27)+fib(10)+
 
 **发现的语言语义问题**：Vatric 的 `&&` **不短路**——`if (target != 0 && streq_lit(target, "c"))` 在 VATR_TARGET 未设时以 target==0 调用 streq_lit，解引用 NULL → 段错误。已用嵌套 if 规避。这是需要重访的根本语义缺口。
 
-**剩余**：memory.vatr 在 VM 路径仍受限（struct 按值返回、整 struct 拷贝）。C-Target 路径是 Stage 1/2 自举接力的路线。
+**剩余**：memory.vatr 在 VM 路径仍受限（struct 按值返回、整 struct 拷贝）。（注：struct 按值返回/参数/整拷贝已在 Batch 28.5 补齐，见 VM 支持说明；副本不回收。）C-Target 路径是 Stage 1/2 自举接力的路线。
 
 ### Batch 8.0 + 9.x：自举编译器的局部数组与取模（三阶段后端打通）
 

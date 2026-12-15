@@ -4164,6 +4164,18 @@ struct Ctx {
 
 
 
+    byte** fret;
+    
+
+    byte* cur_ret;
+    
+
+    u64 cp_d;
+    u64 cp_s;
+    
+
+
+
     byte** variant_owners;  
     byte** variant_names;
     u64* variant_tags;
@@ -4265,6 +4277,10 @@ void ctx_init(Ctx* ctx) {
     ctx->ssizes = malloc(field_off_cap0() * 8);
     ctx->nsizes = 0;
     ctx->s_cap = field_off_cap0();
+    ctx->fret = 0;
+    ctx->cur_ret = "";
+    ctx->cp_d = 0;
+    ctx->cp_s = 0;
     ctx->variant_owners = malloc(field_off_cap0() * 8);
     ctx->variant_names = malloc(field_off_cap0() * 8);
     ctx->variant_tags = malloc(field_off_cap0() * 8);
@@ -4423,6 +4439,25 @@ u64 size_of_type(Ctx* ctx, byte* ty) {
         i = i + 1;
     }
     return 8;
+}
+
+
+
+
+
+u8 is_struct_type(Ctx* ctx, byte* ty) {
+    if (ty == 0) { return 0; }
+    u64 n = 0;
+    while (ty[n] != 0) { n = n + 1; }
+    if (n == 0) { return 0; }
+    if (ty[n - 1] == '*') { return 0; }          
+    if (is_array_type(ty) != 0) { return 0; }    
+    u64 i = 0;
+    while (i < ctx->nsizes) {
+        if (streq(ctx->snames[i], ty) != 0) { return 1; }
+        i = i + 1;
+    }
+    return 0;
 }
 
 
@@ -5124,6 +5159,14 @@ byte* expr_type(Ctx* ctx, Expr* e) {
 
             return expr_type(ctx, inner);
         }
+        Expr::Call(name, args, nargs) => {
+            
+
+
+            u64 fi = func_lookup(ctx, name);
+            if (fi != 0xFFFFFFFFFFFFFFFF && fi < ctx->nfuncs) { return ctx->fret[fi]; }
+            return "";
+        }
         _ => { return ""; }
     }
 }
@@ -5270,6 +5313,48 @@ u8 parse_float_parts(byte* text, i64* n_out, i64* d_out) {
     return 1;
 }
 
+
+
+
+
+
+void emit_copy_slots(VecU8* c, u64 size, u64 td, u64 ts) {
+    u64 n = size / 8;
+    if (n < 1) { n = 1; }
+    u64 k = 0;
+    while (k < n) {
+        
+        emit_u8(c, op_load());
+        emit_slot(c, td);
+        emit_u8(c, op_push_u64());
+        emit_u64(c, k * 8);
+        emit_u8(c, op_add());
+        
+        emit_u8(c, op_load());
+        emit_slot(c, ts);
+        emit_u8(c, op_push_u64());
+        emit_u64(c, k * 8);
+        emit_u8(c, op_add());
+        emit_u8(c, op_deref());
+        emit_u8(c, ptr_size());
+        
+        emit_u8(c, op_storef());
+        emit_u8(c, ptr_size());
+        emit_u8(c, op_pop());
+        k = k + 1;
+    }
+}
+
+
+
+void emit_struct_copy(VecU8* c, Ctx* ctx, u64 size) {
+    emit_u8(c, op_store());
+    emit_slot(c, ctx->cp_s);   
+    emit_u8(c, op_store());
+    emit_slot(c, ctx->cp_d);   
+    emit_copy_slots(c, size, ctx->cp_d, ctx->cp_s);
+}
+
 void emit_expr(VecU8* c, Ctx* ctx, Expr* e) {
     if (e == 0) { return; }
     match (*e) {
@@ -5306,7 +5391,11 @@ void emit_expr(VecU8* c, Ctx* ctx, Expr* e) {
             if (slot != 0xFFFFFFFF) {
                 
 
-                if (is_array_type(ctx_type_of(ctx, slot)) != 0) {
+
+
+
+                byte* vty = ctx_type_of(ctx, slot);
+                if (is_array_type(vty) != 0 || is_struct_type(ctx, vty) != 0) {
                     emit_u8(c, op_addr());
                     emit_slot(c, slot);
                 } else {
@@ -5415,9 +5504,34 @@ void emit_expr(VecU8* c, Ctx* ctx, Expr* e) {
             } else {
                 
 
+
+
+
+
                 u64 i = 0;
                 while (i < nargs) {
-                    emit_expr(c, ctx, args[i]);
+                    byte* aty = expr_type(ctx, args[i]);
+                    if (is_struct_type(ctx, aty) != 0) {
+                        emit_expr(c, ctx, args[i]);         
+                        emit_u8(c, op_store());
+                        emit_slot(c, ctx->cp_s);
+                        u64 asz = size_of_type(ctx, aty);
+                        u64 ansl = asz / 8;
+                        if (ansl < 1) { ansl = 1; }
+                        u64 ak = 0;
+                        while (ak < ansl) {
+                            emit_u8(c, op_load());
+                            emit_slot(c, ctx->cp_s);
+                            emit_u8(c, op_push_u64());
+                            emit_u64(c, ak * 8);
+                            emit_u8(c, op_add());
+                            emit_u8(c, op_deref());
+                            emit_u8(c, ptr_size());
+                            ak = ak + 1;
+                        }
+                    } else {
+                        emit_expr(c, ctx, args[i]);
+                    }
                     i = i + 1;
                 }
                 u64 idx = func_lookup(ctx, name);
@@ -5608,7 +5722,15 @@ void emit_stmt(VecU8* c, Ctx* ctx, Stmt* s) {
             u64 slot = ctx_declare(ctx, name, ty);
             
 
-            if (init != 0) {
+            if (is_struct_type(ctx, ty) != 0 && init != 0) {
+                emit_u8(c, op_addr());
+                emit_slot(c, slot);
+                emit_expr(c, ctx, init);
+                emit_struct_copy(c, ctx, size_of_type(ctx, ty));
+            }
+            
+
+            else if (init != 0) {
                 u8 handled = 0;
                 match (*init) {
                     Expr::ArrayLit(elems, ne) => {
@@ -5654,6 +5776,16 @@ void emit_stmt(VecU8* c, Ctx* ctx, Stmt* s) {
         }
         Stmt::AssignStmt(name, value) => {
             u64 slot = ctx_lookup(ctx, name);
+            
+
+
+            if (slot != 0xFFFFFFFF && is_struct_type(ctx, ctx_type_of(ctx, slot)) != 0) {
+                emit_u8(c, op_addr());
+                emit_slot(c, slot);
+                emit_expr(c, ctx, value);
+                emit_struct_copy(c, ctx, size_of_type(ctx, ctx_type_of(ctx, slot)));
+                return;
+            }
             emit_expr(c, ctx, value);
             
 
@@ -5739,8 +5871,34 @@ void emit_stmt(VecU8* c, Ctx* ctx, Stmt* s) {
              emit_u8(c, op_pop());
          }
          Stmt::ReturnStmt(value) => {
-            emit_expr(c, ctx, value);
-            emit_u8(c, op_ret());
+            if (is_struct_type(ctx, ctx->cur_ret) != 0) {
+                
+
+
+
+
+
+                u64 rsz = size_of_type(ctx, ctx->cur_ret);
+                emit_expr(c, ctx, value);            
+                emit_u8(c, op_store());
+                emit_slot(c, ctx->cp_s);
+                emit_u8(c, op_push_u64());
+                emit_u64(c, rsz);                    
+                emit_u8(c, op_call_native());
+                emit_u8(c, low8(2));                 
+                emit_u8(c, low8(0));
+                emit_u8(c, 1);                       
+                emit_u8(c, bc_type_i64());
+                emit_u8(c, op_store());
+                emit_slot(c, ctx->cp_d);             
+                emit_copy_slots(c, rsz, ctx->cp_d, ctx->cp_s);
+                emit_u8(c, op_load());
+                emit_slot(c, ctx->cp_d);             
+                emit_u8(c, op_ret());
+            } else {
+                emit_expr(c, ctx, value);
+                emit_u8(c, op_ret());
+            }
         }
         Stmt::ExprStmt(expr) => {
             emit_expr(c, ctx, expr);
@@ -6565,12 +6723,16 @@ i32 compile_program(Program* prog, VecU8* code, VecFunc* funcs, byte** err_msg,
     u64 nfalloc = 1;
     if (nf > 0) { nfalloc = nf; }
     byte** fnames = malloc(nfalloc * 8);
+    
+
+    byte** fret = malloc(nfalloc * 8);
 
     
 
 
     Ctx sctx;
     ctx_init(&sctx);
+    sctx.fret = fret;
     
 
 
@@ -6649,18 +6811,34 @@ i32 compile_program(Program* prog, VecU8* code, VecFunc* funcs, byte** err_msg,
         
 
 
-        if (fd->nparams > 255) {
+
+
+        u64 pslots = 0;
+        u64 pj = 0;
+        while (pj < fd->nparams) {
+            
+
+            u64 pns = 1;
+            if (is_struct_type(&sctx, fd->params[pj].ty) != 0) {
+                pns = size_of_type(&sctx, fd->params[pj].ty) / 8;
+                if (pns < 1) { pns = 1; }
+            }
+            pslots = pslots + pns;
+            pj = pj + 1;
+        }
+        if (pslots > 255) {
             if (sctx.has_error == 0) {
                 sctx.has_error = 1;
-                sctx.error_msg = "error: function has more than 255 parameters";
+                sctx.error_msg = "error: function parameters exceed 255 frame slots";
             }
         }
         fnames[i] = fd->name;
+        fret[i] = fd->ret;
         FuncRec r;
         r.name = fd->name;
-        r.n_params = fd->nparams;
+        r.n_params = pslots;
         r.ret_type = bc_type_i64();
-        r.n_locals = fd->nparams;
+        r.n_locals = pslots;
         r.code_offset = 0;
         r.code_len = 0;
         vf_push(funcs, r);
@@ -6715,6 +6893,8 @@ i32 compile_program(Program* prog, VecU8* code, VecFunc* funcs, byte** err_msg,
         ctx.strtab = sctx.strtab;
         ctx.nstrtab = sctx.nstrtab;
         ctx.strtab_cap = sctx.strtab_cap;
+        ctx.fret = sctx.fret;
+        ctx.cur_ret = fd->ret;
         
 
 
@@ -6724,6 +6904,10 @@ i32 compile_program(Program* prog, VecU8* code, VecFunc* funcs, byte** err_msg,
             ctx_declare(&ctx, fd->params[pi].name, fd->params[pi].ty);
             pi = pi + 1;
         }
+        
+
+        ctx.cp_d = ctx_declare(&ctx, "__cp_d", "i64");
+        ctx.cp_s = ctx_declare(&ctx, "__cp_s", "i64");
         u64 off = code->len;
         
 

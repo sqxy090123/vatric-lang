@@ -1,0 +1,40 @@
+/* struct_byval.vatr -- VM/C/native must agree on by-value structs.
+ *
+ * Exercises all three by-value paths the VM backend used to mishandle (it
+ * returned only the first field):
+ *   - struct RETURN      : make(7) builds and returns a Big by value
+ *   - struct ASSIGNMENT  : w = y copies the whole struct (var -> var)
+ *   - struct PARAMETER   : outer(Big in) receives the struct by value
+ *   - nested return      : outer(make(7)) -- the inner heap copy must survive
+ *
+ * w = y = {7,8,9} (sum 24); z = outer(make(7)) = {107,108,109} (sum 324).
+ * main returns 24 + 324 = 348, so the process exit code is 348 & 0xFF = 92.
+ */
+struct Big {
+    i64 a;
+    i64 b;
+    i64 c;
+}
+Big make(i64 v) {
+    Big r;
+    r.a = v;
+    r.b = v + 1;
+    r.c = v + 2;
+    return r;
+}
+Big outer(Big in) {
+    Big r;
+    r.a = in.a + 100;
+    r.b = in.b + 100;
+    r.c = in.c + 100;
+    return r;
+}
+i64 main() {
+    Big y;
+    y = make(7);
+    Big w;
+    w = y;
+    Big z;
+    z = outer(make(7));
+    return (w.a + w.b + w.c) + (z.a + z.b + z.c);
+}
