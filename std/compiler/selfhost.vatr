@@ -2186,6 +2186,299 @@ void inline_program(Arena* a, Program* p) {
     }
 }
 
+
+
+
+
+
+
+
+
+
+
+
+
+
+u64 lv_cap() { return 256; }
+
+u8 lv_streq(byte* a, byte* b) {
+    u64 i = 0;
+    while (a[i] != 0) {
+        if (a[i] != b[i]) { return 0; }
+        i = i + 1;
+    }
+    if (b[i] != 0) { return 0; }
+    return 1;
+}
+
+
+
+
+
+
+
+
+struct LvBuf {
+    byte* p;
+    u64 pos;
+    u64 cap;
+}
+
+void lv_bs(LvBuf* b, byte* s) {
+    u64 i = 0;
+    while (s[i] != 0) {
+        if (b->pos + 1 < b->cap) {
+            b->p[b->pos] = s[i];
+            b->pos = b->pos + 1;
+        }
+        i = i + 1;
+    }
+    b->p[b->pos] = 0;
+}
+
+
+
+
+
+void lv_bu(LvBuf* b, u64 v) {
+    byte* D = "0123456789";
+    u64 start = b->pos;
+    if (v == 0) {
+        if (b->pos + 1 < b->cap) {
+            b->p[b->pos] = 48;
+            b->pos = b->pos + 1;
+        }
+    } else {
+        while (v > 0) {
+            u64 d = v % 10;
+            if (b->pos + 1 < b->cap) {
+                b->p[b->pos] = D[d];
+                b->pos = b->pos + 1;
+            }
+            v = v / 10;
+        }
+    }
+    b->p[b->pos] = 0;
+    u64 lo = start;
+    u64 hi = b->pos;
+    while (lo + 1 < hi) {
+        hi = hi - 1;
+        byte t = b->p[lo];
+        b->p[lo] = b->p[hi];
+        b->p[hi] = t;
+        lo = lo + 1;
+    }
+}
+
+struct LvState {
+    byte** names;
+    u64* first;
+    u64* last;
+    u64* acc;
+    u64 count;
+    u64 cap;
+    u64 ord;
+    u64 total;
+}
+
+void lv_upsert(LvState* s, byte* name) {
+    u64 i = 0;
+    while (i < s->count) {
+        if (lv_streq(s->names[i], name) != 0) {
+            s->last[i] = s->ord;
+            s->acc[i] = s->acc[i] + 1;
+            s->total = s->total + 1;
+            return;
+        }
+        i = i + 1;
+    }
+    if (s->count < s->cap) {
+        s->names[s->count] = name;
+        s->first[s->count] = s->ord;
+        s->last[s->count] = s->ord;
+        s->acc[s->count] = 1;
+        s->count = s->count + 1;
+    }
+    s->total = s->total + 1;
+}
+
+void lv_expr(LvState* s, Expr* e) {
+    if (e == 0) { return; }
+    match (*e) {
+        Expr::Var(name) => { lv_upsert(s, name); }
+        Expr::Binary(l, op, r) => { lv_expr(s, l); lv_expr(s, r); }
+        Expr::Call(name, args, n) => {
+            u64 i = 0;
+            while (i < n) { lv_expr(s, args[i]); i = i + 1; }
+        }
+        Expr::AddrOf(x) => { lv_expr(s, x); }
+        Expr::Deref(x) => { lv_expr(s, x); }
+        Expr::Neg(x) => { lv_expr(s, x); }
+        Expr::BitNot(x) => { lv_expr(s, x); }
+        Expr::LogNot(x) => { lv_expr(s, x); }
+        Expr::Member(b, f, d) => { lv_expr(s, b); }
+        Expr::Index(b, idx) => { lv_expr(s, b); lv_expr(s, idx); }
+        Expr::EnumConstruct(en, vn, args, n) => {
+            u64 i = 0;
+            while (i < n) { lv_expr(s, args[i]); i = i + 1; }
+        }
+        Expr::EnumAsInt(x) => { lv_expr(s, x); }
+        Expr::AsCast(x, ty) => { lv_expr(s, x); }
+        Expr::Path(mods, nm, args, n) => {
+            u64 i = 0;
+            while (i < n) { lv_expr(s, args[i]); i = i + 1; }
+        }
+        Expr::ArrayLit(elems, n) => {
+            u64 i = 0;
+            while (i < n) { lv_expr(s, elems[i]); i = i + 1; }
+        }
+        _ => { }
+    }
+}
+
+void lv_stmt(LvState* s, Stmt* st) {
+    if (st == 0) { return; }
+    match (*st) {
+        Stmt::VarDecl(name, ty, init) => {
+            s->ord = s->ord + 1;
+            lv_upsert(s, name);
+            if (init != 0) { lv_expr(s, init); }
+        }
+        Stmt::AssignStmt(name, val) => {
+            s->ord = s->ord + 1;
+            lv_upsert(s, name);
+            lv_expr(s, val);
+        }
+        Stmt::ReturnStmt(v) => { s->ord = s->ord + 1; lv_expr(s, v); }
+        Stmt::ExprStmt(e) => { s->ord = s->ord + 1; lv_expr(s, e); }
+        Stmt::IfStmt(c, tb, ntb, eb, neb) => {
+            s->ord = s->ord + 1;
+            lv_expr(s, c);
+            u64 i = 0;
+            while (i < ntb) { lv_stmt(s, tb[i]); i = i + 1; }
+            i = 0;
+            while (i < neb) { lv_stmt(s, eb[i]); i = i + 1; }
+        }
+        Stmt::WhileStmt(c, body, n) => {
+            s->ord = s->ord + 1;
+            lv_expr(s, c);
+            u64 i = 0;
+            while (i < n) { lv_stmt(s, body[i]); i = i + 1; }
+        }
+        Stmt::ForContinue(step) => { lv_stmt(s, step); }
+        Stmt::DerefAssign(t, v) => { s->ord = s->ord + 1; lv_expr(s, t); lv_expr(s, v); }
+        Stmt::MemberAssign(b, f, d, v) => { s->ord = s->ord + 1; lv_expr(s, b); lv_expr(s, v); }
+        Stmt::IndexStore(b, idx, v) => {
+            s->ord = s->ord + 1;
+            lv_expr(s, b);
+            lv_expr(s, idx);
+            lv_expr(s, v);
+        }
+        Stmt::MatchStmt(e, arms, n) => {
+            s->ord = s->ord + 1;
+            lv_expr(s, e);
+            u64 ai = 0;
+            while (ai < n) {
+                MatchArm* arm = arms[ai];
+                u64 b = 0;
+                while (b < arm->nbindings) { lv_upsert(s, arm->bindings[b]); b = b + 1; }
+                u64 j = 0;
+                while (j < arm->nbody) { lv_stmt(s, arm->body[j]); j = j + 1; }
+                ai = ai + 1;
+            }
+        }
+        Stmt::BlockStmt(body, n) => {
+            u64 i = 0;
+            while (i < n) { lv_stmt(s, body[i]); i = i + 1; }
+        }
+        _ => { }
+    }
+}
+
+void liveness_program(Program* p) {
+    u64 obcap = 65536;
+    byte* obuf = malloc(obcap);
+    LvBuf b;
+    b.p = obuf;
+    b.pos = 0;
+    b.cap = obcap;
+    b.p[0] = 0;
+    lv_bs(&b, "=== liveness skeleton (read-only) ===\n");
+    u64 fi = 0;
+    while (fi < p->nfuncs) {
+        FuncDecl* fd = p->funcs[fi];
+        LvState s;
+        s.cap = lv_cap();
+        s.names = malloc(s.cap * 8);
+        s.first = malloc(s.cap * 8);
+        s.last = malloc(s.cap * 8);
+        s.acc = malloc(s.cap * 8);
+        s.count = 0;
+        s.ord = 0;
+        s.total = 0;
+        u64 pi = 0;
+        while (pi < fd->nparams) {
+            s.ord = 0;
+            lv_upsert(&s, fd->params[pi].name);
+            pi = pi + 1;
+        }
+        u64 bi = 0;
+        while (bi < fd->nbody) { lv_stmt(&s, fd->body[bi]); bi = bi + 1; }
+        u64 sumspan = 0;
+        u64 vi = 0;
+        while (vi < s.count) {
+            sumspan = sumspan + (s.last[vi] - s.first[vi] + 1);
+            vi = vi + 1;
+        }
+        u64 avg = 0;
+        if (s.count > 0) { avg = sumspan / s.count; }
+        lv_bs(&b, fd->name);
+        lv_bs(&b, ": vars=");
+        lv_bu(&b, s.count);
+        lv_bs(&b, " avg_span=");
+        lv_bu(&b, avg);
+        lv_bs(&b, " frame_acc=");
+        lv_bu(&b, s.total);
+        lv_bs(&b, "\n");
+        
+        u64* done = malloc(s.cap * 8);
+        u64 di = 0;
+        while (di < s.cap) { done[di] = 0; di = di + 1; }
+        u64 rank = 0;
+        while (rank < 5 && rank < s.count) {
+            u64 best = 0;
+            u64 besti = 0;
+            u8 have = 0;
+            u64 k = 0;
+            while (k < s.count) {
+                if (done[k] == 0) {
+                    u64 sc = s.acc[k] * (s.last[k] - s.first[k] + 1);
+                    if (have == 0 || sc > best) { best = sc; besti = k; have = 1; }
+                }
+                k = k + 1;
+            }
+            if (have == 0) { break; }
+            done[besti] = 1;
+            lv_bs(&b, "    cand ");
+            lv_bs(&b, s.names[besti]);
+            lv_bs(&b, " acc=");
+            lv_bu(&b, s.acc[besti]);
+            lv_bs(&b, " span=");
+            lv_bu(&b, s.last[besti] - s.first[besti] + 1);
+            lv_bs(&b, "\n");
+            rank = rank + 1;
+        }
+        free(done);
+        free(s.names);
+        free(s.first);
+        free(s.last);
+        free(s.acc);
+        fi = fi + 1;
+    }
+    __vatr_print(obuf);
+    free(obuf);
+}
+
 /* ==== end ast ==== */
 
 /* ==== begin parser (std/parser/parser.vatr) ==== */
@@ -11559,6 +11852,11 @@ i32 main() {
     
 
     optimize_program(&a, prog);
+
+    
+
+    byte* lv_flag = getenv("VATR_LIVENESS");
+    if (lv_flag != 0) { liveness_program(prog); }
 
     
 
