@@ -43,3 +43,21 @@ if [ "$rc_c" -ne 203 ] || [ "$rc_n" -ne 203 ] || [ "$rc_v" -ne 203 ]; then
     exit 1
 fi
 echo "PASS: params8"
+
+# --- sret6: a >6-arg call that ALSO returns a >16-byte struct (sret) ---
+# The 16-byte alignment pad must sit BELOW the stack arguments (the callee
+# reads stack arg k at rsp_at_call + 8k), so the first stack arg stays at the
+# rsp value at the `call`. If the pad were placed after the stack args, the
+# callee would read the pad slot as its first stack argument. Native-only:
+# the VM has a separate struct-return defect (sret6 is correct on x86 and C).
+FS="$SRC_ROOT/tests/fixtures/sret6.vatr"
+VATR_TARGET=x86 VATR_IN="$FS" VATR_OUT="$WORK/s6.s" "$NATIVE"
+as -o "$WORK/s6.o" "$WORK/s6.s"
+gcc -no-pie -o "$WORK/s6" "$WORK/s6.o"
+rc_s6=$(run_rc "$WORK/s6")
+echo "sret6 (native x86): $rc_s6 (expect 18)"
+if [ "$rc_s6" -ne 18 ]; then
+    echo "FAIL: sret6 (>6-arg + sret stack-arg alignment)"
+    exit 1
+fi
+echo "PASS: sret6"

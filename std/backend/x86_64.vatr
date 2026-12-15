@@ -2085,6 +2085,20 @@ void emit_x86_call(ce::Out* o, XLocals* t, byte* name, ast::Expr** args,
         ce::out_str(o, "]\n");
         i = i + 1;
     }
+    /* Alignment pad MUST go below the stack args, before they are pushed: the
+     * callee reads stack arg k at [rbp+16+8k] == rsp_at_call + 8k, i.e. the
+     * first stack arg has to sit at the rsp value AT the `call`. Padding after
+     * the stack args would shift them by 8 and the callee would read the pad
+     * slot as its first stack argument. So decide the pad now (scratch is
+     * already pushed, pending_stack reflects it plus any enclosing pushes),
+     * emit it, and only then push the stack args on top. */
+    u64 stack_words = nargs - cap;
+    u64 pad = 0;
+    if ((t->pending_stack + 8 * stack_words) % 16 != 0) {
+        pad = 8;
+        ce::out_str(o, "    sub rsp, 8\n");
+        t->pending_stack = t->pending_stack + 8;
+    }
     /* Remaining args onto the stack, pushed in reverse so that arg[cap] ends up
      * at [rsp], arg[cap+1] at [rsp+8], ... -- the order SysV requires: the
      * callee reads them at [rbp+16], [rbp+24], ... */
@@ -2097,20 +2111,20 @@ void emit_x86_call(ce::Out* o, XLocals* t, byte* name, ast::Expr** args,
         ce::out_str(o, "    push rax\n");
         t->pending_stack = t->pending_stack + 8;
     }
-    /* After pushing, rsp sits 8*(nargs scratch + (nargs-cap) stack args) below
-     * the 16-aligned baseline, on top of whatever an enclosing context already
-     * pushed. emit_aligned_call pads 8 if the total live word count is odd, so
-     * the call site is 16-aligned regardless of the enclosing state. */
-    u64 pushed_words = 2 * nargs - cap;
-    emit_aligned_call(o, t, name);
-    /* Reload rcx (rax keeps the result), then drop scratch + stack args. */
+    /* rsp is now 16-aligned by construction (pad + stack args chosen above),
+     * with the first stack arg on top -- call directly. */
+    ce::out_str(o, "    call ");
+    ce::out_str(o, name);
+    ce::out_str(o, "\n");
+    /* Reload rcx (rax keeps the result), then drop stack args + pad + scratch. */
     ce::out_str(o, "    mov rcx, [rbp - ");
     ce::out_u64(o, t->save_rcx);
     ce::out_str(o, "]\n");
+    u64 pushed_words = 2 * nargs - cap;
     ce::out_str(o, "    add rsp, ");
-    ce::out_u64(o, 8 * pushed_words);
+    ce::out_u64(o, 8 * pushed_words + pad);
     ce::out_str(o, "\n");
-    t->pending_stack = t->pending_stack - 8 * pushed_words;
+    t->pending_stack = t->pending_stack - 8 * pushed_words - pad;
 }
 
 /* Emit one statement of a function body. VarDecl slots were pre-assigned in

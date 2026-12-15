@@ -10119,6 +10119,20 @@ void emit_x86_call(Out* o, XLocals* t, byte* name, Expr** args,
     
 
 
+
+
+
+
+    u64 stack_words = nargs - cap;
+    u64 pad = 0;
+    if ((t->pending_stack + 8 * stack_words) % 16 != 0) {
+        pad = 8;
+        out_str(o, "    sub rsp, 8\n");
+        t->pending_stack = t->pending_stack + 8;
+    }
+    
+
+
     i = nargs;
     while (i > cap) {
         i = i - 1;
@@ -10130,18 +10144,18 @@ void emit_x86_call(Out* o, XLocals* t, byte* name, Expr** args,
     }
     
 
-
-
-    u64 pushed_words = 2 * nargs - cap;
-    emit_aligned_call(o, t, name);
+    out_str(o, "    call ");
+    out_str(o, name);
+    out_str(o, "\n");
     
     out_str(o, "    mov rcx, [rbp - ");
     out_u64(o, t->save_rcx);
     out_str(o, "]\n");
+    u64 pushed_words = 2 * nargs - cap;
     out_str(o, "    add rsp, ");
-    out_u64(o, 8 * pushed_words);
+    out_u64(o, 8 * pushed_words + pad);
     out_str(o, "\n");
-    t->pending_stack = t->pending_stack - 8 * pushed_words;
+    t->pending_stack = t->pending_stack - 8 * pushed_words - pad;
 }
 
 
