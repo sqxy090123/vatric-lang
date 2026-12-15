@@ -650,6 +650,10 @@ future interactions.
     selfhost.vatr 修复前 197 个未对齐 call 点、修复后 0；已接入 `test_native_bootstrap.sh` 第 8 阶段作硬门。三内核校验和不变
     （sha256_bench=239、blake2b_bench=182、aes_bench=185）。注意 `examples/sha256.vatr` 退出码=191 是既有值，与 239 基准（那是
     `sha256_bench`）无关、非回归。VM 嵌套 sret（`outer(make(7))` VM=8≠45）是另一独立缺陷，另开提交。
+    **>6 参 + sret 耦合（同一 ABI 层第三点）**：对齐 pad 必须补在**栈实参之下**（被调者按 `[rbp+16+8k]==rsp_at_call+8k`
+    读栈实参，第一个栈实参须位于 call 时的 rsp），否则被调者把 pad 槽读成首个栈实参。`pushed_words=2*nargs-cap`，sret 时 cap=5
+    → 恒奇 → 必然补 pad，故 sret 的 >6 参调用旧代码整体错位 8（`sret6.vatr` 旧=16、新=18）。已改为压栈实参前补 pad，并把
+    `sret6`（8 参返回 24 字节结构体=18）并入 `test_params8.sh` 作原生断言（VM 另因 struct 返回缺陷不纳入）。改栈传参逻辑时须记住此耦合。
 
 [Todo — Future]
 - 原生 Windows 支持:当前原生后端强绑定 Linux(SysV ABI、ELF、Linux syscall,如 __vatr_print 的 write 系统调用)。
