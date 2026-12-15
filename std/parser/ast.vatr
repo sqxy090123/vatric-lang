@@ -1557,24 +1557,19 @@ void inline_program(mem::Arena* a, Program* p) {
         }
         i = i + 1;
     }
-    /* Void straight-line assignment functions (statement-spliced). Require >=2
-     * static call sites: a single site's body splice is not worth the code. */
+    /* Void straight-line assignment functions (statement-spliced, e.g. Blake2b
+     * g) are DISABLED. Same-machine A/B re-baseline (after the ABI fixes): g
+     * inlining gave Blake2b −16.9% (142→118ms) but grew its native code by
+     * +81.6% instructions (1659→3015) and +20.6% [rbp-] accesses -- code bloat
+     * that violates the no-bloat admission rule (and the earlier c172c35 revert
+     * threshold of +58.5% .s). Leaf inlining (rotr etc., the `t` table above)
+     * is kept: it has no such bloat. The void helpers below are left in place
+     * (unused) so re-enabling is a one-line change if the speed is ever wanted
+     * over code size. */
     t.vcap = p->nfuncs + 1;
     t.vnames = new_name_array(a, t.vcap);
     t.vfds = new_func_array(a, t.vcap);
     t.vcount = 0;
-    i = 0;
-    while (i < p->nfuncs) {
-        FuncDecl* fd = p->funcs[i];
-        if (inl_void_ok(p, fd) != 0) {
-            if (inl_count_calls_prog(p, fd->name) >= 2) {
-                t.vnames[t.vcount] = fd->name;
-                t.vfds[t.vcount] = fd;
-                t.vcount = t.vcount + 1;
-            }
-        }
-        i = i + 1;
-    }
     if (t.count == 0 && t.vcount == 0) { return; }
     i = 0;
     while (i < p->nfuncs) {

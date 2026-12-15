@@ -2160,22 +2160,17 @@ void inline_program(Arena* a, Program* p) {
     }
     
 
+
+
+
+
+
+
+
     t.vcap = p->nfuncs + 1;
     t.vnames = new_name_array(a, t.vcap);
     t.vfds = new_func_array(a, t.vcap);
     t.vcount = 0;
-    i = 0;
-    while (i < p->nfuncs) {
-        FuncDecl* fd = p->funcs[i];
-        if (inl_void_ok(p, fd) != 0) {
-            if (inl_count_calls_prog(p, fd->name) >= 2) {
-                t.vnames[t.vcount] = fd->name;
-                t.vfds[t.vcount] = fd;
-                t.vcount = t.vcount + 1;
-            }
-        }
-        i = i + 1;
-    }
     if (t.count == 0 && t.vcount == 0) { return; }
     i = 0;
     while (i < p->nfuncs) {

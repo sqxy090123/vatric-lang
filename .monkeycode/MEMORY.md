@@ -666,6 +666,12 @@ future interactions.
     三基准校验和不变（239/182/185）；`struct_byval`+`sret6` 并入 `test_params8.sh` 三后端断言；CTest 16/16；native_bootstrap 定点绿。
     范围钉死：不做 struct 数组/嵌套 struct 按值扩展。
 
+  - 【g 内联同机 A/B 重基线 → 回退（Batch 28.5）】ABI 修好后在同机（Release，中位 5 次）重测 g 内联（void 直通赋值体，Blake2b 的 `g`）。
+    A=仅 leaf(`rotr`)，B=leaf+g：Blake2b **142→118ms（−16.9%）**，但原生**指令数 1659→3015（+81.6%）**、`[rbp-]` 544→656（+20.6%）；
+    AES/SHA-256 无 `g` 函数，A/B 代码完全相同（差值≈测量噪声 ±5%）。按"收益≥5% **且无代码膨胀**"准入规则，+81.6% 膨胀触发回退
+    → **禁用 g 内联（`inline_program` 不再填充 void 表），保留 leaf 内联**（void helpers 留作一行恢复）。回退后 Blake2b 回到
+    142ms/1659 指令/11 call，三内核校验和 239/182/185 不变，CTest 16/16，native_bootstrap 定点绿。
+
 [Todo — Future]
 - 原生 Windows 支持:当前原生后端强绑定 Linux(SysV ABI、ELF、Linux syscall,如 __vatr_print 的 write 系统调用)。
   未来要支持 Windows,需实现 Windows x64 ABI(整数参数用 rcx/rdx/r8/r9,而非 rdi/rsi/rdx/rcx/r8/r9;还有
