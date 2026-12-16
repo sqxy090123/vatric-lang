@@ -1225,9 +1225,60 @@ void emit_x86_binop(ce::Out* o, ast::BinOp op) {
     }
 }
 
+/* Batch 28.5 direction-3 (peephole): a binary op whose rhs is an integer
+ * literal can fold the literal into the instruction instead of shuttling it
+ * through rcx via the operand stack (opsave/restore + `mov rcx, rax`). Only the
+ * ops that take an immediate are eligible; DIV/MOD always need a register and
+ * shifts take an imm8, so those fall back to the general path. */
+u8 x_intlit_fits32(i64 v) {
+    if (v < 0) {
+        if (v + 2147483647 < 0) { return 0; }
+        return 1;
+    }
+    if (v <= 2147483647) { return 1; }
+    return 0;
+}
+u8 x_binop_imm_ok(ast::BinOp op, i64 v) {
+    if (op == ast::BinOp::OP_ADD) { return x_intlit_fits32(v); }
+    if (op == ast::BinOp::OP_SUB) { return x_intlit_fits32(v); }
+    if (op == ast::BinOp::OP_MUL) { return x_intlit_fits32(v); }
+    if (op == ast::BinOp::OP_BITAND) { return x_intlit_fits32(v); }
+    if (op == ast::BinOp::OP_BITOR) { return x_intlit_fits32(v); }
+    if (op == ast::BinOp::OP_BITXOR) { return x_intlit_fits32(v); }
+    if (op == ast::BinOp::OP_SHL) { if (v >= 0 && v <= 63) { return 1; } return 0; }
+    if (op == ast::BinOp::OP_SHR) { if (v >= 0 && v <= 63) { return 1; } return 0; }
+    if (op == ast::BinOp::OP_EQ) { return x_intlit_fits32(v); }
+    if (op == ast::BinOp::OP_NE) { return x_intlit_fits32(v); }
+    if (op == ast::BinOp::OP_LT) { return x_intlit_fits32(v); }
+    if (op == ast::BinOp::OP_LE) { return x_intlit_fits32(v); }
+    if (op == ast::BinOp::OP_GT) { return x_intlit_fits32(v); }
+    if (op == ast::BinOp::OP_GE) { return x_intlit_fits32(v); }
+    return 0;   /* DIV / MOD need a register operand */
+}
+void emit_x86_binop_imm(ce::Out* o, ast::BinOp op, i64 v) {
+    if (op == ast::BinOp::OP_ADD) { ce::out_str(o, "    add rax, "); ce::out_i64(o, v); ce::out_str(o, "\n"); }
+    else if (op == ast::BinOp::OP_SUB) { ce::out_str(o, "    sub rax, "); ce::out_i64(o, v); ce::out_str(o, "\n"); }
+    else if (op == ast::BinOp::OP_MUL) { ce::out_str(o, "    imul rax, rax, "); ce::out_i64(o, v); ce::out_str(o, "\n"); }
+    else if (op == ast::BinOp::OP_BITAND) { ce::out_str(o, "    and rax, "); ce::out_i64(o, v); ce::out_str(o, "\n"); }
+    else if (op == ast::BinOp::OP_BITOR) { ce::out_str(o, "    or rax, "); ce::out_i64(o, v); ce::out_str(o, "\n"); }
+    else if (op == ast::BinOp::OP_BITXOR) { ce::out_str(o, "    xor rax, "); ce::out_i64(o, v); ce::out_str(o, "\n"); }
+    else if (op == ast::BinOp::OP_SHL) { ce::out_str(o, "    shl rax, "); ce::out_i64(o, v); ce::out_str(o, "\n"); }
+    else if (op == ast::BinOp::OP_SHR) { ce::out_str(o, "    sar rax, "); ce::out_i64(o, v); ce::out_str(o, "\n"); }
+    else {
+        ce::out_str(o, "    cmp rax, ");
+        ce::out_i64(o, v);
+        if (op == ast::BinOp::OP_EQ) { ce::out_str(o, "\n    sete al\n"); }
+        else if (op == ast::BinOp::OP_NE) { ce::out_str(o, "\n    setne al\n"); }
+        else if (op == ast::BinOp::OP_LT) { ce::out_str(o, "\n    setl al\n"); }
+        else if (op == ast::BinOp::OP_LE) { ce::out_str(o, "\n    setle al\n"); }
+        else if (op == ast::BinOp::OP_GT) { ce::out_str(o, "\n    setg al\n"); }
+        else { ce::out_str(o, "\n    setge al\n"); }
+        ce::out_str(o, "    movzx rax, al\n");
+    }
+}
 /* Mint a unique control-flow label id (.L0, .L1, ...) by bumping a counter on
- * the shared emit buffer. Vatric has no module-level mutable globals, so the
- * counter rides on ce::Out (which every emit function already threads). */
+ * the shared emit buffer. Vatric has no module-level mutable globals, so
+ * the counter rides on ce::Out (which every emit function already threads). */
 u64 x_next_label(ce::Out* o) {
     u64 v = o->label_n;
     o->label_n = o->label_n + 1;
@@ -1877,6 +1928,29 @@ void emit_x86_expr(ce::Out* o, XLocals* t, ast::Expr* e, u64 nparams) {
                             }
                         }
                         _ => {}
+                    }
+                }
+                /* Immediate-rhs fast path (dir-3): `lhs OP <int literal>` emits
+                 * the literal inline, skipping the opsave/restore + mov rcx,rax
+                 * shuttle. lhs still evaluates first (into rax); a literal has no
+                 * side effects, so order is preserved. */
+                if (handled == 0) {
+                    u8 imm = 0;
+                    i64 immv = 0;
+                    match (*rhs) {
+                        ast::Expr::IntLit(v) => {
+                            if (x_binop_imm_ok(op, v) != 0) { imm = 1; immv = v; }
+                        }
+                        _ => {}
+                    }
+                    if (imm != 0) {
+                        emit_x86_expr(o, t, lhs, nparams);
+                        emit_x86_binop_imm(o, op, immv);
+                        if ((x_expr_is_u32(t, lhs) != 0 || x_expr_is_u32(t, rhs) != 0)
+                            && x_u32_op_needs_mask(op) != 0) {
+                            ce::out_str(o, "    mov eax, eax\n");
+                        }
+                        handled = 1;
                     }
                 }
                 if (handled == 0) {

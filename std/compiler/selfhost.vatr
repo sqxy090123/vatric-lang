@@ -9731,6 +9731,57 @@ void emit_x86_binop(Out* o, BinOp op) {
 
 
 
+
+
+u8 x_intlit_fits32(i64 v) {
+    if (v < 0) {
+        if (v + 2147483647 < 0) { return 0; }
+        return 1;
+    }
+    if (v <= 2147483647) { return 1; }
+    return 0;
+}
+u8 x_binop_imm_ok(BinOp op, i64 v) {
+    if (op == BinOp::OP_ADD) { return x_intlit_fits32(v); }
+    if (op == BinOp::OP_SUB) { return x_intlit_fits32(v); }
+    if (op == BinOp::OP_MUL) { return x_intlit_fits32(v); }
+    if (op == BinOp::OP_BITAND) { return x_intlit_fits32(v); }
+    if (op == BinOp::OP_BITOR) { return x_intlit_fits32(v); }
+    if (op == BinOp::OP_BITXOR) { return x_intlit_fits32(v); }
+    if (op == BinOp::OP_SHL) { if (v >= 0 && v <= 63) { return 1; } return 0; }
+    if (op == BinOp::OP_SHR) { if (v >= 0 && v <= 63) { return 1; } return 0; }
+    if (op == BinOp::OP_EQ) { return x_intlit_fits32(v); }
+    if (op == BinOp::OP_NE) { return x_intlit_fits32(v); }
+    if (op == BinOp::OP_LT) { return x_intlit_fits32(v); }
+    if (op == BinOp::OP_LE) { return x_intlit_fits32(v); }
+    if (op == BinOp::OP_GT) { return x_intlit_fits32(v); }
+    if (op == BinOp::OP_GE) { return x_intlit_fits32(v); }
+    return 0;   
+}
+void emit_x86_binop_imm(Out* o, BinOp op, i64 v) {
+    if (op == BinOp::OP_ADD) { out_str(o, "    add rax, "); out_i64(o, v); out_str(o, "\n"); }
+    else if (op == BinOp::OP_SUB) { out_str(o, "    sub rax, "); out_i64(o, v); out_str(o, "\n"); }
+    else if (op == BinOp::OP_MUL) { out_str(o, "    imul rax, rax, "); out_i64(o, v); out_str(o, "\n"); }
+    else if (op == BinOp::OP_BITAND) { out_str(o, "    and rax, "); out_i64(o, v); out_str(o, "\n"); }
+    else if (op == BinOp::OP_BITOR) { out_str(o, "    or rax, "); out_i64(o, v); out_str(o, "\n"); }
+    else if (op == BinOp::OP_BITXOR) { out_str(o, "    xor rax, "); out_i64(o, v); out_str(o, "\n"); }
+    else if (op == BinOp::OP_SHL) { out_str(o, "    shl rax, "); out_i64(o, v); out_str(o, "\n"); }
+    else if (op == BinOp::OP_SHR) { out_str(o, "    sar rax, "); out_i64(o, v); out_str(o, "\n"); }
+    else {
+        out_str(o, "    cmp rax, ");
+        out_i64(o, v);
+        if (op == BinOp::OP_EQ) { out_str(o, "\n    sete al\n"); }
+        else if (op == BinOp::OP_NE) { out_str(o, "\n    setne al\n"); }
+        else if (op == BinOp::OP_LT) { out_str(o, "\n    setl al\n"); }
+        else if (op == BinOp::OP_LE) { out_str(o, "\n    setle al\n"); }
+        else if (op == BinOp::OP_GT) { out_str(o, "\n    setg al\n"); }
+        else { out_str(o, "\n    setge al\n"); }
+        out_str(o, "    movzx rax, al\n");
+    }
+}
+
+
+
 u64 x_next_label(Out* o) {
     u64 v = o->label_n;
     o->label_n = o->label_n + 1;
@@ -10380,6 +10431,29 @@ void emit_x86_expr(Out* o, XLocals* t, Expr* e, u64 nparams) {
                             }
                         }
                         _ => {}
+                    }
+                }
+                
+
+
+
+                if (handled == 0) {
+                    u8 imm = 0;
+                    i64 immv = 0;
+                    match (*rhs) {
+                        Expr::IntLit(v) => {
+                            if (x_binop_imm_ok(op, v) != 0) { imm = 1; immv = v; }
+                        }
+                        _ => {}
+                    }
+                    if (imm != 0) {
+                        emit_x86_expr(o, t, lhs, nparams);
+                        emit_x86_binop_imm(o, op, immv);
+                        if ((x_expr_is_u32(t, lhs) != 0 || x_expr_is_u32(t, rhs) != 0)
+                            && x_u32_op_needs_mask(op) != 0) {
+                            out_str(o, "    mov eax, eax\n");
+                        }
+                        handled = 1;
                     }
                 }
                 if (handled == 0) {
