@@ -310,9 +310,29 @@ i32 main() {
     /* 2c) Resolve qualified `A::B` references now that the enum table is known. */
     ast::resolve_paths(&a, prog);
 
+    /* 2c.1) Optimization level (equivalent of --opt-level=N). Default 0 (off).
+     * Read from VATR_OPT; opt>=3 turns on aggressive, bloat-tolerant inlining.
+     * Vatric has no u8->u64 widening, so map the leading digit char to the level
+     * with char comparisons (opt levels are single digit in practice). */
+    u64 opt = 0;
+    byte* opt_s = getenv("VATR_OPT");
+    if (opt_s != 0) {
+        u8 c0 = opt_s[0];
+        if (c0 == '1') { opt = 1; }
+        else if (c0 == '2') { opt = 2; }
+        else if (c0 == '3') { opt = 3; }
+        else if (c0 == '4') { opt = 4; }
+        else if (c0 == '5') { opt = 5; }
+        else if (c0 == '6') { opt = 6; }
+        else if (c0 == '7') { opt = 7; }
+        else if (c0 == '8') { opt = 8; }
+        else if (c0 == '9') { opt = 9; }
+    }
+
     /* 2d) Phase A2: inline small leaf functions (e.g. rotr). Runs before the
-     * fold so inlined constants such as `32 - 6` are simplified afterwards. */
-    ast::inline_program(&a, prog);
+     * fold so inlined constants such as `32 - 6` are simplified afterwards.
+     * opt>=3 additionally enables aggressive inlining (void straight-line, etc). */
+    ast::inline_program(&a, prog, opt);
 
     /* 2e) Phase A1: constant folding + dead code elimination. Done at the AST
      * level so the C, native x86 and VM backends all share the same pass. */
