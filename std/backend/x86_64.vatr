@@ -629,6 +629,9 @@ struct XLocals {
     byte** cand_names; /* frequency-tally scratch used by x_prom_analyze */
     u64* cand_counts;
     u64 cand_n;
+    byte* pin_name;   /* local pinned to r13 (B2), 0 = none */
+    u64 pin_active;
+    u64 pin_off;
 }
 
 u64 xloc_cap() { return 256; }   /* max locals per function (step 2 subset) */
@@ -683,6 +686,9 @@ void xloc_init(XLocals* t) {
     t->cand_names = malloc(x_prom_cand_cap() * 8);
     t->cand_counts = malloc(x_prom_cand_cap() * 8);
     t->cand_n = 0;
+    t->pin_name = 0;
+    t->pin_active = 0;
+    t->pin_off = 0;
     xtbl_init(&t->tb);
 }
 
@@ -1053,12 +1059,14 @@ void emit_x86_save_callee(ce::Out* o, XLocals* t) {
     if (n > 2) { n = 2; }
     if (n >= 1) { ce::out_str(o, "    mov [rbp - "); ce::out_u64(o, t->sret_tmp + 8);  ce::out_str(o, "], rbx\n"); }
     if (n >= 2) { ce::out_str(o, "    mov [rbp - "); ce::out_u64(o, t->sret_tmp + 16); ce::out_str(o, "], r12\n"); }
+    if (t->pin_active != 0) { ce::out_str(o, "    mov [rbp - "); ce::out_u64(o, t->sret_tmp + 24); ce::out_str(o, "], r13\n"); }
 }
 void emit_x86_restore_callee(ce::Out* o, XLocals* t) {
     u64 n = t->maxdepth;
     if (n > 2) { n = 2; }
     if (n >= 1) { ce::out_str(o, "    mov rbx, [rbp - "); ce::out_u64(o, t->sret_tmp + 8);  ce::out_str(o, "]\n"); }
     if (n >= 2) { ce::out_str(o, "    mov r12, [rbp - "); ce::out_u64(o, t->sret_tmp + 16); ce::out_str(o, "]\n"); }
+    if (t->pin_active != 0) { ce::out_str(o, "    mov r13, [rbp - "); ce::out_u64(o, t->sret_tmp + 24); ce::out_str(o, "]\n"); }
 }
 
 /* Operand-stack depth analysis (pre-pass). Computes an UPPER BOUND on how many
@@ -1754,6 +1762,13 @@ u8 x_rhs_mem_kind(XLocals* t, ast::Expr* rhs, u64* which, u64* off, byte** rname
                 if (x_is_struct(&t->tb, vt) != 0) { return 0; }
                 if (vt[0] == '[') { return 0; }
                 if (x_prom_lookup(t, idx) != 0) { return 0; }
+                /* B2: a var pinned to r13 lives in the register, not its slot;
+                 * fusing it to [rbp-off] would read a stale slot. Do not fuse. */
+                if (t->pin_active != 0) {
+                    if (t->pin_name != 0) {
+                        if (lx::streq(name, t->pin_name) != 0) { return 0; }
+                    }
+                }
                 *which = 0;
                 *off = t->offsets[idx];
                 return 1;
@@ -1798,6 +1813,96 @@ void emit_x86_binop_mem(ce::Out* o, ast::BinOp op, u64 which, u64 off, byte* nam
         else { ce::out_str(o, "\n    setge al\n"); }
         ce::out_str(o, "    movzx rax, al\n");
     }
+}
+
+/* Batch 30 B2 (relaxed): pin one scalar local to r13. A var is EXCLUDED only if
+ * it is touched inside a CALL-FREE loop (there the existing caller-saved loop
+ * promotion may move it to r10..rdi -- pinning it too would double-handle it).
+ * Vars in call-containing loops are NOT promoted, so they are ELIGIBLE: r13 is
+ * callee-saved and survives the loop's calls. Excludes params, aggregates, and
+ * address-taken vars. Score = eligible accesses (non-loop + call-loop). */
+void x_ps_expr(ast::Expr* e, byte* name, u8 incf, u64* elig, u8* cf, u8* ad) {
+    if (e == 0) { return; }
+    match (*e) {
+        ast::Expr::Var(nm) => { if (lx::streq(nm, name) != 0) { if (incf != 0) { *cf = 1; } else { *elig = *elig + 1; } } }
+        ast::Expr::AddrOf(x) => {
+            match (*x) { ast::Expr::Var(nm) => { if (lx::streq(nm, name) != 0) { *ad = 1; } } _ => { } }
+            x_ps_expr(x, name, incf, elig, cf, ad);
+        }
+        ast::Expr::Binary(l, o, r) => { x_ps_expr(l, name, incf, elig, cf, ad); x_ps_expr(r, name, incf, elig, cf, ad); }
+        ast::Expr::Index(b, i) => { x_ps_expr(b, name, incf, elig, cf, ad); x_ps_expr(i, name, incf, elig, cf, ad); }
+        ast::Expr::Member(b, f, d) => { x_ps_expr(b, name, incf, elig, cf, ad); }
+        ast::Expr::Deref(x) => { x_ps_expr(x, name, incf, elig, cf, ad); }
+        ast::Expr::Neg(x) => { x_ps_expr(x, name, incf, elig, cf, ad); }
+        ast::Expr::BitNot(x) => { x_ps_expr(x, name, incf, elig, cf, ad); }
+        ast::Expr::LogNot(x) => { x_ps_expr(x, name, incf, elig, cf, ad); }
+        ast::Expr::EnumAsInt(x) => { x_ps_expr(x, name, incf, elig, cf, ad); }
+        ast::Expr::AsCast(x, ty) => { x_ps_expr(x, name, incf, elig, cf, ad); }
+        ast::Expr::Call(nm, args, n) => { u64 i = 0; while (i < n) { x_ps_expr(args[i], name, incf, elig, cf, ad); i = i + 1; } }
+        ast::Expr::EnumConstruct(en, vn, args, n) => { u64 i = 0; while (i < n) { x_ps_expr(args[i], name, incf, elig, cf, ad); i = i + 1; } }
+        ast::Expr::Path(segs, ns, args, n) => { u64 i = 0; while (i < n) { x_ps_expr(args[i], name, incf, elig, cf, ad); i = i + 1; } }
+        ast::Expr::ArrayLit(elems, n) => { u64 i = 0; while (i < n) { x_ps_expr(elems[i], name, incf, elig, cf, ad); i = i + 1; } }
+        _ => { }
+    }
+}
+u8 x_loop_callfree(ast::Expr* cond, ast::Stmt** body, u64 n) {
+    if (x_prom_expr_bad(cond) != 0) { return 0; }
+    u64 i = 0;
+    while (i < n) { if (x_prom_stmt_bad(body[i]) != 0) { return 0; } i = i + 1; }
+    return 1;
+}
+void x_ps_stmt(ast::Stmt* s, byte* name, u8 incf, u64* elig, u8* cf, u8* ad) {
+    if (s == 0) { return; }
+    match (*s) {
+        ast::Stmt::VarDecl(nm, ty, init) => { x_ps_expr(init, name, incf, elig, cf, ad); }
+        ast::Stmt::AssignStmt(nm, v) => { if (lx::streq(nm, name) != 0) { if (incf != 0) { *cf = 1; } else { *elig = *elig + 1; } } x_ps_expr(v, name, incf, elig, cf, ad); }
+        ast::Stmt::ReturnStmt(v) => { x_ps_expr(v, name, incf, elig, cf, ad); }
+        ast::Stmt::ExprStmt(e) => { x_ps_expr(e, name, incf, elig, cf, ad); }
+        ast::Stmt::IndexStore(b, i, v) => { x_ps_expr(b, name, incf, elig, cf, ad); x_ps_expr(i, name, incf, elig, cf, ad); x_ps_expr(v, name, incf, elig, cf, ad); }
+        ast::Stmt::MemberAssign(b, f, d, v) => { x_ps_expr(b, name, incf, elig, cf, ad); x_ps_expr(v, name, incf, elig, cf, ad); }
+        ast::Stmt::DerefAssign(t, v) => { x_ps_expr(t, name, incf, elig, cf, ad); x_ps_expr(v, name, incf, elig, cf, ad); }
+        ast::Stmt::IfStmt(c, tb, nt, eb, ne) => { x_ps_expr(c, name, incf, elig, cf, ad); u64 i = 0; while (i < nt) { x_ps_stmt(tb[i], name, incf, elig, cf, ad); i = i + 1; } i = 0; while (i < ne) { x_ps_stmt(eb[i], name, incf, elig, cf, ad); i = i + 1; } }
+        ast::Stmt::WhileStmt(c, b, n) => {
+            u8 ni = incf;
+            if (x_loop_callfree(c, b, n) != 0) { ni = 1; }
+            x_ps_expr(c, name, ni, elig, cf, ad);
+            u64 i = 0;
+            while (i < n) { x_ps_stmt(b[i], name, ni, elig, cf, ad); i = i + 1; }
+        }
+        ast::Stmt::ForContinue(st) => { x_ps_stmt(st, name, incf, elig, cf, ad); }
+        ast::Stmt::BlockStmt(b, n) => { u64 i = 0; while (i < n) { x_ps_stmt(b[i], name, incf, elig, cf, ad); i = i + 1; } }
+        ast::Stmt::MatchStmt(e, arms, na) => { x_ps_expr(e, name, incf, elig, cf, ad); u64 i = 0; while (i < na) { ast::MatchArm* ar = arms[i]; u64 k = 0; while (k < ar->nbody) { x_ps_stmt(ar->body[k], name, incf, elig, cf, ad); k = k + 1; } i = i + 1; } }
+        _ => { }
+    }
+}
+/* Pin match is by RESOLVED SLOT OFFSET, not name: a match-payload binding or an
+ * inner local that shadows the pinned name resolves to a DIFFERENT slot, so it
+ * must not be routed to r13 (its real store goes to its own slot). Comparing the
+ * offset the slot path already computed keeps pin routing exactly consistent
+ * with slot addressing under any shadowing. */
+u8 x_pin_hit(XLocals* t, u64 off) {
+    if (t->pin_active == 0) { return 0; }
+    if (off == t->pin_off) { return 1; }
+    return 0;
+}
+void x_pin_pick(XLocals* t, ast::Stmt** body, u64 n) {
+    t->pin_active = 0; t->pin_name = 0; t->pin_off = 0;
+    u64 best = 0; byte* bestn = 0; u64 bestoff = 0;
+    u64 i = t->nparams;
+    while (i < t->count) {
+        byte* nm = t->names[i];
+        byte* ty = t->types[i];
+        if (x_prom_scalar(t, ty) != 0) {
+            u64 elig = 0; u8 cf = 0; u8 ad = 0;
+            u64 j = 0;
+            while (j < n) { x_ps_stmt(body[j], nm, 0, &elig, &cf, &ad); j = j + 1; }
+            if (cf == 0 && ad == 0 && elig >= 2 && elig > best) {
+                best = elig; bestn = nm; bestoff = t->offsets[i];
+            }
+        }
+        i = i + 1;
+    }
+    if (bestn != 0) { t->pin_name = bestn; t->pin_off = bestoff; t->pin_active = 1; }
 }
 
 void emit_x86_expr(ce::Out* o, XLocals* t, ast::Expr* e, u64 nparams) {
@@ -1858,7 +1963,9 @@ void emit_x86_expr(ce::Out* o, XLocals* t, ast::Expr* e, u64 nparams) {
                         if (vt[0] == '[') { is_agg = 1; }  /* array: value = address */
                         u64 idx = xloc_idx(t, name);
                         u64 pr = x_prom_lookup(t, idx);
-                        if (pr != 0) {
+                        if (x_pin_hit(t, off) != 0) {
+                            ce::out_str(o, "    mov rax, r13\n");
+                        } else if (pr != 0) {
                             ce::out_str(o, "    mov rax, ");
                             ce::out_str(o, x_prom_regname(pr - 1));
                             ce::out_str(o, "\n");
@@ -2340,9 +2447,13 @@ void emit_x86_stmt(ce::Out* o, XLocals* t, ast::Stmt* s, u64 nparams) {
                     emit_x86_store_value(o, t, init, nparams, ty, 0);
                 } else {
                     emit_x86_expr(o, t, init, nparams);
-                    ce::out_str(o, "    mov [rbp - ");
-                    ce::out_u64(o, off);
-                    ce::out_str(o, "], rax\n");
+                    if (x_pin_hit(t, off) != 0) {
+                        ce::out_str(o, "    mov r13, rax\n");
+                    } else {
+                        ce::out_str(o, "    mov [rbp - ");
+                        ce::out_u64(o, off);
+                        ce::out_str(o, "], rax\n");
+                    }
                 }
                 }
             } else {
@@ -2359,6 +2470,7 @@ void emit_x86_stmt(ce::Out* o, XLocals* t, ast::Stmt* s, u64 nparams) {
                     ce::out_str(o, "], 0\n");
                     k = k + 8;
                 }
+                if (x_pin_hit(t, off) != 0) { ce::out_str(o, "    xor r13, r13\n"); }
             }
         }
         ast::Stmt::AssignStmt(name, value) => {
@@ -2394,7 +2506,9 @@ void emit_x86_stmt(ce::Out* o, XLocals* t, ast::Stmt* s, u64 nparams) {
             } else {
                 emit_x86_expr(o, t, value, nparams);
                 u64 pr = x_prom_lookup(t, xloc_idx(t, name));
-                if (pr != 0) {
+                if (x_pin_hit(t, off) != 0) {
+                    ce::out_str(o, "    mov r13, rax\n");
+                } else if (pr != 0) {
                     ce::out_str(o, "    mov ");
                     ce::out_str(o, x_prom_regname(pr - 1));
                     ce::out_str(o, ", rax\n");
@@ -2939,6 +3053,7 @@ void emit_x86_func(ce::Out* o, ast::FuncDecl* fd, ast::Program* prog) {
     /* Save the callee-saved operand-stack registers (rbx,r12..r15) into their
      * fixed frame slots, so a callee that clobbers them restores the caller's
      * pending operands. Restored at every epilogue (see restore_callee). */
+    x_pin_pick(&locals, fd->body, fd->nbody);
     emit_x86_save_callee(o, &locals);
 
     /* Store each incoming register argument into its parameter slot so the
