@@ -1734,6 +1734,84 @@ u8 x_expr_eq(ast::Expr* a, ast::Expr* b) {
     }
 }
 
+/* ---- Batch 29 A1: memory-operand fusion ----
+ * `lhs OP rhs` where rhs is a scalar local/global VARIABLE (living in a frame
+ * slot / .data, NOT in a register via promotion/pin) emits a single
+ * `op rax, [rbp-X]` / `op rax, [rip+G]` instead of `mov rcx,[..]; op rax,rcx`.
+ * Only add/sub/and/or/xor and the comparisons fuse (shifts need cl/imm, mul and
+ * div stay as-is). lhs is still evaluated first into rax. */
+u8 x_binop_mem_ok(ast::BinOp op) {
+    if (op == ast::BinOp::OP_ADD) { return 1; }
+    if (op == ast::BinOp::OP_SUB) { return 1; }
+    if (op == ast::BinOp::OP_BITAND) { return 1; }
+    if (op == ast::BinOp::OP_BITOR) { return 1; }
+    if (op == ast::BinOp::OP_BITXOR) { return 1; }
+    if (op == ast::BinOp::OP_EQ) { return 1; }
+    if (op == ast::BinOp::OP_NE) { return 1; }
+    if (op == ast::BinOp::OP_LT) { return 1; }
+    if (op == ast::BinOp::OP_LE) { return 1; }
+    if (op == ast::BinOp::OP_GT) { return 1; }
+    if (op == ast::BinOp::OP_GE) { return 1; }
+    return 0;
+}
+/* If `rhs` is a fusable scalar variable, set which (0=local slot, 1=global),
+ * off (rbp magnitude), rname (the global/local name), and return 1. */
+u8 x_rhs_mem_kind(XLocals* t, ast::Expr* rhs, u64* which, u64* off, byte** rname) {
+    match (*rhs) {
+        ast::Expr::Var(name) => {
+            *rname = name;
+            u64 idx = xloc_idx(t, name);
+            if (idx != t->count) {
+                byte* vt = xloc_type(t, name);
+                if (x_is_struct(&t->tb, vt) != 0) { return 0; }
+                if (vt[0] == '[') { return 0; }
+                if (x_prom_lookup(t, idx) != 0) { return 0; }
+                *which = 0;
+                *off = t->offsets[idx];
+                return 1;
+            }
+            if (x_is_global(&t->tb, name) != 0) {
+                byte* gt = x_global_type(&t->tb, name);
+                if (x_is_struct(&t->tb, gt) != 0) { return 0; }
+                if (gt[0] == '[') { return 0; }
+                *which = 1;
+                return 1;
+            }
+            return 0;
+        }
+        _ => { return 0; }
+    }
+}
+void x_emit_mem(ce::Out* o, u64 which, u64 off, byte* name) {
+    if (which == 0) {
+        ce::out_str(o, "[rbp - ");
+        ce::out_u64(o, off);
+        ce::out_str(o, "]");
+    } else {
+        ce::out_str(o, "[rip + ");
+        ce::out_str(o, name);
+        ce::out_str(o, "]");
+    }
+}
+void emit_x86_binop_mem(ce::Out* o, ast::BinOp op, u64 which, u64 off, byte* name) {
+    if (op == ast::BinOp::OP_ADD) { ce::out_str(o, "    add rax, "); x_emit_mem(o, which, off, name); ce::out_str(o, "\n"); }
+    else if (op == ast::BinOp::OP_SUB) { ce::out_str(o, "    sub rax, "); x_emit_mem(o, which, off, name); ce::out_str(o, "\n"); }
+    else if (op == ast::BinOp::OP_BITAND) { ce::out_str(o, "    and rax, "); x_emit_mem(o, which, off, name); ce::out_str(o, "\n"); }
+    else if (op == ast::BinOp::OP_BITOR) { ce::out_str(o, "    or rax, "); x_emit_mem(o, which, off, name); ce::out_str(o, "\n"); }
+    else if (op == ast::BinOp::OP_BITXOR) { ce::out_str(o, "    xor rax, "); x_emit_mem(o, which, off, name); ce::out_str(o, "\n"); }
+    else {
+        ce::out_str(o, "    cmp rax, ");
+        x_emit_mem(o, which, off, name);
+        if (op == ast::BinOp::OP_EQ) { ce::out_str(o, "\n    sete al\n"); }
+        else if (op == ast::BinOp::OP_NE) { ce::out_str(o, "\n    setne al\n"); }
+        else if (op == ast::BinOp::OP_LT) { ce::out_str(o, "\n    setl al\n"); }
+        else if (op == ast::BinOp::OP_LE) { ce::out_str(o, "\n    setle al\n"); }
+        else if (op == ast::BinOp::OP_GT) { ce::out_str(o, "\n    setg al\n"); }
+        else { ce::out_str(o, "\n    setge al\n"); }
+        ce::out_str(o, "    movzx rax, al\n");
+    }
+}
+
 void emit_x86_expr(ce::Out* o, XLocals* t, ast::Expr* e, u64 nparams) {
     /* Null-expression guard: statements like `return;` (no value) and some
      * statement forms carry a null Expr*. The C backend guards `if (e == 0)`
@@ -1946,6 +2024,22 @@ void emit_x86_expr(ce::Out* o, XLocals* t, ast::Expr* e, u64 nparams) {
                     if (imm != 0) {
                         emit_x86_expr(o, t, lhs, nparams);
                         emit_x86_binop_imm(o, op, immv);
+                        if ((x_expr_is_u32(t, lhs) != 0 || x_expr_is_u32(t, rhs) != 0)
+                            && x_u32_op_needs_mask(op) != 0) {
+                            ce::out_str(o, "    mov eax, eax\n");
+                        }
+                        handled = 1;
+                    }
+                }
+                /* Batch 29 A1: memory-rhs fast path: `lhs OP var` where var is a
+                 * scalar local slot / global -> single `op rax, [mem]`. */
+                if (handled == 0 && x_binop_mem_ok(op) != 0) {
+                    u64 mw = 0;
+                    u64 mo = 0;
+                    byte* mn = 0;
+                    if (x_rhs_mem_kind(t, rhs, &mw, &mo, &mn) != 0) {
+                        emit_x86_expr(o, t, lhs, nparams);
+                        emit_x86_binop_mem(o, op, mw, mo, mn);
                         if ((x_expr_is_u32(t, lhs) != 0 || x_expr_is_u32(t, rhs) != 0)
                             && x_u32_op_needs_mask(op) != 0) {
                             ce::out_str(o, "    mov eax, eax\n");

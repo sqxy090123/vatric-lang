@@ -10891,6 +10891,84 @@ u8 x_expr_eq(Expr* a, Expr* b) {
     }
 }
 
+
+
+
+
+
+
+u8 x_binop_mem_ok(BinOp op) {
+    if (op == BinOp::OP_ADD) { return 1; }
+    if (op == BinOp::OP_SUB) { return 1; }
+    if (op == BinOp::OP_BITAND) { return 1; }
+    if (op == BinOp::OP_BITOR) { return 1; }
+    if (op == BinOp::OP_BITXOR) { return 1; }
+    if (op == BinOp::OP_EQ) { return 1; }
+    if (op == BinOp::OP_NE) { return 1; }
+    if (op == BinOp::OP_LT) { return 1; }
+    if (op == BinOp::OP_LE) { return 1; }
+    if (op == BinOp::OP_GT) { return 1; }
+    if (op == BinOp::OP_GE) { return 1; }
+    return 0;
+}
+
+
+u8 x_rhs_mem_kind(XLocals* t, Expr* rhs, u64* which, u64* off, byte** rname) {
+    match (*rhs) {
+        Expr::Var(name) => {
+            *rname = name;
+            u64 idx = xloc_idx(t, name);
+            if (idx != t->count) {
+                byte* vt = xloc_type(t, name);
+                if (x_is_struct(&t->tb, vt) != 0) { return 0; }
+                if (vt[0] == '[') { return 0; }
+                if (x_prom_lookup(t, idx) != 0) { return 0; }
+                *which = 0;
+                *off = t->offsets[idx];
+                return 1;
+            }
+            if (x_is_global(&t->tb, name) != 0) {
+                byte* gt = x_global_type(&t->tb, name);
+                if (x_is_struct(&t->tb, gt) != 0) { return 0; }
+                if (gt[0] == '[') { return 0; }
+                *which = 1;
+                return 1;
+            }
+            return 0;
+        }
+        _ => { return 0; }
+    }
+}
+void x_emit_mem(Out* o, u64 which, u64 off, byte* name) {
+    if (which == 0) {
+        out_str(o, "[rbp - ");
+        out_u64(o, off);
+        out_str(o, "]");
+    } else {
+        out_str(o, "[rip + ");
+        out_str(o, name);
+        out_str(o, "]");
+    }
+}
+void emit_x86_binop_mem(Out* o, BinOp op, u64 which, u64 off, byte* name) {
+    if (op == BinOp::OP_ADD) { out_str(o, "    add rax, "); x_emit_mem(o, which, off, name); out_str(o, "\n"); }
+    else if (op == BinOp::OP_SUB) { out_str(o, "    sub rax, "); x_emit_mem(o, which, off, name); out_str(o, "\n"); }
+    else if (op == BinOp::OP_BITAND) { out_str(o, "    and rax, "); x_emit_mem(o, which, off, name); out_str(o, "\n"); }
+    else if (op == BinOp::OP_BITOR) { out_str(o, "    or rax, "); x_emit_mem(o, which, off, name); out_str(o, "\n"); }
+    else if (op == BinOp::OP_BITXOR) { out_str(o, "    xor rax, "); x_emit_mem(o, which, off, name); out_str(o, "\n"); }
+    else {
+        out_str(o, "    cmp rax, ");
+        x_emit_mem(o, which, off, name);
+        if (op == BinOp::OP_EQ) { out_str(o, "\n    sete al\n"); }
+        else if (op == BinOp::OP_NE) { out_str(o, "\n    setne al\n"); }
+        else if (op == BinOp::OP_LT) { out_str(o, "\n    setl al\n"); }
+        else if (op == BinOp::OP_LE) { out_str(o, "\n    setle al\n"); }
+        else if (op == BinOp::OP_GT) { out_str(o, "\n    setg al\n"); }
+        else { out_str(o, "\n    setge al\n"); }
+        out_str(o, "    movzx rax, al\n");
+    }
+}
+
 void emit_x86_expr(Out* o, XLocals* t, Expr* e, u64 nparams) {
     
 
@@ -11103,6 +11181,22 @@ void emit_x86_expr(Out* o, XLocals* t, Expr* e, u64 nparams) {
                     if (imm != 0) {
                         emit_x86_expr(o, t, lhs, nparams);
                         emit_x86_binop_imm(o, op, immv);
+                        if ((x_expr_is_u32(t, lhs) != 0 || x_expr_is_u32(t, rhs) != 0)
+                            && x_u32_op_needs_mask(op) != 0) {
+                            out_str(o, "    mov eax, eax\n");
+                        }
+                        handled = 1;
+                    }
+                }
+                
+
+                if (handled == 0 && x_binop_mem_ok(op) != 0) {
+                    u64 mw = 0;
+                    u64 mo = 0;
+                    byte* mn = 0;
+                    if (x_rhs_mem_kind(t, rhs, &mw, &mo, &mn) != 0) {
+                        emit_x86_expr(o, t, lhs, nparams);
+                        emit_x86_binop_mem(o, op, mw, mo, mn);
                         if ((x_expr_is_u32(t, lhs) != 0 || x_expr_is_u32(t, rhs) != 0)
                             && x_u32_op_needs_mask(op) != 0) {
                             out_str(o, "    mov eax, eax\n");
