@@ -334,6 +334,10 @@ i32 main() {
      * opt>=3 additionally enables aggressive inlining (void straight-line, etc). */
     ast::inline_program(&a, prog, opt);
 
+    /* 2d.1) opt>=3: hoist small BRANCH-leaf functions (e.g. AES xtime) into the
+     * call site as statement prelude + result temp. */
+    if (opt >= 3) { ast::branch_leaf_inline_program(&a, prog); }
+
     /* 2e) Phase A1: constant folding + dead code elimination. Done at the AST
      * level so the C, native x86 and VM backends all share the same pass. */
     ast::optimize_program(&a, prog);

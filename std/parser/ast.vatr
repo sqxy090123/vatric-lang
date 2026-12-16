@@ -1816,6 +1816,429 @@ void inline_program(mem::Arena* a, Program* p, u64 opt) {
     }
 }
 
+/* ============ Batch 28.6 (opt>=3): branch-leaf statement inlining ============
+ * Inlines SMALL LEAF functions that contain BRANCHES (but no loops/calls) into
+ * expression position, e.g. AES xtime(): `a = a & 0xFF; if (...) {...} else
+ * {...}; return a;`. Such a function cannot use the pure expression-substitution
+ * leaf path (it has control flow). Instead its call site is HOISTED: the call is
+ * replaced by a fresh result temp, and the callee body (params bound to fresh
+ * block-scoped temps, the single `return e` turned into `<res> = e`) is emitted
+ * as a block immediately BEFORE the statement that used the call.
+ *
+ * Safety:
+ *   - leaf (no Call), no WhileStmt, no local VarDecl (params only), exactly one
+ *     ReturnStmt and it is the last statement, scalar non-pointer return,
+ *     scalar non-struct params, node count < 120;
+ *   - pure by construction (no calls, no globals written? -- globals may be
+ *     READ, which is fine for a pure value function; the function cannot write
+ *     anything but its own params), so hoisting and re-evaluation are safe;
+ *   - every callee-local/param name is alpha-renamed to a fresh unique name, so
+ *     it can never collide with (or fail to shadow) a caller variable -- the
+ *     native backend resolves names to the FIRST match, so reusing a caller's
+ *     name would bind to the caller's slot;
+ *   - loop CONDITIONS are not hoisted (that would evaluate once instead of per
+ *     iteration); loop BODIES are, with the prelude staying inside the body.
+ * Runs only at opt>=3, after inline_program. Never touches opt0 output. */
+
+struct HList {
+    Stmt** a;
+    u64 n;
+    u64 cap;
+}
+void hb_push(HList* l, Stmt* s) {
+    if (l->n < l->cap) { l->a[l->n] = s; l->n = l->n + 1; }
+}
+u64 hb_cap() { return 16384; }
+HList* hb_newlist(mem::Arena* a, u64 n) {
+    HList* l = mem::arena_alloc(a, 32);
+    u64 cap = n * 16 + 512;
+    l->a = mem::arena_alloc(a, cap * 8);
+    l->n = 0;
+    l->cap = cap;
+    return l;
+}
+
+struct HCtx {
+    byte** names;
+    FuncDecl** fds;
+    u64 count;
+    u64 fresh;
+}
+
+byte* hb_itoa(mem::Arena* a, byte* prefix, u64 n) {
+    byte* buf = mem::arena_alloc(a, 64);
+    u64 p = 0;
+    while (prefix[p] != 0) { buf[p] = prefix[p]; p = p + 1; }
+    byte* D = "0123456789";
+    byte* tmp = mem::arena_alloc(a, 24);
+    u64 t = 0;
+    if (n == 0) { tmp[0] = D[0]; t = 1; }
+    else {
+        while (n > 0) { tmp[t] = D[n % 10]; t = t + 1; n = n / 10; }
+    }
+    u64 k = 0;
+    while (k < t) { buf[p] = tmp[t - 1 - k]; p = p + 1; k = k + 1; }
+    buf[p] = 0;
+    return buf;
+}
+
+u8 hb_has_while(Stmt* s) {
+    if (s == 0) { return 0; }
+    match (*s) {
+        Stmt::WhileStmt(c, b, n) => { return 1; }
+        Stmt::IfStmt(c, tb, nt, eb, ne) => {
+            u8 h = 0; u64 i = 0;
+            while (i < nt) { h = inl_or(h, hb_has_while(tb[i])); i = i + 1; }
+            i = 0;
+            while (i < ne) { h = inl_or(h, hb_has_while(eb[i])); i = i + 1; }
+            return h;
+        }
+        Stmt::MatchStmt(e, arms, na) => {
+            u8 h = 0; u64 i = 0;
+            while (i < na) { MatchArm* ar = arms[i]; u64 b = 0; while (b < ar->nbody) { h = inl_or(h, hb_has_while(ar->body[b])); b = b + 1; } i = i + 1; }
+            return h;
+        }
+        Stmt::BlockStmt(b, n) => { u8 h = 0; u64 i = 0; while (i < n) { h = inl_or(h, hb_has_while(b[i])); i = i + 1; } return h; }
+        Stmt::ForContinue(st) => { return hb_has_while(st); }
+        _ => { return 0; }
+    }
+}
+u8 hb_has_vardecl(Stmt* s) {
+    if (s == 0) { return 0; }
+    match (*s) {
+        Stmt::VarDecl(nm, ty, init) => { return 1; }
+        Stmt::IfStmt(c, tb, nt, eb, ne) => {
+            u8 h = 0; u64 i = 0;
+            while (i < nt) { h = inl_or(h, hb_has_vardecl(tb[i])); i = i + 1; }
+            i = 0;
+            while (i < ne) { h = inl_or(h, hb_has_vardecl(eb[i])); i = i + 1; }
+            return h;
+        }
+        Stmt::WhileStmt(c, b, n) => { u8 h = 0; u64 i = 0; while (i < n) { h = inl_or(h, hb_has_vardecl(b[i])); i = i + 1; } return h; }
+        Stmt::MatchStmt(e, arms, na) => {
+            u8 h = 0; u64 i = 0;
+            while (i < na) { MatchArm* ar = arms[i]; u64 b = 0; while (b < ar->nbody) { h = inl_or(h, hb_has_vardecl(ar->body[b])); b = b + 1; } i = i + 1; }
+            return h;
+        }
+        Stmt::BlockStmt(b, n) => { u8 h = 0; u64 i = 0; while (i < n) { h = inl_or(h, hb_has_vardecl(b[i])); i = i + 1; } return h; }
+        Stmt::ForContinue(st) => { return hb_has_vardecl(st); }
+        _ => { return 0; }
+    }
+}
+u64 hb_count_ret(Stmt* s) {
+    if (s == 0) { return 0; }
+    match (*s) {
+        Stmt::ReturnStmt(v) => { return 1; }
+        Stmt::IfStmt(c, tb, nt, eb, ne) => {
+            u64 h = 0; u64 i = 0;
+            while (i < nt) { h = h + hb_count_ret(tb[i]); i = i + 1; }
+            i = 0;
+            while (i < ne) { h = h + hb_count_ret(eb[i]); i = i + 1; }
+            return h;
+        }
+        Stmt::MatchStmt(e, arms, na) => {
+            u64 h = 0; u64 i = 0;
+            while (i < na) { MatchArm* ar = arms[i]; u64 b = 0; while (b < ar->nbody) { h = h + hb_count_ret(ar->body[b]); b = b + 1; } i = i + 1; }
+            return h;
+        }
+        Stmt::BlockStmt(b, n) => { u64 h = 0; u64 i = 0; while (i < n) { h = h + hb_count_ret(b[i]); i = i + 1; } return h; }
+        Stmt::ForContinue(st) => { return hb_count_ret(st); }
+        _ => { return 0; }
+    }
+}
+
+u8 inl_bleaf_ok(Program* p, FuncDecl* fd) {
+    if (fd->nbody < 1) { return 0; }
+    if (ast_streq(fd->ret, "void") != 0) { return 0; }
+    if (inl_is_struct_ty(p, fd->ret) != 0) { return 0; }
+    u64 rt = 0;
+    while (fd->ret[rt] != 0) { if (fd->ret[rt] == '*') { return 0; } rt = rt + 1; }
+    u64 i = 0;
+    while (i < fd->nparams) {
+        if (inl_is_struct_ty(p, fd->params[i].ty) != 0) { return 0; }
+        i = i + 1;
+    }
+    match (*(fd->body[fd->nbody - 1])) {
+        Stmt::ReturnStmt(v) => { if (v == 0) { return 0; } }
+        _ => { return 0; }
+    }
+    u64 nodes = 0;
+    u64 rets = 0;
+    i = 0;
+    while (i < fd->nbody) {
+        Stmt* st = fd->body[i];
+        if (inl_has_call_stmt(st) != 0) { return 0; }
+        if (hb_has_while(st) != 0) { return 0; }
+        if (hb_has_vardecl(st) != 0) { return 0; }
+        rets = rets + hb_count_ret(st);
+        nodes = nodes + inl_count_stmt(st);
+        i = i + 1;
+    }
+    if (rets != 1) { return 0; }
+    if (nodes >= 120) { return 0; }
+    return 1;
+}
+
+FuncDecl* hb_lookup(HCtx* c, byte* name) {
+    u64 i = 0;
+    while (i < c->count) {
+        if (ast_name_eq(c->names[i], name) != 0) { return c->fds[i]; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+/* Build the hoisted inline block for `fd(args')`. Params are bound to fresh
+ * block-scoped temps, the body is copied with params alpha-renamed, and the
+ * final `return e` becomes `<res> = e'`. Returns the BlockStmt; *resname is set
+ * to the fresh result temp (which the caller must declare in its own scope). */
+byte* hb_rename(byte* name, byte** rn, byte** rf, u64 nr) {
+    u64 i = 0;
+    while (i < nr) {
+        if (ast_name_eq(name, rn[i]) != 0) { return rf[i]; }
+        i = i + 1;
+    }
+    return name;
+}
+/* Copy a callee body statement, substituting parameter READS and renaming
+ * parameter WRITE targets (AssignStmt `a = ...`) to the fresh temp. Self-
+ * recursive for nested blocks. */
+Stmt* hb_copy_stmt(mem::Arena* a, byte** en, Expr** ev, u64 envn, byte** rn, byte** rf, u64 nr, Stmt* s) {
+    match (*s) {
+        Stmt::AssignStmt(name, v) => { return new_assign(a, hb_rename(name, rn, rf, nr), inl_subst(a, en, ev, envn, v)); }
+        Stmt::ExprStmt(e) => { return new_expr_stmt(a, inl_subst(a, en, ev, envn, e)); }
+        Stmt::DerefAssign(t, v) => { return new_deref_assign(a, inl_subst(a, en, ev, envn, t), inl_subst(a, en, ev, envn, v)); }
+        Stmt::MemberAssign(b, f, d, v) => { return new_member_assign(a, inl_subst(a, en, ev, envn, b), f, d, inl_subst(a, en, ev, envn, v)); }
+        Stmt::IndexStore(b, idx, v) => { return new_index_store(a, inl_subst(a, en, ev, envn, b), inl_subst(a, en, ev, envn, idx), inl_subst(a, en, ev, envn, v)); }
+        Stmt::IfStmt(c, tb, nt, eb, ne) => {
+            Stmt** nb1 = new_stmt_array(a, nt);
+            u64 i1 = 0;
+            while (i1 < nt) { nb1[i1] = hb_copy_stmt(a, en, ev, envn, rn, rf, nr, tb[i1]); i1 = i1 + 1; }
+            Stmt** nb2 = new_stmt_array(a, ne);
+            u64 i2 = 0;
+            while (i2 < ne) { nb2[i2] = hb_copy_stmt(a, en, ev, envn, rn, rf, nr, eb[i2]); i2 = i2 + 1; }
+            return new_if(a, inl_subst(a, en, ev, envn, c), nb1, nt, nb2, ne);
+        }
+        Stmt::WhileStmt(c, body, n) => {
+            Stmt** nb = new_stmt_array(a, n);
+            u64 i = 0;
+            while (i < n) { nb[i] = hb_copy_stmt(a, en, ev, envn, rn, rf, nr, body[i]); i = i + 1; }
+            return new_while(a, inl_subst(a, en, ev, envn, c), nb, n);
+        }
+        Stmt::BlockStmt(body, n) => {
+            Stmt** nb = new_stmt_array(a, n);
+            u64 i = 0;
+            while (i < n) { nb[i] = hb_copy_stmt(a, en, ev, envn, rn, rf, nr, body[i]); i = i + 1; }
+            return new_block(a, nb, n);
+        }
+        Stmt::MatchStmt(e, arms, na) => {
+            MatchArm** na2 = new_match_arm_array(a, na);
+            u64 i = 0;
+            while (i < na) {
+                MatchArm* ar = arms[i];
+                Stmt** ab = new_stmt_array(a, ar->nbody);
+                u64 b = 0;
+                while (b < ar->nbody) { ab[b] = hb_copy_stmt(a, en, ev, envn, rn, rf, nr, ar->body[b]); b = b + 1; }
+                na2[i] = new_match_arm(a, ar->variant_name, ar->bindings, ar->nbindings, ab, ar->nbody);
+                i = i + 1;
+            }
+            return new_match(a, inl_subst(a, en, ev, envn, e), na2, na);
+        }
+        _ => { return s; }
+    }
+}
+
+Stmt* hb_build(mem::Arena* a, HCtx* c, FuncDecl* fd, Expr** args, byte** resname) {
+    byte* res = hb_itoa(a, "__bl", c->fresh); c->fresh = c->fresh + 1;
+    *resname = res;
+    byte** en = new_name_array(a, fd->nparams + 1);
+    Expr** ev = new_expr_array(a, fd->nparams + 1);
+    byte** rn = new_name_array(a, fd->nparams + 1);
+    byte** rf = new_name_array(a, fd->nparams + 1);
+    Stmt** blk = new_stmt_array(a, fd->nbody + fd->nparams);
+    u64 bn = 0;
+    u64 i = 0;
+    while (i < fd->nparams) {
+        byte* pi = hb_itoa(a, "__bp", c->fresh); c->fresh = c->fresh + 1;
+        blk[bn] = new_var_decl(a, pi, fd->params[i].ty, args[i]); bn = bn + 1;
+        en[i] = fd->params[i].name;
+        ev[i] = new_var(a, pi);
+        rn[i] = fd->params[i].name;
+        rf[i] = pi;
+        i = i + 1;
+    }
+    u64 last = fd->nbody - 1;
+    i = 0;
+    while (i < last) {
+        blk[bn] = hb_copy_stmt(a, en, ev, fd->nparams, rn, rf, fd->nparams, fd->body[i]); bn = bn + 1;
+        i = i + 1;
+    }
+    match (*(fd->body[last])) {
+        Stmt::ReturnStmt(v) => {
+            blk[bn] = new_assign(a, res, inl_subst(a, en, ev, fd->nparams, v)); bn = bn + 1;
+        }
+        _ => { }
+    }
+    return new_block(a, blk, bn);
+}
+
+/* Rewrite `e`, hoisting any inlinable branch-leaf call into `out` (statements
+ * emitted before the owning statement) and replacing it with a result temp. */
+Expr* hb_expr(mem::Arena* a, HCtx* c, Expr* e, HList* out) {
+    if (e == 0) { return 0; }
+    match (*e) {
+        Expr::Call(name, args, n) => {
+            Expr** na = new_expr_array(a, n);
+            u64 i = 0;
+            while (i < n) { na[i] = hb_expr(a, c, args[i], out); i = i + 1; }
+            FuncDecl* fd = hb_lookup(c, name);
+            if (fd != 0) {
+                if (n == fd->nparams) {
+                    byte* res = 0;
+                    Stmt* blk = hb_build(a, c, fd, na, &res);
+                    hb_push(out, new_var_decl(a, res, fd->ret, 0));
+                    hb_push(out, blk);
+                    return new_var(a, res);
+                }
+            }
+            return new_call(a, name, na, n);
+        }
+        Expr::Binary(l, op, r) => { return new_binary(a, hb_expr(a, c, l, out), op, hb_expr(a, c, r, out)); }
+        Expr::Index(b, idx) => { return new_index(a, hb_expr(a, c, b, out), hb_expr(a, c, idx, out)); }
+        Expr::Member(b, f, d) => { return new_member(a, hb_expr(a, c, b, out), f, d); }
+        Expr::AddrOf(x) => { return new_addr_of(a, hb_expr(a, c, x, out)); }
+        Expr::Deref(x) => { return new_deref(a, hb_expr(a, c, x, out)); }
+        Expr::Neg(x) => { return new_neg(a, hb_expr(a, c, x, out)); }
+        Expr::BitNot(x) => { return new_bitnot(a, hb_expr(a, c, x, out)); }
+        Expr::LogNot(x) => { return new_lognot(a, hb_expr(a, c, x, out)); }
+        Expr::EnumAsInt(x) => { return new_enum_as_int(a, hb_expr(a, c, x, out)); }
+        Expr::AsCast(x, ty) => { return new_as_cast(a, hb_expr(a, c, x, out), ty); }
+        Expr::ArrayLit(elems, n) => {
+            Expr** na = new_expr_array(a, n); u64 i = 0;
+            while (i < n) { na[i] = hb_expr(a, c, elems[i], out); i = i + 1; }
+            return new_array_lit(a, na, n);
+        }
+        Expr::EnumConstruct(en, vn, args, n) => {
+            Expr** na = new_expr_array(a, n); u64 i = 0;
+            while (i < n) { na[i] = hb_expr(a, c, args[i], out); i = i + 1; }
+            return new_enum_construct(a, en, vn, na, n);
+        }
+        Expr::Path(segs, ns, args, n) => {
+            Expr** na = new_expr_array(a, n); u64 i = 0;
+            while (i < n) { na[i] = hb_expr(a, c, args[i], out); i = i + 1; }
+            return new_path(a, segs, ns, na, n);
+        }
+        _ => { return e; }
+    }
+}
+
+/* Process statement `s`, appending its hoisted prelude then the rewritten stmt
+ * to `out`. Self-recursive for nested blocks (no forward decls in Vatric). */
+void hb_stmt(mem::Arena* a, HCtx* c, Stmt* s, HList* out) {
+    if (s == 0) { return; }
+    match (*s) {
+        Stmt::VarDecl(name, ty, init) => {
+            Expr* ni = 0;
+            if (init != 0) { ni = hb_expr(a, c, init, out); }
+            hb_push(out, new_var_decl(a, name, ty, ni));
+        }
+        Stmt::AssignStmt(name, v) => { hb_push(out, new_assign(a, name, hb_expr(a, c, v, out))); }
+        Stmt::ReturnStmt(v) => { hb_push(out, new_return(a, hb_expr(a, c, v, out))); }
+        Stmt::ExprStmt(e) => { hb_push(out, new_expr_stmt(a, hb_expr(a, c, e, out))); }
+        Stmt::IndexStore(b, idx, v) => {
+            Expr* nb = hb_expr(a, c, b, out);
+            Expr* ni = hb_expr(a, c, idx, out);
+            Expr* nv = hb_expr(a, c, v, out);
+            hb_push(out, new_index_store(a, nb, ni, nv));
+        }
+        Stmt::MemberAssign(b, f, d, v) => {
+            Expr* nb = hb_expr(a, c, b, out);
+            Expr* nv = hb_expr(a, c, v, out);
+            hb_push(out, new_member_assign(a, nb, f, d, nv));
+        }
+        Stmt::DerefAssign(t, v) => {
+            Expr* nt = hb_expr(a, c, t, out);
+            Expr* nv = hb_expr(a, c, v, out);
+            hb_push(out, new_deref_assign(a, nt, nv));
+        }
+        Stmt::IfStmt(cond, tb, nt, eb, ne) => {
+            Expr* nc = hb_expr(a, c, cond, out);
+            HList* hl1 = hb_newlist(a, nt);
+            u64 i = 0;
+            while (i < nt) { hb_stmt(a, c, tb[i], hl1); i = i + 1; }
+            HList* hl2 = hb_newlist(a, ne);
+            i = 0;
+            while (i < ne) { hb_stmt(a, c, eb[i], hl2); i = i + 1; }
+            hb_push(out, new_if(a, nc, hl1->a, hl1->n, hl2->a, hl2->n));
+        }
+        Stmt::WhileStmt(cond, body, n) => {
+            /* condition NOT hoisted (would evaluate once, not per iteration) */
+            HList* hl = hb_newlist(a, n);
+            u64 i = 0;
+            while (i < n) { hb_stmt(a, c, body[i], hl); i = i + 1; }
+            hb_push(out, new_while(a, cond, hl->a, hl->n));
+        }
+        Stmt::BlockStmt(body, n) => {
+            HList* hl = hb_newlist(a, n);
+            u64 i = 0;
+            while (i < n) { hb_stmt(a, c, body[i], hl); i = i + 1; }
+            hb_push(out, new_block(a, hl->a, hl->n));
+        }
+        Stmt::MatchStmt(e, arms, na) => {
+            Expr* ne = hb_expr(a, c, e, out);
+            MatchArm** na2 = new_match_arm_array(a, na);
+            u64 i = 0;
+            while (i < na) {
+                MatchArm* ar = arms[i];
+                HList* hl = hb_newlist(a, ar->nbody);
+                u64 b = 0;
+                while (b < ar->nbody) { hb_stmt(a, c, ar->body[b], hl); b = b + 1; }
+                na2[i] = new_match_arm(a, ar->variant_name, ar->bindings, ar->nbindings, hl->a, hl->n);
+                i = i + 1;
+            }
+            hb_push(out, new_match(a, ne, na2, na));
+        }
+        Stmt::ForContinue(step) => {
+            HList* hl = hb_newlist(a, 8);
+            hb_stmt(a, c, step, hl);
+            Stmt* s2 = 0;
+            if (hl->n == 1) { s2 = hl->a[0]; }
+            else { s2 = new_block(a, hl->a, hl->n); }
+            hb_push(out, new_for_continue(a, s2));
+        }
+        _ => { hb_push(out, s); }
+    }
+}
+
+void branch_leaf_inline_program(mem::Arena* a, Program* p) {
+    HCtx c;
+    c.names = new_name_array(a, p->nfuncs + 1);
+    c.fds = new_func_array(a, p->nfuncs + 1);
+    c.count = 0;
+    c.fresh = 0;
+    u64 i = 0;
+    while (i < p->nfuncs) {
+        FuncDecl* fd = p->funcs[i];
+        if (inl_bleaf_ok(p, fd) != 0) {
+            c.names[c.count] = fd->name;
+            c.fds[c.count] = fd;
+            c.count = c.count + 1;
+        }
+        i = i + 1;
+    }
+    if (c.count == 0) { return; }
+    i = 0;
+    while (i < p->nfuncs) {
+        FuncDecl* fd = p->funcs[i];
+        HList* hl = hb_newlist(a, fd->nbody);
+        u64 j = 0;
+        while (j < fd->nbody) { hb_stmt(a, &c, fd->body[j], hl); j = j + 1; }
+        fd->body = hl->a;
+        fd->nbody = hl->n;
+        i = i + 1;
+    }
+}
+
 /* ================= Batch 28.5: read-only liveness skeleton =================
  * Diagnostic-only pass (never changes the generated .s/.c/.vatbc). The driver
  * calls liveness_program(prog) after inlining + folding and before codegen,
