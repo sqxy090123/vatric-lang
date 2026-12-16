@@ -691,3 +691,13 @@ future interactions.
   - 大负数立即数（如 `-2147483648`）会与 i64 变量比较时报 "comparison operand types do not match"；用 `v < 0` 分支 + `v + 2147483647` 规避，别直接写大负数常量。
   - dir-1（腾 r15 给跨 call 热标量）：实现后发现操作数栈本就占用 callee-saved rbx/r12-r15，腾 r15 需把栈池降到 rbx/r12-r13/r14；同机 A/B 为 0%（142→142ms），因 blake2b 是调用主导（compress 内 12×g），已回退，未提交。
   - dir-3（整数立即数折叠进指令，提交 5ee0bf5）：`lhs OP <int literal>` 直接 `op rax, imm`，跳过 opsave/restore+mov rcx,rax 穿梭。收益 blake2b −9% / sha256 −30% / aes −15%，.s 反而变小（无膨胀），已落地。
+
+[Project Knowledge Summary]
+- Date: 2026-12-16
+- Context: Batch 30 B2-fix（shrink 落地 + RA loop-var pin 重试）
+- Category: Troubleshooting & Debugging / Build Methods
+- Instructions:
+  - shrink-only 已落地（提交 196ee71）：操作数栈只留 rbx(d0)/r12(d1)，depth≥2 改 push/pop；callee save/restore 上限 5→2，腾出 r13/r14/r15。三基准中位 sha 平/blake2b −4%/aes −3.5%，且 **官方链全绿**（native_bootstrap 定点 + CTest 16/16）。<5% gate，作为 RA 基础设施保留。
+  - B2 pin（跨 call 循环变量放 r13）的 memory_hard 96→123 根因：**A1 binop 内存融合**把被 pin 变量融合成 `add rax,[rbp-off]`，读到的是从未更新的陈旧栈槽（pin 写只进 r13）。修法：`x_rhs_mem_kind` 遇 pin-hit 直接返回 0（内联 pin 判断，避免前向声明）。修后手动 boot2 链：memory_hard=96、SHA 回归消失（232，噪声级）、AES −6.9%、blake2b −3.5%，全 fixtures 正确。
+  - **但 pin 版官方链失败**：`scripts/test_native_bootstrap.sh` stage1（seed 编出的 native 自编 selfhost.vatr）段错误；CTest 6 项失败（globals/memory_hard/blake2b/aes/slot256/native_bootstrap），而 C 定点 + 手动 boot2 fixtures 全过 → seed 编译的 native 对含 pin 的 x86_64.vatr 生成与 C 链不同（seed vs self-host 分歧，已见于 Blake2b .s）。疑点：x_ps_expr/x_ps_stmt 在超大 selfhost 函数上深递归爆栈，或 r13 保存槽 sret_tmp+24 与 sret/bind 区重叠。需 gdb 定位 stage1。
+  - 因此 pin **未落地**，工作存于 `git stash@{0}`（"pinwork"）；工作树回到 196ee71 shrink-only。教训：B2 pin 验收必须跑 test_native_bootstrap.sh + ctest 16，不能只信 boot2 fixtures（shrink 当时就是只测了 boot2，补测后确认全绿才安心）。
