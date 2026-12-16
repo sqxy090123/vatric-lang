@@ -681,3 +681,13 @@ future interactions.
 
 
 
+
+[Project Knowledge Summary]
+- Date: 2026-12-16
+- Context: Batch 28.5 direction-1 (r15 pin) 与 direction-3 (imm 窥孔) 实验
+- Category: Troubleshooting & Debugging / Build Methods
+- Instructions:
+  - Vatric 源码里的 `&&`/`||` 不保证短路：操作数两侧都会被求值。写 `if (p != 0 && p[0] != 0 ...)` 或 `pin_active && streq(name, ptr)` 时，即使左式已为假，右侧 `p[0]`/`streq(name, NULL)` 仍会执行并段错误（本会话实测崩在 lx$streq / x_pin_analyze 的 cmpb (%rsi)）。安全写法：改用嵌套 if，或抽出 `x_pin_hit()` 之类先判空再解引用的辅助函数。
+  - 大负数立即数（如 `-2147483648`）会与 i64 变量比较时报 "comparison operand types do not match"；用 `v < 0` 分支 + `v + 2147483647` 规避，别直接写大负数常量。
+  - dir-1（腾 r15 给跨 call 热标量）：实现后发现操作数栈本就占用 callee-saved rbx/r12-r15，腾 r15 需把栈池降到 rbx/r12-r13/r14；同机 A/B 为 0%（142→142ms），因 blake2b 是调用主导（compress 内 12×g），已回退，未提交。
+  - dir-3（整数立即数折叠进指令，提交 5ee0bf5）：`lhs OP <int literal>` 直接 `op rax, imm`，跳过 opsave/restore+mov rcx,rax 穿梭。收益 blake2b −9% / sha256 −30% / aes −15%，.s 反而变小（无膨胀），已落地。
