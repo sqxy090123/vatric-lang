@@ -2531,3 +2531,253 @@ void liveness_program(Program* p) {
     __vatr_print(obuf);
     free(obuf);
 }
+
+/* ================= Batch 30 B1: read-only three-address IR skeleton =========
+ * Lowers each function body to a flat list of IR ops with virtual temps
+ * (t0,t1,...) and basic-block labels (.Lk). DIAGNOSTIC ONLY: the driver calls
+ * ir_program only when VATR_IR is set; it never mutates the AST, so .s/.c/.vatbc
+ * is unchanged when off (zero overhead). Basis for the B2 linear-scan RA.
+ * Operands are byte* strings: "#imm", a variable name, or a temp "tN". */
+
+struct IRCtx {
+    u64 tc;
+    u64 lc;
+}
+byte* ir_numstr(mem::Arena* a, byte* prefix, i64 v) {
+    byte* buf = mem::arena_alloc(a, 48);
+    u64 p = 0;
+    while (prefix[p] != 0) { buf[p] = prefix[p]; p = p + 1; }
+    byte* tmp = mem::arena_alloc(a, 24);
+    byte* D = "0123456789";
+    u64 t = 0;
+    i64 m = v;
+    if (m < 0) { buf[p] = '-'; p = p + 1; m = 0 - m; }
+    if (m == 0) { tmp[0] = D[0]; t = 1; }
+    else {
+        while (m > 0) { i64 d = m - (m / 10) * 10; tmp[t] = D[d]; t = t + 1; m = m / 10; }
+    }
+    u64 k = 0;
+    while (k < t) { buf[p] = tmp[t - 1 - k]; p = p + 1; k = k + 1; }
+    buf[p] = 0;
+    return buf;
+}
+byte* ir_opstr(BinOp op) {
+    if (op == BinOp::OP_ADD) { return "+"; }
+    if (op == BinOp::OP_SUB) { return "-"; }
+    if (op == BinOp::OP_MUL) { return "*"; }
+    if (op == BinOp::OP_DIV) { return "/"; }
+    if (op == BinOp::OP_MOD) { return "%"; }
+    if (op == BinOp::OP_EQ) { return "=="; }
+    if (op == BinOp::OP_NE) { return "!="; }
+    if (op == BinOp::OP_LT) { return "<"; }
+    if (op == BinOp::OP_LE) { return "<="; }
+    if (op == BinOp::OP_GT) { return ">"; }
+    if (op == BinOp::OP_GE) { return ">="; }
+    if (op == BinOp::OP_AND) { return "&&"; }
+    if (op == BinOp::OP_OR) { return "||"; }
+    if (op == BinOp::OP_SHL) { return "<<"; }
+    if (op == BinOp::OP_SHR) { return ">>"; }
+    if (op == BinOp::OP_BITAND) { return "&"; }
+    if (op == BinOp::OP_BITXOR) { return "^"; }
+    if (op == BinOp::OP_BITOR) { return "|"; }
+    return "?";
+}
+byte* ir_tmp(mem::Arena* a, IRCtx* c) {
+    byte* t = hb_itoa(a, "t", c->tc);
+    c->tc = c->tc + 1;
+    return t;
+}
+byte* ir_expr(mem::Arena* a, LvBuf* b, IRCtx* c, Expr* e) {
+    if (e == 0) { return "0"; }
+    match (*e) {
+        Expr::IntLit(v) => { return ir_numstr(a, "#", v); }
+        Expr::Var(name) => { return name; }
+        Expr::Binary(l, op, r) => {
+            byte* x = ir_expr(a, b, c, l);
+            byte* y = ir_expr(a, b, c, r);
+            byte* t = ir_tmp(a, c);
+            lv_bs(b, "    "); lv_bs(b, t); lv_bs(b, " = ");
+            lv_bs(b, x); lv_bs(b, " "); lv_bs(b, ir_opstr(op)); lv_bs(b, " "); lv_bs(b, y); lv_bs(b, "\n");
+            return t;
+        }
+        Expr::Call(name, args, n) => {
+            byte** ops = mem::arena_alloc(a, (n + 1) * 8);
+            u64 i = 0;
+            while (i < n) { ops[i] = ir_expr(a, b, c, args[i]); i = i + 1; }
+            byte* t = ir_tmp(a, c);
+            lv_bs(b, "    "); lv_bs(b, t); lv_bs(b, " = call "); lv_bs(b, name); lv_bs(b, "(");
+            i = 0;
+            while (i < n) { if (i != 0) { lv_bs(b, ", "); } lv_bs(b, ops[i]); i = i + 1; }
+            lv_bs(b, ")\n");
+            return t;
+        }
+        Expr::Neg(x) => {
+            byte* v = ir_expr(a, b, c, x);
+            byte* t = ir_tmp(a, c);
+            lv_bs(b, "    "); lv_bs(b, t); lv_bs(b, " = neg "); lv_bs(b, v); lv_bs(b, "\n");
+            return t;
+        }
+        Expr::BitNot(x) => {
+            byte* v = ir_expr(a, b, c, x);
+            byte* t = ir_tmp(a, c);
+            lv_bs(b, "    "); lv_bs(b, t); lv_bs(b, " = ~ "); lv_bs(b, v); lv_bs(b, "\n");
+            return t;
+        }
+        Expr::LogNot(x) => {
+            byte* v = ir_expr(a, b, c, x);
+            byte* t = ir_tmp(a, c);
+            lv_bs(b, "    "); lv_bs(b, t); lv_bs(b, " = ! "); lv_bs(b, v); lv_bs(b, "\n");
+            return t;
+        }
+        Expr::Index(base, idx) => {
+            byte* x = ir_expr(a, b, c, base);
+            byte* y = ir_expr(a, b, c, idx);
+            byte* t = ir_tmp(a, c);
+            lv_bs(b, "    "); lv_bs(b, t); lv_bs(b, " = "); lv_bs(b, x); lv_bs(b, "["); lv_bs(b, y); lv_bs(b, "]\n");
+            return t;
+        }
+        Expr::Member(base, f, d) => {
+            byte* x = ir_expr(a, b, c, base);
+            byte* t = ir_tmp(a, c);
+            lv_bs(b, "    "); lv_bs(b, t); lv_bs(b, " = "); lv_bs(b, x); lv_bs(b, "."); lv_bs(b, f); lv_bs(b, "\n");
+            return t;
+        }
+        Expr::Deref(x) => {
+            byte* v = ir_expr(a, b, c, x);
+            byte* t = ir_tmp(a, c);
+            lv_bs(b, "    "); lv_bs(b, t); lv_bs(b, " = *"); lv_bs(b, v); lv_bs(b, "\n");
+            return t;
+        }
+        Expr::AddrOf(x) => {
+            byte* v = ir_expr(a, b, c, x);
+            byte* t = ir_tmp(a, c);
+            lv_bs(b, "    "); lv_bs(b, t); lv_bs(b, " = &"); lv_bs(b, v); lv_bs(b, "\n");
+            return t;
+        }
+        Expr::EnumAsInt(x) => { return ir_expr(a, b, c, x); }
+        Expr::AsCast(x, ty) => { return ir_expr(a, b, c, x); }
+        Expr::EnumConstruct(en, vn, args, n) => {
+            u64 i = 0;
+            while (i < n) { ir_expr(a, b, c, args[i]); i = i + 1; }
+            byte* t = ir_tmp(a, c);
+            lv_bs(b, "    "); lv_bs(b, t); lv_bs(b, " = enum "); lv_bs(b, en); lv_bs(b, "::"); lv_bs(b, vn); lv_bs(b, "\n");
+            return t;
+        }
+        Expr::Path(mods, nmods, args, n) => {
+            u64 i = 0;
+            while (i < n) { ir_expr(a, b, c, args[i]); i = i + 1; }
+            byte* t = ir_tmp(a, c);
+            lv_bs(b, "    "); lv_bs(b, t); lv_bs(b, " = path(..)\n");
+            return t;
+        }
+        _ => { return "?"; }
+    }
+}
+void ir_stmt(mem::Arena* a, LvBuf* b, IRCtx* c, Stmt* s) {
+    if (s == 0) { return; }
+    match (*s) {
+        Stmt::VarDecl(name, ty, init) => {
+            byte* v = ir_expr(a, b, c, init);
+            lv_bs(b, "    "); lv_bs(b, name); lv_bs(b, " := "); lv_bs(b, v); lv_bs(b, "\n");
+        }
+        Stmt::AssignStmt(name, v) => {
+            byte* x = ir_expr(a, b, c, v);
+            lv_bs(b, "    "); lv_bs(b, name); lv_bs(b, " := "); lv_bs(b, x); lv_bs(b, "\n");
+        }
+        Stmt::ReturnStmt(v) => {
+            byte* x = ir_expr(a, b, c, v);
+            lv_bs(b, "    ret "); lv_bs(b, x); lv_bs(b, "\n");
+        }
+        Stmt::ExprStmt(e) => { ir_expr(a, b, c, e); }
+        Stmt::IndexStore(base, idx, v) => {
+            byte* x = ir_expr(a, b, c, base);
+            byte* y = ir_expr(a, b, c, idx);
+            byte* z = ir_expr(a, b, c, v);
+            lv_bs(b, "    "); lv_bs(b, x); lv_bs(b, "["); lv_bs(b, y); lv_bs(b, "] := "); lv_bs(b, z); lv_bs(b, "\n");
+        }
+        Stmt::MemberAssign(base, f, d, v) => {
+            byte* x = ir_expr(a, b, c, base);
+            byte* z = ir_expr(a, b, c, v);
+            lv_bs(b, "    "); lv_bs(b, x); lv_bs(b, "."); lv_bs(b, f); lv_bs(b, " := "); lv_bs(b, z); lv_bs(b, "\n");
+        }
+        Stmt::DerefAssign(t, v) => {
+            byte* x = ir_expr(a, b, c, t);
+            byte* z = ir_expr(a, b, c, v);
+            lv_bs(b, "    *"); lv_bs(b, x); lv_bs(b, " := "); lv_bs(b, z); lv_bs(b, "\n");
+        }
+        Stmt::IfStmt(cond, tb, nt, eb, ne) => {
+            byte* cv = ir_expr(a, b, c, cond);
+            byte* lt = hb_itoa(a, ".L", c->lc); c->lc = c->lc + 1;
+            byte* lf = hb_itoa(a, ".L", c->lc); c->lc = c->lc + 1;
+            byte* le = hb_itoa(a, ".L", c->lc); c->lc = c->lc + 1;
+            lv_bs(b, "    br "); lv_bs(b, cv); lv_bs(b, ", "); lv_bs(b, lt); lv_bs(b, ", "); lv_bs(b, lf); lv_bs(b, "\n");
+            lv_bs(b, lt); lv_bs(b, ":\n");
+            u64 i = 0;
+            while (i < nt) { ir_stmt(a, b, c, tb[i]); i = i + 1; }
+            lv_bs(b, "    jump "); lv_bs(b, le); lv_bs(b, "\n");
+            lv_bs(b, lf); lv_bs(b, ":\n");
+            i = 0;
+            while (i < ne) { ir_stmt(a, b, c, eb[i]); i = i + 1; }
+            lv_bs(b, "    jump "); lv_bs(b, le); lv_bs(b, "\n");
+            lv_bs(b, le); lv_bs(b, ":\n");
+        }
+        Stmt::WhileStmt(cond, body, n) => {
+            byte* lt = hb_itoa(a, ".L", c->lc); c->lc = c->lc + 1;
+            byte* lb = hb_itoa(a, ".L", c->lc); c->lc = c->lc + 1;
+            byte* le = hb_itoa(a, ".L", c->lc); c->lc = c->lc + 1;
+            lv_bs(b, lt); lv_bs(b, ":\n");
+            byte* cv = ir_expr(a, b, c, cond);
+            lv_bs(b, "    br "); lv_bs(b, cv); lv_bs(b, ", "); lv_bs(b, lb); lv_bs(b, ", "); lv_bs(b, le); lv_bs(b, "\n");
+            lv_bs(b, lb); lv_bs(b, ":\n");
+            u64 i = 0;
+            while (i < n) { ir_stmt(a, b, c, body[i]); i = i + 1; }
+            lv_bs(b, "    jump "); lv_bs(b, lt); lv_bs(b, "\n");
+            lv_bs(b, le); lv_bs(b, ":\n");
+        }
+        Stmt::ForContinue(step) => { ir_stmt(a, b, c, step); }
+        Stmt::BlockStmt(body, n) => {
+            u64 i = 0;
+            while (i < n) { ir_stmt(a, b, c, body[i]); i = i + 1; }
+        }
+        Stmt::MatchStmt(e, arms, na) => {
+            ir_expr(a, b, c, e);
+            u64 i = 0;
+            while (i < na) {
+                MatchArm* ar = arms[i];
+                byte* l = hb_itoa(a, ".L", c->lc); c->lc = c->lc + 1;
+                lv_bs(b, l); lv_bs(b, ":  # match "); lv_bs(b, ar->variant_name); lv_bs(b, "\n");
+                u64 k = 0;
+                while (k < ar->nbody) { ir_stmt(a, b, c, ar->body[k]); k = k + 1; }
+                i = i + 1;
+            }
+        }
+        _ => { }
+    }
+}
+void ir_program(mem::Arena* a, Program* p) {
+    u64 obcap = 262144;
+    byte* obuf = malloc(obcap);
+    LvBuf b;
+    b.p = obuf; b.pos = 0; b.cap = obcap; b.p[0] = 0;
+    lv_bs(&b, "=== three-address IR (read-only) ===\n");
+    u64 fi = 0;
+    while (fi < p->nfuncs) {
+        FuncDecl* fd = p->funcs[fi];
+        lv_bs(&b, "func "); lv_bs(&b, fd->name); lv_bs(&b, "(");
+        u64 pi = 0;
+        while (pi < fd->nparams) {
+            if (pi != 0) { lv_bs(&b, ", "); }
+            lv_bs(&b, fd->params[pi].name);
+            pi = pi + 1;
+        }
+        lv_bs(&b, ") -> "); lv_bs(&b, fd->ret); lv_bs(&b, ":\n");
+        IRCtx c;
+        c.tc = 0;
+        c.lc = 0;
+        u64 bi = 0;
+        while (bi < fd->nbody) { ir_stmt(a, &b, &c, fd->body[bi]); bi = bi + 1; }
+        fi = fi + 1;
+    }
+    __vatr_print(obuf);
+    free(obuf);
+}
