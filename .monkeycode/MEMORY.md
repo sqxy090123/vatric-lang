@@ -701,3 +701,13 @@ future interactions.
   - B2 pin（跨 call 循环变量放 r13）的 memory_hard 96→123 根因：**A1 binop 内存融合**把被 pin 变量融合成 `add rax,[rbp-off]`，读到的是从未更新的陈旧栈槽（pin 写只进 r13）。修法：`x_rhs_mem_kind` 遇 pin-hit 直接返回 0（内联 pin 判断，避免前向声明）。修后手动 boot2 链：memory_hard=96、SHA 回归消失（232，噪声级）、AES −6.9%、blake2b −3.5%，全 fixtures 正确。
   - **但 pin 版官方链失败**：`scripts/test_native_bootstrap.sh` stage1（seed 编出的 native 自编 selfhost.vatr）段错误；CTest 6 项失败（globals/memory_hard/blake2b/aes/slot256/native_bootstrap），而 C 定点 + 手动 boot2 fixtures 全过 → seed 编译的 native 对含 pin 的 x86_64.vatr 生成与 C 链不同（seed vs self-host 分歧，已见于 Blake2b .s）。疑点：x_ps_expr/x_ps_stmt 在超大 selfhost 函数上深递归爆栈，或 r13 保存槽 sret_tmp+24 与 sret/bind 区重叠。需 gdb 定位 stage1。
   - 因此 pin **未落地**，工作存于 `git stash@{0}`（"pinwork"）；工作树回到 196ee71 shrink-only。教训：B2 pin 验收必须跑 test_native_bootstrap.sh + ctest 16，不能只信 boot2 fixtures（shrink 当时就是只测了 boot2，补测后确认全绿才安心）。
+
+[Project Knowledge Summary]
+- Date: 2026-12-16
+- Context: Batch 30 B2 pin 落地（提交 73cc3a7）
+- Category: Troubleshooting & Debugging
+- Instructions:
+  - pin 的 native_bootstrap stage1 段错误根因**不是爆栈**（`ulimit -s unlimited` 仍崩，且崩得极快）也**不是 sret_tmp+24 槽重叠**（该槽在 sret_tmp 之上 48 字节保存区内，sret 结果缓冲在 sret_tmp 之下，互不重叠）。真正根因：`x_pin_hit` 按**变量名**匹配，selfhost.vatr 里大量 match payload 绑定 / 内层同名局部**遮蔽**了被 pin 的变量名，导致这些遮蔽变量被错误路由到 r13，而其真实写入走各自槽 → 读到垃圾。fixtures 遮蔽少故能过，mother 编 fixtures 也对，唯独自编 selfhost 崩。
+  - 关键澄清：payload 绑定在 emit 期临时 `xloc_bind` 并 `count=saved` 回滚，`x_pin_pick`（prologue 期）看不到绑定；但 emit 期 `x_pin_hit(name)` 会命中遮蔽名。
+  - 修复：`x_pin_hit(t, off)` 改为按**解析后的槽偏移**匹配（与槽寻址完全一致）。各路由点（Var 载入、Assign 存储、VarDecl init/zero-fill）本就有 `off`，传入即可。遮蔽变量解析到不同槽 → 不路由；被 pin 变量 → 槽==pin_off → 路由。
+  - 修后：C 定点 INTACT、native 三阶段定点 INTACT（0 错位）、CTest 16/16；三基准 native（boot2 中位9）sha 231→230、blake2b 170→163(−4.1%)、aes 375→348(−7.2%)，校验和 239/182/185 不变。gate 达成，已落地。
