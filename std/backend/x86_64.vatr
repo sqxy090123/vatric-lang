@@ -996,13 +996,13 @@ void x_prom_analyze(XLocals* t, ast::Expr* cond, ast::Stmt** body, u64 nbody) {
  * so emit_aligned_call can re-align rsp at every call. Because the registers
  * are callee-saved, a nested call preserves the pending operand -- the callee
  * saves/restores them in its own prologue/epilogue. */
+/* Batch 30 shrink: only rbx (d0) and r12 (d1) hold pending operands; deeper
+ * levels spill to the machine stack via push/pop. This frees r13/r14/r15 as
+ * callee-saved registers reserved for register allocation (B2). */
 void emit_op_save(ce::Out* o, XLocals* t) {
     u64 d = t->edepth;
     if (d == 0) { ce::out_str(o, "    mov rbx, rax\n"); }
     else if (d == 1) { ce::out_str(o, "    mov r12, rax\n"); }
-    else if (d == 2) { ce::out_str(o, "    mov r13, rax\n"); }
-    else if (d == 3) { ce::out_str(o, "    mov r14, rax\n"); }
-    else if (d == 4) { ce::out_str(o, "    mov r15, rax\n"); }
     else { ce::out_str(o, "    push rax\n"); t->pending_stack = t->pending_stack + 8; }
     t->edepth = d + 1;
 }
@@ -1011,9 +1011,6 @@ void emit_op_restore_rax(ce::Out* o, XLocals* t) {
     u64 d = t->edepth;
     if (d == 0) { ce::out_str(o, "    mov rax, rbx\n"); }
     else if (d == 1) { ce::out_str(o, "    mov rax, r12\n"); }
-    else if (d == 2) { ce::out_str(o, "    mov rax, r13\n"); }
-    else if (d == 3) { ce::out_str(o, "    mov rax, r14\n"); }
-    else if (d == 4) { ce::out_str(o, "    mov rax, r15\n"); }
     else { ce::out_str(o, "    pop rax\n"); t->pending_stack = t->pending_stack - 8; }
 }
 void emit_op_restore_rcx(ce::Out* o, XLocals* t) {
@@ -1021,9 +1018,6 @@ void emit_op_restore_rcx(ce::Out* o, XLocals* t) {
     u64 d = t->edepth;
     if (d == 0) { ce::out_str(o, "    mov rcx, rbx\n"); }
     else if (d == 1) { ce::out_str(o, "    mov rcx, r12\n"); }
-    else if (d == 2) { ce::out_str(o, "    mov rcx, r13\n"); }
-    else if (d == 3) { ce::out_str(o, "    mov rcx, r14\n"); }
-    else if (d == 4) { ce::out_str(o, "    mov rcx, r15\n"); }
     else { ce::out_str(o, "    pop rcx\n"); t->pending_stack = t->pending_stack - 8; }
 }
 
@@ -1056,21 +1050,15 @@ void emit_aligned_call(ce::Out* o, XLocals* t, byte* name) {
  * iteration, so the cost is negligible. */
 void emit_x86_save_callee(ce::Out* o, XLocals* t) {
     u64 n = t->maxdepth;
-    if (n > 5) { n = 5; }
+    if (n > 2) { n = 2; }
     if (n >= 1) { ce::out_str(o, "    mov [rbp - "); ce::out_u64(o, t->sret_tmp + 8);  ce::out_str(o, "], rbx\n"); }
     if (n >= 2) { ce::out_str(o, "    mov [rbp - "); ce::out_u64(o, t->sret_tmp + 16); ce::out_str(o, "], r12\n"); }
-    if (n >= 3) { ce::out_str(o, "    mov [rbp - "); ce::out_u64(o, t->sret_tmp + 24); ce::out_str(o, "], r13\n"); }
-    if (n >= 4) { ce::out_str(o, "    mov [rbp - "); ce::out_u64(o, t->sret_tmp + 32); ce::out_str(o, "], r14\n"); }
-    if (n >= 5) { ce::out_str(o, "    mov [rbp - "); ce::out_u64(o, t->sret_tmp + 40); ce::out_str(o, "], r15\n"); }
 }
 void emit_x86_restore_callee(ce::Out* o, XLocals* t) {
     u64 n = t->maxdepth;
-    if (n > 5) { n = 5; }
+    if (n > 2) { n = 2; }
     if (n >= 1) { ce::out_str(o, "    mov rbx, [rbp - "); ce::out_u64(o, t->sret_tmp + 8);  ce::out_str(o, "]\n"); }
     if (n >= 2) { ce::out_str(o, "    mov r12, [rbp - "); ce::out_u64(o, t->sret_tmp + 16); ce::out_str(o, "]\n"); }
-    if (n >= 3) { ce::out_str(o, "    mov r13, [rbp - "); ce::out_u64(o, t->sret_tmp + 24); ce::out_str(o, "]\n"); }
-    if (n >= 4) { ce::out_str(o, "    mov r14, [rbp - "); ce::out_u64(o, t->sret_tmp + 32); ce::out_str(o, "]\n"); }
-    if (n >= 5) { ce::out_str(o, "    mov r15, [rbp - "); ce::out_u64(o, t->sret_tmp + 40); ce::out_str(o, "]\n"); }
 }
 
 /* Operand-stack depth analysis (pre-pass). Computes an UPPER BOUND on how many

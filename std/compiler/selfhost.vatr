@@ -10403,13 +10403,13 @@ void x_prom_analyze(XLocals* t, Expr* cond, Stmt** body, u64 nbody) {
 
 
 
+
+
+
 void emit_op_save(Out* o, XLocals* t) {
     u64 d = t->edepth;
     if (d == 0) { out_str(o, "    mov rbx, rax\n"); }
     else if (d == 1) { out_str(o, "    mov r12, rax\n"); }
-    else if (d == 2) { out_str(o, "    mov r13, rax\n"); }
-    else if (d == 3) { out_str(o, "    mov r14, rax\n"); }
-    else if (d == 4) { out_str(o, "    mov r15, rax\n"); }
     else { out_str(o, "    push rax\n"); t->pending_stack = t->pending_stack + 8; }
     t->edepth = d + 1;
 }
@@ -10418,9 +10418,6 @@ void emit_op_restore_rax(Out* o, XLocals* t) {
     u64 d = t->edepth;
     if (d == 0) { out_str(o, "    mov rax, rbx\n"); }
     else if (d == 1) { out_str(o, "    mov rax, r12\n"); }
-    else if (d == 2) { out_str(o, "    mov rax, r13\n"); }
-    else if (d == 3) { out_str(o, "    mov rax, r14\n"); }
-    else if (d == 4) { out_str(o, "    mov rax, r15\n"); }
     else { out_str(o, "    pop rax\n"); t->pending_stack = t->pending_stack - 8; }
 }
 void emit_op_restore_rcx(Out* o, XLocals* t) {
@@ -10428,9 +10425,6 @@ void emit_op_restore_rcx(Out* o, XLocals* t) {
     u64 d = t->edepth;
     if (d == 0) { out_str(o, "    mov rcx, rbx\n"); }
     else if (d == 1) { out_str(o, "    mov rcx, r12\n"); }
-    else if (d == 2) { out_str(o, "    mov rcx, r13\n"); }
-    else if (d == 3) { out_str(o, "    mov rcx, r14\n"); }
-    else if (d == 4) { out_str(o, "    mov rcx, r15\n"); }
     else { out_str(o, "    pop rcx\n"); t->pending_stack = t->pending_stack - 8; }
 }
 
@@ -10463,21 +10457,15 @@ void emit_aligned_call(Out* o, XLocals* t, byte* name) {
 
 void emit_x86_save_callee(Out* o, XLocals* t) {
     u64 n = t->maxdepth;
-    if (n > 5) { n = 5; }
+    if (n > 2) { n = 2; }
     if (n >= 1) { out_str(o, "    mov [rbp - "); out_u64(o, t->sret_tmp + 8);  out_str(o, "], rbx\n"); }
     if (n >= 2) { out_str(o, "    mov [rbp - "); out_u64(o, t->sret_tmp + 16); out_str(o, "], r12\n"); }
-    if (n >= 3) { out_str(o, "    mov [rbp - "); out_u64(o, t->sret_tmp + 24); out_str(o, "], r13\n"); }
-    if (n >= 4) { out_str(o, "    mov [rbp - "); out_u64(o, t->sret_tmp + 32); out_str(o, "], r14\n"); }
-    if (n >= 5) { out_str(o, "    mov [rbp - "); out_u64(o, t->sret_tmp + 40); out_str(o, "], r15\n"); }
 }
 void emit_x86_restore_callee(Out* o, XLocals* t) {
     u64 n = t->maxdepth;
-    if (n > 5) { n = 5; }
+    if (n > 2) { n = 2; }
     if (n >= 1) { out_str(o, "    mov rbx, [rbp - "); out_u64(o, t->sret_tmp + 8);  out_str(o, "]\n"); }
     if (n >= 2) { out_str(o, "    mov r12, [rbp - "); out_u64(o, t->sret_tmp + 16); out_str(o, "]\n"); }
-    if (n >= 3) { out_str(o, "    mov r13, [rbp - "); out_u64(o, t->sret_tmp + 24); out_str(o, "]\n"); }
-    if (n >= 4) { out_str(o, "    mov r14, [rbp - "); out_u64(o, t->sret_tmp + 32); out_str(o, "]\n"); }
-    if (n >= 5) { out_str(o, "    mov r15, [rbp - "); out_u64(o, t->sret_tmp + 40); out_str(o, "]\n"); }
 }
 
 
