@@ -732,3 +732,16 @@ future interactions.
   - D（RSA 2048 modpow 基准，提交 5f628da，选项2 纯 vatr）：examples/rsa_bench.vatr，固定 2048 位奇模数、e=65537，64×64→128 用 32 位拆分、约减用恢复式二进制长除法（免 bignum 除法）、平方-乘法。三后端+独立朴素 C(tests/rsa_ref.c，无 GMP) 校验和均 31 == Python pow。CTest 新增 rsa_bench（第17项）。
     * Vatric 关键坑：①native `>>` 是算术右移，32 位抽取必须 `&0xFFFFFFFF`；②**无符号比较不能用 (a-b) 的符号位**（|a-b|>2^63 时错），也**不能用 `(a^0x8000..)<(b^0x8000..)` 的符号翻转技巧**（C 后端会把该比较当无符号，结果错）；正确且后端无关的写法：先比较两者最高位，相等再用有符号 `<`（此时有符号=无符号序）；③二进制长除法的 R 需 33 limb（2R 会到 bit2048），且 mod_full 必须遍历全部 `2*NL*64` 位（写 `64*NL` 会漏掉高半）。
     * 性能（10 次 modpow，boot2，中位9）：native 195ms、C-ref(gcc -O2) 37ms(5.3x)、vatr-C 57ms、VM 4478ms(~121x C-ref；解释器跑 4096 位除法循环，属诊断非 gate)。
+
+[Project Knowledge Summary]
+- Date: 2026-12-17
+- Context: Batch 33（Task1 AES 基址驻留=停 / Task2 shift+imul 内存融合=停 / Task3 全局数组索引基址融合=落地，提交 8197b65）
+- Category: Optimization / Troubleshooting & Debugging
+- Instructions:
+  - Task1 AES 基址驻留 **停止（不实现）**：整轮 sub_bytes+shift_rows+mix_columns+add_round_key+expand_key 的 STATE/W 静态访问仅 19 次（<50 阈值），单函数最高 4 次读（mix_columns 8 次含 4 写，但 x_vb_pick 只数读→4<8）。r15 驻留收益有限，不进入实现。
+  - Task2 shift/imul 内存操作数融合 **停止（不实现）**：三内核 .s 中 shl/sar/imul 共 60 条，RHS 来自内存的仅 3 条（sha256/blake2b 的 `sar rax,cl` 的 [rbp-24]、aes 的 `imul` [rbp-40]）= 5% < 10% gate。候选池 43%(3/7) 是伪指标（分母含 4 条 computed RHS 本就无法作内存操作数）。不为 3 条破 gate。注意 x86 约束：shift 内存源须 `mov cl,[mem]; shl rax,cl`（cl 只能是 cl），不能像 add 直接 `op rax,[mem]`；imul 双操作数支持 `imul rax,[mem]`。
+  - Task3 全局数组索引基址融合 **落地（提交 8197b65）**：新 helper `x_emit_index_base_reserve`/`x_index_combine_addr`/`x_index_combine_load`（std/backend/x86_64.vatr），把全局数组 `G[i]` 的 base 直接 `lea rbx,[rip+G]`(depth0)/`lea r12,[rip+G]`(depth1) 驻留进操作数栈寄存器并融合进 `[reg+rax*scale]` 的 load/lea，省掉 per-access 的 `mov reg,rax` 保存 + `mov rcx,reg` 恢复（5→3 条）。**必须改三处**：`emit_x86_addr` Index 分支（取址/存储地址）、`x_try_fused_index_load`（读）、`emit_x86_stmt` 的 IndexStore（写）——任务原说“只改 emit_x86_addr 一处”不成立，load 走 fused-load 路径。局部数组/指针基址/结构体字段/vbase(r15)/depth≥2 全部 fallback 到原路径不变。
+    * 实测：静态 blake2b .s 1450→1320(−9.0%)、aes 1744→1692(−3.0%)、sha 不变（sha 只用局部数组）；动态中位9 blake2b 107→102ms(−4.7%)、aes 354→338ms(−4.5%)、sha 234→234(0)。C 定点+native 定点(stage2.s==stage3.s 字节一致)+CTest 17/17 全绿。
+    * 重要澄清：**局部数组也并未被“融合成单条”**——后端根本没有 `[rbp+rax*scale]` 路径，局部与全局共用同一套 base-eval+save+restore 开销（只是局部 `lea rax,[rbp-off]`、全局 `lea rax,[rip+G]`）。Batch 27 item3 的“变址融合”= `x_try_fused_index_load` 只把最后 `imul;add;load` 合进 `[reg+idx*scale]`，不消 base 开销。后续若想进一步可对局部数组做同样的“base 直入操作数寄存器”优化。
+  - **踩坑（本批最耗时）**：`VATR_OUT` 的**扩展名决定产物类型**——`.s`→汇编文本、`.c`→C、`.vatbc`→字节码、其它（如 `.s2`）→ native 直接 `as`+`ld` 产出 **ELF 可执行文件**。冒烟脚本误用 `$k.s2` 导致产物是 ELF，`as` 再处理失败→内核 exit 127，误判为“新编译器坏了”。教训：原生后端做“生成 .s 再 as/gcc”的冒烟，输出名务必用 `.s`（或看 tests/test_aes.sh：`VATR_OUT=*.s` 再显式 as）。
+  - 冒烟基准计时坑：bench 程序用校验和当退出码（非 0），`set -e` 下循环会在第一次非零退出就中断；计时循环须 `prog || true` 或去掉 `set -e`。
