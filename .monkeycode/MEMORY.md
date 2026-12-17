@@ -711,3 +711,13 @@ future interactions.
   - 关键澄清：payload 绑定在 emit 期临时 `xloc_bind` 并 `count=saved` 回滚，`x_pin_pick`（prologue 期）看不到绑定；但 emit 期 `x_pin_hit(name)` 会命中遮蔽名。
   - 修复：`x_pin_hit(t, off)` 改为按**解析后的槽偏移**匹配（与槽寻址完全一致）。各路由点（Var 载入、Assign 存储、VarDecl init/zero-fill）本就有 `off`，传入即可。遮蔽变量解析到不同槽 → 不路由；被 pin 变量 → 槽==pin_off → 路由。
   - 修后：C 定点 INTACT、native 三阶段定点 INTACT（0 错位）、CTest 16/16；三基准 native（boot2 中位9）sha 231→230、blake2b 170→163(−4.1%)、aes 375→348(−7.2%)，校验和 239/182/185 不变。gate 达成，已落地。
+
+[Project Knowledge Summary]
+- Date: 2026-12-17
+- Context: Batch 31（RA 扩 r14 / Blake2b 内联限制 / 性能总账）
+- Category: Troubleshooting & Debugging / Build Methods
+- Instructions:
+  - 阶段1（r14 第二变量）：按 top-2 访问数把第 2 个跨语句活跃标量分配到 r14（镜像 r13：callee save 到 sret_tmp+32、按槽偏移路由、fusion 守卫覆盖两 pin）。交错 A/B：sha 235→243(+3%)、blake2b 170→165(−2.9%)、aes 351→356(+1%)，净中性偏负且 sha 触 3% 回归线 → 按 gate 回退，未提交。根因：第 2 变量常是 `mix_columns` 的 a0..a3 / `main` 的 acc，它们在 `x OP var` 中本被 A1 融合成 `op rax,[mem]`，pin 后禁融合反而多出指令，收益被抵消。结论：r13+r14 对称 RA 在标量热点上不划算。
+  - 阶段2（Blake2b g 内联限制）：**重要事实更正**——g 在 opt3 下**早已被完全内联**（g 的函数体全是 `IndexStore`（`V[..]=...`），命中 `inl_void_ok` 的 straight-line void 表；rotr 在其值表达式里被 leaf 内联）。opt0 1559 指令、opt3 3202 指令(+105%)，opt3 只剩 malloc/free 两个 call，无 g 符号。所以"再加 capped 内联"无对象；真正的杠杆是给现有 v-table 内联加"每函数最多 N 次"预算来降膨胀：交错 15 次 opt0=164，N3=158(−3.7%,+44%)，N4=156(−4.9%,+60%)，full opt3=148(−10%,+105%)。**加速与膨胀不可分离**——要 ≥5% 速度必然 >58.5% 膨胀，无法同时满足 gate。阶段2 终止，回退（未提交），给用户 2 个替代方向。
+  - 阶段3 当前账本（HEAD 808b548，opt0，中位9，boot2 自举）：sha256 235ms/C-O2 79=2.97x；blake2b 165/25=6.60x；aes 349/99=3.53x。C-O2 参照 ~78/25/99。相对 B1(231/170/375)：sha 平、blake2b −2.9%、aes −6.9%（shrink+r13 pin 净效果）。
+  - 复用提示：`inl_void_ok` 接受全 IndexStore/MemberAssign/DerefAssign 的 straight-line void 函数（不检查体内 call——call 靠 inl_build_void 的 inl_expr 做 leaf 内联消除）。opt3 内联在 opt0 之上叠加，默认 opt0 字节不变。
