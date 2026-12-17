@@ -456,6 +456,8 @@ u64 array_elem_size(Ctx* ctx, byte* ty) {
      * self-consistent: the VM strides by one 8-byte slot, C by sizeof(u32). */
     if (en == 3 && ty[1] == 'u' && ty[2] == '3' && ty[3] == '2') { return 8; }
     if (en == 3 && ty[1] == 'i' && ty[2] == '3' && ty[3] == '2') { return 8; }
+    /* Batch 34 S1: v4 vector element -> 16 bytes (2 x i64 lanes). */
+    if (en == 2 && ty[1] == 'v' && ty[2] == '4') { return 16; }
     /* struct element ("[Point; 5]") -> the struct's registered size. This lets
      * struct arrays map onto contiguous full-size elements, matching the C
      * backend's native layout (sizeof(elem) stride) bit-for-bit. */
@@ -494,6 +496,8 @@ u64 size_of_type(Ctx* ctx, byte* ty) {
     }
     if (lx::streq(ty, "byte") != 0 || lx::streq(ty, "u8") != 0) { return 1; }
     if (lx::streq(ty, "i64") != 0 || lx::streq(ty, "u64") != 0) { return 8; }
+    /* Batch 34 S1: v4 = 128-bit vector (2 x i64 lanes) -> 16 bytes. */
+    if (lx::streq(ty, "v4") != 0) { return 16; }
     /* struct name? */
     u64 i = 0;
     while (i < ctx->nsizes) {
@@ -545,6 +549,7 @@ u64 elem_stride(Ctx* ctx, byte* ty) {
         /* compare pointee against known type names */
         if (pn == 4 && ty[0] == 'b' && ty[1] == 'y' && ty[2] == 't' && ty[3] == 'e') { return 1; }
         if (pn == 2 && ty[0] == 'u' && ty[1] == '8') { return 1; }
+        if (pn == 2 && ty[0] == 'v' && ty[1] == '4') { return 16; }
         u64 i = 0;
         while (i < ctx->nsizes) {
             byte* sn = ctx->snames[i];
