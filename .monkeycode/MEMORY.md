@@ -721,3 +721,14 @@ future interactions.
   - 阶段2（Blake2b g 内联限制）：**重要事实更正**——g 在 opt3 下**早已被完全内联**（g 的函数体全是 `IndexStore`（`V[..]=...`），命中 `inl_void_ok` 的 straight-line void 表；rotr 在其值表达式里被 leaf 内联）。opt0 1559 指令、opt3 3202 指令(+105%)，opt3 只剩 malloc/free 两个 call，无 g 符号。所以"再加 capped 内联"无对象；真正的杠杆是给现有 v-table 内联加"每函数最多 N 次"预算来降膨胀：交错 15 次 opt0=164，N3=158(−3.7%,+44%)，N4=156(−4.9%,+60%)，full opt3=148(−10%,+105%)。**加速与膨胀不可分离**——要 ≥5% 速度必然 >58.5% 膨胀，无法同时满足 gate。阶段2 终止，回退（未提交），给用户 2 个替代方向。
   - 阶段3 当前账本（HEAD 808b548，opt0，中位9，boot2 自举）：sha256 235ms/C-O2 79=2.97x；blake2b 165/25=6.60x；aes 349/99=3.53x。C-O2 参照 ~78/25/99。相对 B1(231/170/375)：sha 平、blake2b −2.9%、aes −6.9%（shrink+r13 pin 净效果）。
   - 复用提示：`inl_void_ok` 接受全 IndexStore/MemberAssign/DerefAssign 的 straight-line void 函数（不检查体内 call——call 靠 inl_build_void 的 inl_expr 做 leaf 内联消除）。opt3 内联在 opt0 之上叠加，默认 opt0 字节不变。
+
+[Project Knowledge Summary]
+- Date: 2026-12-17
+- Context: Batch 32（B-a shift 融合 / B-b V[] 基址驻留 / D RSA 基准）
+- Category: Build Methods / Troubleshooting & Debugging
+- Instructions:
+  - B-a（shift imm 融合）：**早已实现**——imm 窥孔 `x_binop_imm_ok` 已含 OP_SHL/OP_SHR（v∈[0,63]），生成 `shl/sar rax, imm`；变量位移用 `cl` 形式。实测三内核常量位移全为 imm、无多余 `mov rcx,imm`。无需改动。
+  - B-b（热点全局 8 字节数组基址驻留 r15，提交 5552844）：每函数选被索引≥8次的 8 字节全局数组，prologue `lea r15,[rip+G]`（callee-saved，存 sret_tmp+40），并把 `base+idx*stride` **融合成单条 `[r15+idx*stride]`**（跳过 per-access 的 `lea rax,[rip+G]`+操作数保存+恢复）。关键：仅把 `lea rax,[rip+G]` 换成 `mov rax,r15` **不省指令**（都 1 条）→ 必须融合进索引寻址才有效。遮蔽局部用 `xloc_find!=0` 排除。收益：blake2b 166→120ms(−27.7%)，SHA/AES 不变（AES 的 mix_columns 恰好 8 次未达阈值内联，非回归）。C 定点/native 三阶段/CTest 16/16 全绿。
+  - D（RSA 2048 modpow 基准，提交 5f628da，选项2 纯 vatr）：examples/rsa_bench.vatr，固定 2048 位奇模数、e=65537，64×64→128 用 32 位拆分、约减用恢复式二进制长除法（免 bignum 除法）、平方-乘法。三后端+独立朴素 C(tests/rsa_ref.c，无 GMP) 校验和均 31 == Python pow。CTest 新增 rsa_bench（第17项）。
+    * Vatric 关键坑：①native `>>` 是算术右移，32 位抽取必须 `&0xFFFFFFFF`；②**无符号比较不能用 (a-b) 的符号位**（|a-b|>2^63 时错），也**不能用 `(a^0x8000..)<(b^0x8000..)` 的符号翻转技巧**（C 后端会把该比较当无符号，结果错）；正确且后端无关的写法：先比较两者最高位，相等再用有符号 `<`（此时有符号=无符号序）；③二进制长除法的 R 需 33 limb（2R 会到 bit2048），且 mod_full 必须遍历全部 `2*NL*64` 位（写 `64*NL` 会漏掉高半）。
+    * 性能（10 次 modpow，boot2，中位9）：native 195ms、C-ref(gcc -O2) 37ms(5.3x)、vatr-C 57ms、VM 4478ms(~121x C-ref；解释器跑 4096 位除法循环，属诊断非 gate)。
