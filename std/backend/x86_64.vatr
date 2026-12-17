@@ -1548,6 +1548,102 @@ void emit_x86_scale_add(ce::Out* o, XLocals* t, u64 stride) {
     }
 }
 
+/* ---- Batch 33 T3: global-array index base residency ----
+ * A global 8/4/2/1-byte array index `G[idx]` currently costs (around the
+ * access):  lea rax,[rip+G]   ; <save base into the depth reg, mov reg,rax>
+ *           <idx -> rax>      ; <restore base into rcx, mov rcx,reg>
+ *           <scaled load/lea via [rcx+rax*scale]>
+ * i.e. 4 base-handling instructions. When the base is a global ARRAY (not a
+ * local shadow, not the r15-resident vbase -- both handled by the caller) and
+ * the element stride is scaled-indexable, emit the base DIRECTLY into the
+ * operand-stack register for the current depth (rbx=depth0, r12=depth1) and
+ * reserve it, so the combine can reference that register directly and drop the
+ * `mov reg,rax` save and the `mov rcx,reg` restore (5 -> 3 instructions per
+ * access). Deeper depths (>=2, push/pop path) and pointer / struct / non-array
+ * bases fall back to the generic base+save path (mode 0). Returns the mode:
+ * 0 = generic (base+save done, combine must restore into rcx),
+ * 1 = base reserved in rbx, 2 = base reserved in r12. */
+u8 x_emit_index_base_reserve(ce::Out* o, XLocals* t, ast::Expr* base, u64 nparams) {
+    if (t->edepth <= 1) {
+        match (*base) {
+            ast::Expr::Var(bn) => {
+                if (xloc_find(t, bn) == 0) {
+                    if (x_is_global(&t->tb, bn) != 0) {
+                        byte* gt = x_global_type(&t->tb, bn);
+                        if (gt[0] == '[') {
+                            u64 st = x_stride(&t->tb, gt);
+                            if (st == 1 || st == 2 || st == 4 || st == 8) {
+                                if (t->edepth == 0) {
+                                    ce::out_str(o, "    lea rbx, [rip + ");
+                                    ce::out_str(o, bn);
+                                    ce::out_str(o, "]\n");
+                                    t->edepth = 1;
+                                    return 1;
+                                }
+                                ce::out_str(o, "    lea r12, [rip + ");
+                                ce::out_str(o, bn);
+                                ce::out_str(o, "]\n");
+                                t->edepth = 2;
+                                return 2;
+                            }
+                        }
+                    }
+                }
+            }
+            _ => { }
+        }
+    }
+    emit_x86_index_base_addr(o, t, base, nparams);
+    emit_op_save(o, t);
+    return 0;
+}
+/* Combine idx (in rax) with the reserved base reg (mode 1/2) or the
+ * generic rcx (mode 0) into an effective ADDRESS in rax. */
+void x_index_combine_addr(ce::Out* o, XLocals* t, u8 mode, u64 stride) {
+    if (mode == 0) {
+        emit_x86_scale_add(o, t, stride);
+        return;
+    }
+    t->edepth = t->edepth - 1;
+    if (mode == 2) {
+        ce::out_str(o, "    lea rax, [r12 + rax*");
+    } else {
+        ce::out_str(o, "    lea rax, [rbx + rax*");
+    }
+    ce::out_u64(o, stride);
+    ce::out_str(o, "]\n");
+}
+/* Combine idx (in rax) with the base into a scaled LOAD in rax. */
+void x_index_combine_load(ce::Out* o, XLocals* t, u8 mode, u64 stride, u8 is_byte) {
+    if (mode == 0) {
+        emit_op_restore_rcx(o, t);
+        if (is_byte != 0) {
+            ce::out_str(o, "    movzx rax, byte ptr [rcx + rax*");
+        } else {
+            ce::out_str(o, "    mov rax, [rcx + rax*");
+        }
+        ce::out_u64(o, stride);
+        ce::out_str(o, "]\n");
+        return;
+    }
+    t->edepth = t->edepth - 1;
+    if (mode == 2) {
+        if (is_byte != 0) {
+            ce::out_str(o, "    movzx rax, byte ptr [r12 + rax*");
+        } else {
+            ce::out_str(o, "    mov rax, [r12 + rax*");
+        }
+    } else {
+        if (is_byte != 0) {
+            ce::out_str(o, "    movzx rax, byte ptr [rbx + rax*");
+        } else {
+            ce::out_str(o, "    mov rax, [rbx + rax*");
+        }
+    }
+    ce::out_u64(o, stride);
+    ce::out_str(o, "]\n");
+}
+
 /* Emit the effective address of `e` into rax (no dereference). */
 void emit_x86_addr(ce::Out* o, XLocals* t, ast::Expr* e, u64 nparams) {
     match (*e) {
@@ -1590,10 +1686,9 @@ void emit_x86_addr(ce::Out* o, XLocals* t, ast::Expr* e, u64 nparams) {
                 emit_x86_expr(o, t, idx, nparams);
                 x_vbase_lea(o, stride);
             } else {
-                emit_x86_index_base_addr(o, t, base, nparams);
-                emit_op_save(o, t);
+                u8 gm = x_emit_index_base_reserve(o, t, base, nparams);
                 emit_x86_expr(o, t, idx, nparams);
-                emit_x86_scale_add(o, t, stride);
+                x_index_combine_addr(o, t, gm, stride);
             }
         }
         ast::Expr::Deref(inner) => {
@@ -1658,19 +1753,9 @@ u8 x_try_fused_index_load(ce::Out* o, XLocals* t, ast::Expr* e, u64 nparams) {
                 }
                 return 1;
             }
-            emit_x86_index_base_addr(o, t, base, nparams);   /* rax = base */
-            emit_op_save(o, t);
+            u8 gm = x_emit_index_base_reserve(o, t, base, nparams);
             emit_x86_expr(o, t, idx, nparams);               /* rax = idx */
-            emit_op_restore_rcx(o, t);                       /* rcx = base */
-            if (is_byte != 0) {
-                ce::out_str(o, "    movzx rax, byte ptr [rcx + rax*");
-                ce::out_u64(o, stride);
-                ce::out_str(o, "]\n");
-            } else {
-                ce::out_str(o, "    mov rax, [rcx + rax*");
-                ce::out_u64(o, stride);
-                ce::out_str(o, "]\n");
-            }
+            x_index_combine_load(o, t, gm, stride, is_byte);
             return 1;
         }
         _ => { return 0; }
@@ -2673,10 +2758,9 @@ void emit_x86_stmt(ce::Out* o, XLocals* t, ast::Stmt* s, u64 nparams) {
                 emit_x86_expr(o, t, idx, nparams);
                 x_vbase_lea(o, stride);
             } else {
-                emit_x86_index_base_addr(o, t, base, nparams);
-                emit_op_save(o, t);
+                u8 gm = x_emit_index_base_reserve(o, t, base, nparams);
                 emit_x86_expr(o, t, idx, nparams);
-                emit_x86_scale_add(o, t, stride);
+                x_index_combine_addr(o, t, gm, stride);
             }
             /* Spill to addr_slot, not save_rcx -- see MemberAssign. When value
              * is a call, emit_x86_call reuses save_rcx and would clobber the
