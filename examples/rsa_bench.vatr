@@ -1,0 +1,182 @@
+/* rsa_bench.vatr -- 2048-bit modular exponentiation (RSA-style modpow).
+ *
+ * Load dimension: 64x64->128 multiplication + carry chains (vs SHA-256's bit
+ * ops / Blake2b's rotates / AES's table lookups). Pure Vatric, no 128-bit type
+ * and no mulhi builtin: the high 64 bits of a*b are reconstructed from a
+ * 32-bit split. Reduction uses restoring binary long division (shift +
+ * conditional subtract), so it needs no bignum division routine either.
+ * Fixed 2048-bit odd modulus, e = 65537.
+ *
+ *   limbs: little-endian u64, NL = 32 (2048 bits).
+ *   checksum = (m^e mod n) low limb & 0xFF  == 31 (matches Python pow / C).
+ *
+ * Two Vatric-specific hazards handled here:
+ *  - native `>>` is arithmetic (sar): every 32-bit extraction masks 0xFFFFFFFF.
+ *  - unsigned compare is done by flipping the sign bit (signed `<` on x^HIB
+ *    equals unsigned order); a naive (a-b) sign test is wrong for |a-b|>2^63. */
+
+[u64; 33] N;     /* modulus, N[32] kept 0 (compare/subtract width) */
+[u64; 32] M;     /* message */
+[u64; 32] AA;    /* mul lhs */
+[u64; 32] BB;    /* mul rhs */
+[u64; 32] RES;   /* accumulator */
+[u64; 64] PG;    /* full 4096-bit product */
+
+/* unsigned a < b, backend-independent: compare the top bits explicitly, then
+ * signed `<` (which equals unsigned order once the top bits agree). Avoids the
+ * sign-flip trick, whose result depends on whether the backend's `<` is signed
+ * or unsigned for the flipped operands. */
+u64 ult(u64 a, u64 b) {
+    u64 ah = (a >> 63) & 1;
+    u64 bh = (b >> 63) & 1;
+    if (ah != bh) {
+        if (ah == 0) { return 1; }
+        return 0;
+    }
+    if (a < b) { return 1; }
+    return 0;
+}
+u64 mullo(u64 a, u64 b) { return a * b; }
+u64 mulhi(u64 a, u64 b) {
+    u64 al = a & 0xFFFFFFFF;
+    u64 ah = (a >> 32) & 0xFFFFFFFF;
+    u64 bl = b & 0xFFFFFFFF;
+    u64 bh = (b >> 32) & 0xFFFFFFFF;
+    u64 ll = al * bl;
+    u64 lh = al * bh;
+    u64 hl = ah * bl;
+    u64 hh = ah * bh;
+    u64 mid = ((ll >> 32) & 0xFFFFFFFF) + (lh & 0xFFFFFFFF) + (hl & 0xFFFFFFFF);
+    return hh + ((lh >> 32) & 0xFFFFFFFF) + ((hl >> 32) & 0xFFFFFFFF) + ((mid >> 32) & 0xFFFFFFFF);
+}
+
+void cpy32(u64* dst, u64* src) {
+    u64 i = 0;
+    while (i < 32) { dst[i] = src[i]; i = i + 1; }
+}
+
+/* PG = AA * BB  (schoolbook, full 4096-bit product; carry kept as clo+chi*2^64). */
+void mul_full() {
+    u64 i = 0;
+    while (i < 64) { PG[i] = 0; i = i + 1; }
+    i = 0;
+    while (i < 32) {
+        u64 clo = 0;
+        u64 chi = 0;
+        u64 j = 0;
+        while (j < 32) {
+            u64 lo = mullo(AA[i], BB[j]);
+            u64 hi = mulhi(AA[i], BB[j]);
+            u64 s = PG[i + j] + lo;
+            u64 c1 = ult(s, PG[i + j]);
+            u64 s2 = s + clo;
+            u64 c2 = ult(s2, s);
+            PG[i + j] = s2;
+            u64 kk = chi + c1 + c2;
+            u64 tl = hi + kk;
+            chi = ult(tl, hi);
+            clo = tl;
+            j = j + 1;
+        }
+        u64 s = PG[i + 32] + clo;
+        u64 c = ult(s, PG[i + 32]);
+        PG[i + 32] = s;
+        c = c + chi;
+        u64 k = i + 33;
+        while (c != 0 && k < 64) {
+            u64 s2 = PG[k] + c;
+            u64 c2 = ult(s2, PG[k]);
+            PG[k] = s2;
+            c = c2;
+            k = k + 1;
+        }
+        i = i + 1;
+    }
+}
+
+/* RES = PG mod N  (restoring binary long division over all 4096 product bits). */
+void mod_full() {
+    [u64; 33] R;
+    u64 i = 0;
+    while (i < 33) { R[i] = 0; i = i + 1; }
+    i64 bit = 64 * 2 * 32 - 1;
+    while (bit >= 0) {
+        u64 bitv = (PG[bit >> 6] >> (bit & 63)) & 1;
+        u64 carry = bitv;
+        u64 k = 0;
+        while (k < 33) {
+            u64 nb2 = (R[k] << 1) | carry;
+            carry = (R[k] >> 63) & 1;
+            R[k] = nb2;
+            k = k + 1;
+        }
+        u8 ge = 0;
+        u8 done = 0;
+        i64 kk = 32;
+        while (kk >= 0) {
+            if (done == 0) {
+                if (R[kk] != N[kk]) {
+                    if (ult(N[kk], R[kk]) != 0) { ge = 1; }
+                    done = 1;
+                }
+            }
+            kk = kk - 1;
+        }
+        if (done == 0) { ge = 1; }
+        if (ge != 0) {
+            u64 borrow = 0;
+            u64 k2 = 0;
+            while (k2 < 33) {
+                u64 d1 = R[k2] - N[k2];
+                u64 b1 = ult(R[k2], N[k2]);
+                u64 d2 = d1 - borrow;
+                u64 b2 = ult(d1, borrow);
+                R[k2] = d2;
+                borrow = b1 + b2;
+                k2 = k2 + 1;
+            }
+        }
+        bit = bit - 1;
+    }
+    u64 z = 0;
+    while (z < 32) { RES[z] = R[z]; z = z + 1; }
+}
+
+/* RES = RES ^ 65537 mod N  (left-to-right square-and-multiply). */
+void modpow() {
+    i64 bit = 16;
+    while (bit >= 0) {
+        cpy32(AA, RES);
+        cpy32(BB, RES);
+        mul_full();
+        mod_full();
+        if (((65537 >> bit) & 1) != 0) {
+            cpy32(AA, RES);
+            cpy32(BB, M);
+            mul_full();
+            mod_full();
+        }
+        bit = bit - 1;
+    }
+}
+
+i64 main() {
+    [u64; 32] nlit = { 0xEBD6DF58BC254559, 0xA9A200190D9EBC49, 0x29539EBAFC48D351, 0x05E4B77EF1BDE827, 0x9678F1D09601C236, 0xE3B25AC2B2C2C2C3, 0xA0C34A2EFCFF0963, 0xBB5606FE289F91C5, 0xCDEC078E9F198F4C, 0x131077FF86C1863F, 0xF8A41471DD616392, 0x0A34FC745A8562CD, 0x6A9D5A8622FA8AAE, 0x2887DDFC0010222D, 0x334FCD9E2459EF51, 0xF8806D0CCD9D702B, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x8000000000000000 };
+    [u64; 32] mlit = { 0x5F426DE3009A1859, 0x574083C408A27214, 0x2E54E5B23B8565D4, 0xC6E1C438F07BE58E, 0x4962AC5A5F7EC936, 0xB55E4D2AADF297A5, 0xA5A021B09A2C9DB3, 0x9985FB1ECAF6C844, 0xF870A6D99E41D013, 0xA535F27811128BD4, 0x9FB08487F3C11FAF, 0x4B1E18FD8C571FC0, 0x283537F4329B0B25, 0xB95A8CC0A392D3D2, 0x6565E3BB4AAF01CC, 0x99F89FDD0E58C142, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000 };
+
+    u64 i = 0;
+    while (i < 32) { N[i] = nlit[i]; M[i] = mlit[i]; i = i + 1; }
+    N[32] = 0;
+
+    u64 rep = 0;
+    u64 ck = 0;
+    while (rep < 10) {
+        u64 z = 0;
+        while (z < 32) { RES[z] = 0; z = z + 1; }
+        RES[0] = 1;
+        modpow();
+        ck = RES[0] & 0xFF;
+        rep = rep + 1;
+    }
+    return ck;
+}

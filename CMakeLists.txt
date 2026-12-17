@@ -120,6 +120,13 @@ add_test(NAME memory_hard
     COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_memory_hard.sh
     $<TARGET_FILE:vatricc> $<TARGET_FILE:vatrvm>)
 
+# RSA-style 2048-bit modpow (multiplication + carry chains): m^65537 mod n for a
+# fixed 2048-bit odd modulus. Native, C, VM and the standalone naive C reference
+# must all give the checksum 31 (== Python pow(m,65537,n) & 0xFF).
+add_test(NAME rsa_bench
+    COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_rsa.sh
+    $<TARGET_FILE:vatricc> $<TARGET_FILE:vatrvm>)
+
 # BLAKE2b-256 compression (pure Vatric): digest of "abc" and "" must match
 # Python hashlib on native, C and VM (exit 238).
 add_test(NAME blake2b
