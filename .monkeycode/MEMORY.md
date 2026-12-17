@@ -745,3 +745,18 @@ future interactions.
     * 重要澄清：**局部数组也并未被“融合成单条”**——后端根本没有 `[rbp+rax*scale]` 路径，局部与全局共用同一套 base-eval+save+restore 开销（只是局部 `lea rax,[rbp-off]`、全局 `lea rax,[rip+G]`）。Batch 27 item3 的“变址融合”= `x_try_fused_index_load` 只把最后 `imul;add;load` 合进 `[reg+idx*scale]`，不消 base 开销。后续若想进一步可对局部数组做同样的“base 直入操作数寄存器”优化。
   - **踩坑（本批最耗时）**：`VATR_OUT` 的**扩展名决定产物类型**——`.s`→汇编文本、`.c`→C、`.vatbc`→字节码、其它（如 `.s2`）→ native 直接 `as`+`ld` 产出 **ELF 可执行文件**。冒烟脚本误用 `$k.s2` 导致产物是 ELF，`as` 再处理失败→内核 exit 127，误判为“新编译器坏了”。教训：原生后端做“生成 .s 再 as/gcc”的冒烟，输出名务必用 `.s`（或看 tests/test_aes.sh：`VATR_OUT=*.s` 再显式 as）。
   - 冒烟基准计时坑：bench 程序用校验和当退出码（非 0），`set -e` 下循环会在第一次非零退出就中断；计时循环须 `prog || true` 或去掉 `set -e`。
+
+[Project Knowledge Summary]
+- Date: 2026-12-17
+- Context: Batch-S1（SIMD 立项：受限 v4 类型 + SSE2 内建；提交 b188abc / 401e564）
+- Category: Architecture / Optimization / Troubleshooting
+- Instructions:
+  - 已落地（自举链全绿，CTest 18/18）：
+    * Step A（b188abc）：`v4` = 128 位（2×i64，16 字节）类型，仅进**尺寸层**——size_of_type/array_elem_size/elem_stride（codegen）+ x_stride/x_sizeof（x86）；std/ 零使用。类型系统是字符串制、std/ 无 typecheck pass，故未知类型默认 size=8，加 v4 只需改尺寸，不需要新关键字/typecheck。
+    * Step B（401e564）：5 个内建 `vadd4/vxor4/vrotr4/vload16/vstore16`，**按名在 Call 处内联展开**（非真实函数；全取 `v4*` 指针参数、void、无 v4 值/运算符语义）。三后端：x86 发 SSE2（paddq/pxor/movdqu；vrotr4=psrlq/psllq/por，n 须字面量；用 movdqu 故**不要求 16 字节对齐**）；C 后端发 GNU vector extension（`typedef unsigned long long __vatr_v4 __attribute__((vector_size(16)))`，无符号 lane 使 `>>` 为逻辑位移）；VM 后端**明确拒绝**（标量解释器无 v4 lowering，报错让用 --target=c/x86）。测试 tests/test_v4.sh：2 路 BLAKE2b G 用 v4 写，与标量 G 逐位一致（C=34==x86=34，非零排除 0 哨兵）。
+    * 注意 cemit 的局部变量声明走 `out_ctype_base`（不是变量名那条），忘加 v4→__vatr_v4 映射会生成 `struct v4 vd;`（gcc “storage size unknown”）。
+  - **关键性能结论（务必记住）**：**SSE2 打不过本编译器的标量 BLAKE2b G**。实测（300 万次迭代=600 万 G，native 与 C 同机）：标量 13ms；内存版 v4 G（vadd4/vxor4/vrotr4 组合）19ms（慢 46%）；融合版全 xmm 的 `g4`（一次 load 6/store 4、全在 xmm 算）也是 19ms（同样慢，已回退未提交）。根因：标量后端把 `rotr(x,n)=((x>>n)&mask)|(x<<(64-n))` 折成**单条 `ror`（1 条）**，而 SSE2 旋转是 `psrlq+psllq+por`（3 条）→ SIMD 的 2 路并行被“旋转 3 倍指令 + 每 op 内存往返”抵消。
+    * 结论：真正提速需 **SSSE3 的 `pshufb` 字节洗牌旋转**（16/24/32 位旋转是字节对齐的，可 1 条 pshufb；63 位仍用移位对）+ **压缩内对角化 shuffle**（4 路）。这是**依赖 SSSE3 的更大工程**，另开 Batch 评估；SSE2-only 不值得再做 blake2b SIMD。
+    * 由此推断：内建 `vadd4` 等对“本来就在内存里批量处理、且旋转不是热点”的负载仍可能有用；但对“旋转主导且标量已 ror 折叠”的 G 无用。
+  - 语言层踩坑：Vatric **不支持逗号分隔的多变量声明**（`i64 a=1,b=2;` → parse error "expected ';' after declaration (near ',')"），每个变量单独一行。
+  - 设计权衡：内建取 `v4*` 指针（无值语义、无 sret、无 SysV 16 字节传参），换来三后端简单与自举零波及；代价是每个 op 内存往返（这正是 G 不快的另一半原因）。若要“值语义 + xmm 跨语句常驻”，需要给后端加 xmm 寄存器分配——更大改动。
