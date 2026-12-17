@@ -632,6 +632,8 @@ struct XLocals {
     byte* pin_name;   /* local pinned to r13 (B2), 0 = none */
     u64 pin_active;
     u64 pin_off;
+    byte* vbase_name; /* hot global 8-byte array whose base lives in r15, 0=none */
+    u64 vbase_active;
 }
 
 u64 xloc_cap() { return 256; }   /* max locals per function (step 2 subset) */
@@ -689,6 +691,8 @@ void xloc_init(XLocals* t) {
     t->pin_name = 0;
     t->pin_active = 0;
     t->pin_off = 0;
+    t->vbase_name = 0;
+    t->vbase_active = 0;
     xtbl_init(&t->tb);
 }
 
@@ -1060,6 +1064,7 @@ void emit_x86_save_callee(ce::Out* o, XLocals* t) {
     if (n >= 1) { ce::out_str(o, "    mov [rbp - "); ce::out_u64(o, t->sret_tmp + 8);  ce::out_str(o, "], rbx\n"); }
     if (n >= 2) { ce::out_str(o, "    mov [rbp - "); ce::out_u64(o, t->sret_tmp + 16); ce::out_str(o, "], r12\n"); }
     if (t->pin_active != 0) { ce::out_str(o, "    mov [rbp - "); ce::out_u64(o, t->sret_tmp + 24); ce::out_str(o, "], r13\n"); }
+    if (t->vbase_active != 0) { ce::out_str(o, "    mov [rbp - "); ce::out_u64(o, t->sret_tmp + 40); ce::out_str(o, "], r15\n"); }
 }
 void emit_x86_restore_callee(ce::Out* o, XLocals* t) {
     u64 n = t->maxdepth;
@@ -1067,6 +1072,7 @@ void emit_x86_restore_callee(ce::Out* o, XLocals* t) {
     if (n >= 1) { ce::out_str(o, "    mov rbx, [rbp - "); ce::out_u64(o, t->sret_tmp + 8);  ce::out_str(o, "]\n"); }
     if (n >= 2) { ce::out_str(o, "    mov r12, [rbp - "); ce::out_u64(o, t->sret_tmp + 16); ce::out_str(o, "]\n"); }
     if (t->pin_active != 0) { ce::out_str(o, "    mov r13, [rbp - "); ce::out_u64(o, t->sret_tmp + 24); ce::out_str(o, "]\n"); }
+    if (t->vbase_active != 0) { ce::out_str(o, "    mov r15, [rbp - "); ce::out_u64(o, t->sret_tmp + 40); ce::out_str(o, "]\n"); }
 }
 
 /* Operand-stack depth analysis (pre-pass). Computes an UPPER BOUND on how many
@@ -1473,7 +1479,44 @@ void emit_x86_store_at(ce::Out* o, byte* ty) {
 
 /* Emit the address of an index base into rax: a pointer base's VALUE is the
  * element-0 address (load it); an array base's address is &base (element 0). */
+/* True if `base` is exactly the cached hot global array (not shadowed by a
+ * local of the same name) -> its address is in r15. */
+u8 x_vbase_base(XLocals* t, ast::Expr* base) {
+    if (t->vbase_active == 0) { return 0; }
+    if (t->vbase_name == 0) { return 0; }
+    match (*base) {
+        ast::Expr::Var(bn) => {
+            if (lx::streq(bn, t->vbase_name) != 0) {
+                if (xloc_find(t, bn) == 0) { return 1; }
+            }
+        }
+        _ => { }
+    }
+    return 0;
+}
+/* rax = idx on entry; emit `rax = r15 + rax*stride` (base already in r15). */
+void x_vbase_lea(ce::Out* o, u64 stride) {
+    if (stride == 2 || stride == 4 || stride == 8) {
+        ce::out_str(o, "    lea rax, [r15 + rax*"); ce::out_u64(o, stride); ce::out_str(o, "]\n");
+    } else if (stride == 1) {
+        ce::out_str(o, "    add rax, r15\n");
+    } else {
+        ce::out_str(o, "    imul rax, "); ce::out_u64(o, stride); ce::out_str(o, "\n    add rax, r15\n");
+    }
+}
 void emit_x86_index_base_addr(ce::Out* o, XLocals* t, ast::Expr* base, u64 nparams) {
+    match (*base) {
+        ast::Expr::Var(vn) => {
+            if (t->vbase_active != 0) {
+                if (t->vbase_name != 0) {
+                    if (lx::streq(vn, t->vbase_name) != 0) {
+                        if (xloc_find(t, vn) == 0) { ce::out_str(o, "    mov rax, r15\n"); return; }
+                    }
+                }
+            }
+        }
+        _ => { }
+    }
     byte* bty = x_type_of(t, base);
     u64 bn = 0;
     while (bty[bn] != 0) { bn = bn + 1; }
@@ -1543,10 +1586,15 @@ void emit_x86_addr(ce::Out* o, XLocals* t, ast::Expr* e, u64 nparams) {
             u64 stride = x_stride(&t->tb, bty);
             /* base address -> rax (pointer value or &array); save it; idx -> rax;
              * then rcx=base and a single scaled lea/add yields base + idx*stride. */
-            emit_x86_index_base_addr(o, t, base, nparams);
-            emit_op_save(o, t);
-            emit_x86_expr(o, t, idx, nparams);
-            emit_x86_scale_add(o, t, stride);
+            if (x_vbase_base(t, base) != 0) {
+                emit_x86_expr(o, t, idx, nparams);
+                x_vbase_lea(o, stride);
+            } else {
+                emit_x86_index_base_addr(o, t, base, nparams);
+                emit_op_save(o, t);
+                emit_x86_expr(o, t, idx, nparams);
+                emit_x86_scale_add(o, t, stride);
+            }
         }
         ast::Expr::Deref(inner) => {
             emit_x86_expr(o, t, inner, nparams);
@@ -1601,6 +1649,15 @@ u8 x_try_fused_index_load(ce::Out* o, XLocals* t, ast::Expr* e, u64 nparams) {
             while (ety[n] != 0) { n = n + 1; }
             if (n == 4 && ety[0] == 'b' && ety[1] == 'y' && ety[2] == 't' && ety[3] == 'e') { is_byte = 1; }
             if (n == 2 && ety[0] == 'u' && ety[1] == '8') { is_byte = 1; }
+            if (x_vbase_base(t, base) != 0) {
+                emit_x86_expr(o, t, idx, nparams);           /* rax = idx */
+                if (is_byte != 0) {
+                    ce::out_str(o, "    movzx rax, byte ptr [r15 + rax*"); ce::out_u64(o, stride); ce::out_str(o, "]\n");
+                } else {
+                    ce::out_str(o, "    mov rax, [r15 + rax*"); ce::out_u64(o, stride); ce::out_str(o, "]\n");
+                }
+                return 1;
+            }
             emit_x86_index_base_addr(o, t, base, nparams);   /* rax = base */
             emit_op_save(o, t);
             emit_x86_expr(o, t, idx, nparams);               /* rax = idx */
@@ -1903,6 +1960,66 @@ void x_pin_pick(XLocals* t, ast::Stmt** body, u64 n) {
         i = i + 1;
     }
     if (bestn != 0) { t->pin_name = bestn; t->pin_off = bestoff; t->pin_active = 1; }
+}
+
+void x_vb_expr(ast::Expr* e, byte* g, u64* cnt) {
+    if (e == 0) { return; }
+    match (*e) {
+        ast::Expr::Index(b, i) => {
+            match (*b) { ast::Expr::Var(bn) => { if (lx::streq(bn, g) != 0) { *cnt = *cnt + 1; } } _ => { } }
+            x_vb_expr(b, g, cnt); x_vb_expr(i, g, cnt);
+        }
+        ast::Expr::Binary(l, o, r) => { x_vb_expr(l, g, cnt); x_vb_expr(r, g, cnt); }
+        ast::Expr::Member(b, f, d) => { x_vb_expr(b, g, cnt); }
+        ast::Expr::Deref(x) => { x_vb_expr(x, g, cnt); }
+        ast::Expr::AddrOf(x) => { x_vb_expr(x, g, cnt); }
+        ast::Expr::Neg(x) => { x_vb_expr(x, g, cnt); }
+        ast::Expr::BitNot(x) => { x_vb_expr(x, g, cnt); }
+        ast::Expr::LogNot(x) => { x_vb_expr(x, g, cnt); }
+        ast::Expr::EnumAsInt(x) => { x_vb_expr(x, g, cnt); }
+        ast::Expr::AsCast(x, ty) => { x_vb_expr(x, g, cnt); }
+        ast::Expr::Call(nm, args, n) => { u64 i = 0; while (i < n) { x_vb_expr(args[i], g, cnt); i = i + 1; } }
+        ast::Expr::EnumConstruct(en, vn, args, n) => { u64 i = 0; while (i < n) { x_vb_expr(args[i], g, cnt); i = i + 1; } }
+        ast::Expr::Path(segs, ns, args, n) => { u64 i = 0; while (i < n) { x_vb_expr(args[i], g, cnt); i = i + 1; } }
+        ast::Expr::ArrayLit(elems, n) => { u64 i = 0; while (i < n) { x_vb_expr(elems[i], g, cnt); i = i + 1; } }
+        _ => { }
+    }
+}
+void x_vb_stmt(ast::Stmt* s, byte* g, u64* cnt) {
+    if (s == 0) { return; }
+    match (*s) {
+        ast::Stmt::VarDecl(nm, ty, init) => { x_vb_expr(init, g, cnt); }
+        ast::Stmt::AssignStmt(nm, v) => { x_vb_expr(v, g, cnt); }
+        ast::Stmt::ReturnStmt(v) => { x_vb_expr(v, g, cnt); }
+        ast::Stmt::ExprStmt(e) => { x_vb_expr(e, g, cnt); }
+        ast::Stmt::IndexStore(b, i, v) => { x_vb_expr(b, g, cnt); x_vb_expr(i, g, cnt); x_vb_expr(v, g, cnt); }
+        ast::Stmt::MemberAssign(b, f, d, v) => { x_vb_expr(b, g, cnt); x_vb_expr(v, g, cnt); }
+        ast::Stmt::DerefAssign(tg, v) => { x_vb_expr(tg, g, cnt); x_vb_expr(v, g, cnt); }
+        ast::Stmt::IfStmt(c, tb, nt, eb, ne) => { x_vb_expr(c, g, cnt); u64 i = 0; while (i < nt) { x_vb_stmt(tb[i], g, cnt); i = i + 1; } i = 0; while (i < ne) { x_vb_stmt(eb[i], g, cnt); i = i + 1; } }
+        ast::Stmt::WhileStmt(c, b, n) => { x_vb_expr(c, g, cnt); u64 i = 0; while (i < n) { x_vb_stmt(b[i], g, cnt); i = i + 1; } }
+        ast::Stmt::ForContinue(st) => { x_vb_stmt(st, g, cnt); }
+        ast::Stmt::BlockStmt(b, n) => { u64 i = 0; while (i < n) { x_vb_stmt(b[i], g, cnt); i = i + 1; } }
+        ast::Stmt::MatchStmt(e, arms, na) => { x_vb_expr(e, g, cnt); u64 i = 0; while (i < na) { ast::MatchArm* ar = arms[i]; u64 k = 0; while (k < ar->nbody) { x_vb_stmt(ar->body[k], g, cnt); k = k + 1; } i = i + 1; } }
+        _ => { }
+    }
+}
+void x_vb_pick(XLocals* t, ast::Program* prog, ast::Stmt** body, u64 n) {
+    t->vbase_active = 0; t->vbase_name = 0;
+    u64 best = 0; byte* bestn = 0;
+    u64 gi = 0;
+    while (gi < prog->nglobals) {
+        byte* gn = prog->globals[gi]->name;
+        byte* gt = prog->globals[gi]->ty;
+        u8 okarr = 0;
+        if (gt[0] == '[') { if (x_stride(&t->tb, gt) == 8) { okarr = 1; } }
+        if (okarr != 0) {
+            u64 cnt = 0; u64 j = 0;
+            while (j < n) { x_vb_stmt(body[j], gn, &cnt); j = j + 1; }
+            if (cnt >= 8 && cnt > best) { best = cnt; bestn = gn; }
+        }
+        gi = gi + 1;
+    }
+    if (bestn != 0) { t->vbase_name = bestn; t->vbase_active = 1; }
 }
 
 void emit_x86_expr(ce::Out* o, XLocals* t, ast::Expr* e, u64 nparams) {
@@ -2552,10 +2669,15 @@ void emit_x86_stmt(ce::Out* o, XLocals* t, ast::Stmt* s, u64 nparams) {
         ast::Stmt::IndexStore(base, idx, value) => {
             byte* bty = x_type_of(t, base);
             u64 stride = x_stride(&t->tb, bty);
-            emit_x86_index_base_addr(o, t, base, nparams);
-            emit_op_save(o, t);
-            emit_x86_expr(o, t, idx, nparams);
-            emit_x86_scale_add(o, t, stride);
+            if (x_vbase_base(t, base) != 0) {
+                emit_x86_expr(o, t, idx, nparams);
+                x_vbase_lea(o, stride);
+            } else {
+                emit_x86_index_base_addr(o, t, base, nparams);
+                emit_op_save(o, t);
+                emit_x86_expr(o, t, idx, nparams);
+                emit_x86_scale_add(o, t, stride);
+            }
             /* Spill to addr_slot, not save_rcx -- see MemberAssign. When value
              * is a call, emit_x86_call reuses save_rcx and would clobber the
              * stashed element address. */
@@ -3054,7 +3176,9 @@ void emit_x86_func(ce::Out* o, ast::FuncDecl* fd, ast::Program* prog) {
      * fixed frame slots, so a callee that clobbers them restores the caller's
      * pending operands. Restored at every epilogue (see restore_callee). */
     x_pin_pick(&locals, fd->body, fd->nbody);
+    x_vb_pick(&locals, prog, fd->body, fd->nbody);
     emit_x86_save_callee(o, &locals);
+    if (locals.vbase_active != 0) { ce::out_str(o, "    lea r15, [rip + "); ce::out_str(o, locals.vbase_name); ce::out_str(o, "]\n"); }
 
     /* Store each incoming register argument into its parameter slot so the
      * body reads params exactly like locals (mov rax, [rbp - off]). For an
