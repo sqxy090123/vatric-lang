@@ -2188,7 +2188,11 @@ void emit_x86_expr(ce::Out* o, XLocals* t, ast::Expr* e, u64 nparams) {
             }
         }
         ast::Expr::Call(name, args, nargs) => {
-            emit_x86_call(o, t, name, args, nargs, nparams);
+            if (x_is_vintrin(name) != 0) {
+                emit_x86_vintrin(o, t, name, args, nargs, nparams);
+            } else {
+                emit_x86_call(o, t, name, args, nargs, nparams);
+            }
         }
         ast::Expr::Binary(lhs, op, rhs) => {
             /* && and || need SHORT-CIRCUIT evaluation (the rhs must not run
@@ -2462,6 +2466,76 @@ void emit_x86_expr(ce::Out* o, XLocals* t, ast::Expr* e, u64 nparams) {
  * of rax after the call would clobber that return value. rcx is spilled to a
  * fixed frame slot (a lone `push rcx` would itself move rsp), which keeps the
  * pending_stack accounting simple. */
+/* Batch 34 S1: SSE2 crypto intrinsics on 2 x i64 lanes (128-bit xmm). They are
+ * recognized by name at Call sites and expanded INLINE (not real functions).
+ * All take pointer args and return void. Semantics (bit-identical to the C and
+ * VM backends): vadd4 = per-lane i64 add (paddq); vxor4 = 128-bit xor (pxor);
+ * vrotr4(d,a,n) = per-lane logical rotate-right of a by literal n; vload16/
+ * vstore16 = 16-byte copy. movdqu is used so no 16-byte alignment is required. */
+u8 x_is_vintrin(byte* name) {
+    if (lx::streq(name, "vload16") != 0) { return 1; }
+    if (lx::streq(name, "vstore16") != 0) { return 1; }
+    if (lx::streq(name, "vxor4") != 0) { return 1; }
+    if (lx::streq(name, "vadd4") != 0) { return 1; }
+    if (lx::streq(name, "vrotr4") != 0) { return 1; }
+    return 0;
+}
+void x_vin_push(ce::Out* o, XLocals* t, ast::Expr* e, u64 nparams) {
+    emit_x86_expr(o, t, e, nparams);
+    ce::out_str(o, "    push rax\n");
+    t->pending_stack = t->pending_stack + 8;
+}
+void x_vin_pop(ce::Out* o, XLocals* t, byte* reg) {
+    ce::out_str(o, "    pop ");
+    ce::out_str(o, reg);
+    ce::out_str(o, "\n");
+    t->pending_stack = t->pending_stack - 8;
+}
+void emit_x86_vintrin(ce::Out* o, XLocals* t, byte* name, ast::Expr** args, u64 nargs, u64 nparams) {
+    if (lx::streq(name, "vxor4") != 0) {
+        x_vin_push(o, t, args[0], nparams);
+        x_vin_push(o, t, args[1], nparams);
+        x_vin_push(o, t, args[2], nparams);
+        x_vin_pop(o, t, "rdx");
+        x_vin_pop(o, t, "rsi");
+        x_vin_pop(o, t, "rdi");
+        ce::out_str(o, "    movdqu xmm0, [rsi]\n    movdqu xmm1, [rdx]\n    pxor xmm0, xmm1\n    movdqu [rdi], xmm0\n");
+        ce::out_str(o, "    xor eax, eax\n");
+        return;
+    }
+    if (lx::streq(name, "vadd4") != 0) {
+        x_vin_push(o, t, args[0], nparams);
+        x_vin_push(o, t, args[1], nparams);
+        x_vin_push(o, t, args[2], nparams);
+        x_vin_pop(o, t, "rdx");
+        x_vin_pop(o, t, "rsi");
+        x_vin_pop(o, t, "rdi");
+        ce::out_str(o, "    movdqu xmm0, [rsi]\n    movdqu xmm1, [rdx]\n    paddq xmm0, xmm1\n    movdqu [rdi], xmm0\n");
+        ce::out_str(o, "    xor eax, eax\n");
+        return;
+    }
+    if (lx::streq(name, "vrotr4") != 0) {
+        i64 n = x_intlit_val(args[2]);
+        x_vin_push(o, t, args[0], nparams);
+        x_vin_push(o, t, args[1], nparams);
+        x_vin_pop(o, t, "rsi");
+        x_vin_pop(o, t, "rdi");
+        ce::out_str(o, "    movdqu xmm0, [rsi]\n    movdqa xmm1, xmm0\n    psrlq xmm1, ");
+        ce::out_i64(o, n);
+        ce::out_str(o, "\n    psllq xmm0, ");
+        ce::out_i64(o, 64 - n);
+        ce::out_str(o, "\n    por xmm0, xmm1\n    movdqu [rdi], xmm0\n");
+        ce::out_str(o, "    xor eax, eax\n");
+        return;
+    }
+    /* vload16 / vstore16: 16-byte copy dst <- src. */
+    x_vin_push(o, t, args[0], nparams);
+    x_vin_push(o, t, args[1], nparams);
+    x_vin_pop(o, t, "rsi");
+    x_vin_pop(o, t, "rdi");
+    ce::out_str(o, "    movdqu xmm0, [rsi]\n    movdqu [rdi], xmm0\n");
+    ce::out_str(o, "    xor eax, eax\n");
+}
 void emit_x86_call(ce::Out* o, XLocals* t, byte* name, ast::Expr** args,
                     u64 nargs, u64 nparams) {
     /* sret: if the callee returns a >16-byte struct, the caller passes a

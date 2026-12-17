@@ -139,6 +139,13 @@ add_test(NAME aes
     COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_aes.sh
     $<TARGET_FILE:vatricc> $<TARGET_FILE:vatrvm>)
 
+# Batch 34 S1 v4 SIMD (SSE2 + GCC vector extension): a 2-way BLAKE2b G using
+# the v4 type + vadd4/vxor4/vrotr4/vload16/vstore16 must be bit-identical to a
+# scalar G on the C and native x86 backends (nonzero, equal exit codes).
+add_test(NAME v4
+    COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_v4.sh
+    $<TARGET_FILE:vatricc> $<TARGET_FILE:vatrvm>)
+
 # >6-argument SysV stack passing: a recursive 8-parameter function (7th/8th
 # args on the stack) must yield 203 on native, C and VM.
 add_test(NAME params8

@@ -1554,6 +1554,18 @@ void emit_expr(VecU8* c, Ctx* ctx, ast::Expr* e) {
             }
         }
         ast::Expr::Call(name, args, nargs) => {
+            /* Batch 34 S1: v4 SIMD intrinsics have no VM lowering (the VM is a
+             * scalar 8-byte-slot interpreter). Reject cleanly; they are only
+             * supported on the C and native x86 backends. */
+            if (lx::streq(name, "vload16") != 0 || lx::streq(name, "vstore16") != 0
+                || lx::streq(name, "vxor4") != 0 || lx::streq(name, "vadd4") != 0
+                || lx::streq(name, "vrotr4") != 0) {
+                if (ctx->has_error == 0) {
+                    ctx->has_error = 1;
+                    ctx->error_msg = "v4 SIMD intrinsics are not supported on the VM backend; compile with --target=c or x86";
+                }
+                return;
+            }
             /* Externs (malloc/free) dispatch through the VM's native registry
              * via CALL_NATIVE; everything else is a normal Vatric CALL. */
             u64 nid = native_lookup(name);

@@ -1,0 +1,90 @@
+/* blake2b_g_v4.vatr -- Batch 34 S1 verification.
+ *
+ * Runs the BLAKE2b G mixing function two ways and asserts they are bit-
+ * identical:
+ *   - g_s: scalar, one (a,b,c,d,x,y) set.
+ *   - g_v: 2-way SIMD via the v4 type + SSE2 intrinsics (vadd4/vxor4/vrotr4/
+ *     vload16/vstore16), packing two independent sets into the two i64 lanes.
+ *
+ * Two distinct input sets are run through g_s separately; the same two sets
+ * are packed lane-wise into v4 values, run through g_v once, then unpacked.
+ * Every output word must match (lane0 == scalar set0, lane1 == scalar set1).
+ *
+ * Exit code: 0 on any mismatch (sentinel); otherwise the fold of the 8 output
+ * words & 0xFF. Because a mismatch returns 0 and a match returns a nonzero
+ * checksum, "exit != 0" proves scalar == v4, and equal exit codes on the C and
+ * x86 backends prove the two SIMD lowerings agree bit-for-bit.
+ *
+ * Compile with the C or x86 backend (the VM backend has no v4 lowering and
+ * rejects these intrinsics by design).
+ */
+
+i64 rotr(i64 x, i64 n) {
+    /* mask-safe logical rotate-right (the backend folds constant-n to `ror`) */
+    i64 m = (1 << (64 - n)) - 1;
+    return ((x >> n) & m) | (x << (64 - n));
+}
+
+void g_s(i64* a, i64* b, i64* c, i64* d, i64 x, i64 y) {
+    a[0] = a[0] + b[0] + x;
+    d[0] = rotr(d[0] ^ a[0], 32);
+    c[0] = c[0] + d[0];
+    b[0] = rotr(b[0] ^ c[0], 24);
+    a[0] = a[0] + b[0] + y;
+    d[0] = rotr(d[0] ^ a[0], 16);
+    c[0] = c[0] + d[0];
+    b[0] = rotr(b[0] ^ c[0], 63);
+}
+
+void g_v(v4* a, v4* b, v4* c, v4* d, v4* x, v4* y) {
+    v4 t;
+    vadd4(a, a, b); vadd4(a, a, x);
+    vxor4(&t, d, a); vrotr4(d, &t, 32);
+    vadd4(c, c, d);
+    vxor4(&t, b, c); vrotr4(b, &t, 24);
+    vadd4(a, a, b); vadd4(a, a, y);
+    vxor4(&t, d, a); vrotr4(d, &t, 16);
+    vadd4(c, c, d);
+    vxor4(&t, b, c); vrotr4(b, &t, 63);
+}
+
+i64 main() {
+    i64 a0 = 0x1234567890ABCDEF; i64 b0 = 0x0FEDCBA987654321;
+    i64 c0 = 0x0011223344556677; i64 d0 = 0x0A0B0C0D0E0F1011;
+    i64 x0 = 0x0123456789ABCDEF; i64 y0 = 0x76543210FEDCBA98;
+
+    i64 a1 = 0x1111222233334444; i64 b1 = 0x5555666677778888;
+    i64 c1 = 0x2222333344445555; i64 d1 = 0x6666777788889999;
+    i64 x1 = 0x0123456789ABCDEF; i64 y1 = 0x76543210FEDCBA98;
+
+    i64 sa0 = a0; i64 sb0 = b0; i64 sc0 = c0; i64 sd0 = d0;
+    g_s(&sa0, &sb0, &sc0, &sd0, x0, y0);
+    i64 sa1 = a1; i64 sb1 = b1; i64 sc1 = c1; i64 sd1 = d1;
+    g_s(&sa1, &sb1, &sc1, &sd1, x1, y1);
+
+    [i64; 2] pa; [i64; 2] pb; [i64; 2] pc; [i64; 2] pd; [i64; 2] px; [i64; 2] py;
+    pa[0] = a0; pa[1] = a1; pb[0] = b0; pb[1] = b1; pc[0] = c0; pc[1] = c1;
+    pd[0] = d0; pd[1] = d1; px[0] = x0; px[1] = x1; py[0] = y0; py[1] = y1;
+
+    v4 va; v4 vb; v4 vc; v4 vd; v4 vx; v4 vy;
+    vload16(&va, &pa[0]); vload16(&vb, &pb[0]); vload16(&vc, &pc[0]);
+    vload16(&vd, &pd[0]); vload16(&vx, &px[0]); vload16(&vy, &py[0]);
+    g_v(&va, &vb, &vc, &vd, &vx, &vy);
+
+    [i64; 2] oa; [i64; 2] ob; [i64; 2] oc; [i64; 2] od;
+    vstore16(&oa[0], &va); vstore16(&ob[0], &vb);
+    vstore16(&oc[0], &vc); vstore16(&od[0], &vd);
+
+    i64 ok = 1;
+    if (oa[0] != sa0) { ok = 0; }
+    if (oa[1] != sa1) { ok = 0; }
+    if (ob[0] != sb0) { ok = 0; }
+    if (ob[1] != sb1) { ok = 0; }
+    if (oc[0] != sc0) { ok = 0; }
+    if (oc[1] != sc1) { ok = 0; }
+    if (od[0] != sd0) { ok = 0; }
+    if (od[1] != sd1) { ok = 0; }
+    if (ok == 0) { return 0; }
+    i64 f = oa[0] ^ oa[1] ^ ob[0] ^ ob[1] ^ oc[0] ^ oc[1] ^ od[0] ^ od[1];
+    return f & 0xFF;
+}
