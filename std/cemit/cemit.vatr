@@ -603,7 +603,12 @@ void emit_c_expr(CEmitCtx* cx, Out* o, ast::Expr* e) {
             }
         }
         ast::Expr::Call(name, args, nargs) => {
-            if (c_is_vintrin(name) != 0) {
+            if (streq_eq(name, "prefetch") != 0) {
+                /* Batch 44: prefetch(ptr, level) -> __builtin_prefetch(ptr,0,3). */
+                out_str(o, "__builtin_prefetch(");
+                if (nargs >= 1) { emit_c_expr(cx, o, args[0]); } else { out_str(o, "0"); }
+                out_str(o, ", 0, 3)");
+            } else if (c_is_vintrin(name) != 0) {
                 emit_c_vintrin(cx, o, name, args, nargs);
             } else {
                 out_str(o, name);

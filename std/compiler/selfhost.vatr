@@ -7854,6 +7854,13 @@ void emit_expr(VecU8* c, Ctx* ctx, Expr* e) {
             }
         }
         Expr::Call(name, args, nargs) => {
+            if (streq(name, "prefetch") != 0) {
+                
+
+                emit_u8(c, op_push_u64());
+                emit_u64(c, 0);
+                return;
+            }
             
 
 
@@ -9965,7 +9972,12 @@ void emit_c_expr(CEmitCtx* cx, Out* o, Expr* e) {
             }
         }
         Expr::Call(name, args, nargs) => {
-            if (c_is_vintrin(name) != 0) {
+            if (streq_eq(name, "prefetch") != 0) {
+                
+                out_str(o, "__builtin_prefetch(");
+                if (nargs >= 1) { emit_c_expr(cx, o, args[0]); } else { out_str(o, "0"); }
+                out_str(o, ", 0, 3)");
+            } else if (c_is_vintrin(name) != 0) {
                 emit_c_vintrin(cx, o, name, args, nargs);
             } else {
                 out_str(o, name);
@@ -12867,7 +12879,17 @@ void emit_x86_expr(Out* o, XLocals* t, Expr* e, u64 nparams) {
             }
         }
         Expr::Call(name, args, nargs) => {
-            if (x_is_vintrin(name) != 0) {
+            if (streq(name, "prefetch") != 0) {
+                
+
+                if (nargs >= 1) { emit_x86_expr(o, t, args[0], nparams); }
+                else { out_str(o, "    xor rax, rax\n"); }
+                i64 lv = 0;
+                if (nargs >= 2) { lv = x_intlit_val(args[1]); }
+                if (lv == 1) { out_str(o, "    prefetcht1 [rax]\n"); }
+                else if (lv == 2) { out_str(o, "    prefetcht2 [rax]\n"); }
+                else { out_str(o, "    prefetcht0 [rax]\n"); }
+            } else if (x_is_vintrin(name) != 0) {
                 emit_x86_vintrin(o, t, name, args, nargs, nparams);
             } else {
                 emit_x86_call(o, t, name, args, nargs, nparams);

@@ -185,6 +185,12 @@ add_test(NAME bench42
     COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/bench42/run.sh check
     $<TARGET_FILE:vatricc>)
 
+# Batch 44: prefetch(ptr,level) hint -- native prefetcht, C __builtin_prefetch,
+# VM no-op; must not change semantics.
+add_test(NAME prefetch
+    COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_prefetch.sh
+    $<TARGET_FILE:vatricc> $<TARGET_FILE:vatrvm>)
+
 # Batch 38: opt3 regression for the cemit inline/enum-match type-loss bug
 # (payload-less enum binding used as an inlined match scrutinee must lower to a
 # value switch, not a bogus `.tag`).

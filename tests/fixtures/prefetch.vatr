@@ -1,0 +1,11 @@
+extern public void* malloc(u64 n);
+i64 main() {
+    i64* p = malloc(4096);
+    p[0] = 0; p[1] = 0;
+    prefetch(p, 0);
+    prefetch(p, 1);
+    prefetch(p, 2);
+    prefetch(p, 9);
+    p[0] = 40; p[1] = 2;
+    return p[0] + p[1];
+}

@@ -2214,7 +2214,17 @@ void emit_x86_expr(ce::Out* o, XLocals* t, ast::Expr* e, u64 nparams) {
             }
         }
         ast::Expr::Call(name, args, nargs) => {
-            if (x_is_vintrin(name) != 0) {
+            if (lx::streq(name, "prefetch") != 0) {
+                /* Batch 44: prefetch(ptr, level) -> prefetcht0/t1/t2 [ptr]
+                 * (level 0/1/2; unknown -> t0). A pure hint: no result. */
+                if (nargs >= 1) { emit_x86_expr(o, t, args[0], nparams); }
+                else { ce::out_str(o, "    xor rax, rax\n"); }
+                i64 lv = 0;
+                if (nargs >= 2) { lv = x_intlit_val(args[1]); }
+                if (lv == 1) { ce::out_str(o, "    prefetcht1 [rax]\n"); }
+                else if (lv == 2) { ce::out_str(o, "    prefetcht2 [rax]\n"); }
+                else { ce::out_str(o, "    prefetcht0 [rax]\n"); }
+            } else if (x_is_vintrin(name) != 0) {
                 emit_x86_vintrin(o, t, name, args, nargs, nparams);
             } else {
                 emit_x86_call(o, t, name, args, nargs, nparams);

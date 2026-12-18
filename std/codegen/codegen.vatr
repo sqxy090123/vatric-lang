@@ -1574,6 +1574,13 @@ void emit_expr(VecU8* c, Ctx* ctx, ast::Expr* e) {
             }
         }
         ast::Expr::Call(name, args, nargs) => {
+            if (lx::streq(name, "prefetch") != 0) {
+                /* Batch 44: prefetch is a pure hint -> no-op on the VM. Push a
+                 * dummy 0 so the enclosing ExprStmt's POP stays balanced. */
+                emit_u8(c, op_push_u64());
+                emit_u64(c, 0);
+                return;
+            }
             /* Batch 34 S1: v4 SIMD intrinsics have no VM lowering (the VM is a
              * scalar 8-byte-slot interpreter). Reject cleanly; they are only
              * supported on the C and native x86 backends. */
