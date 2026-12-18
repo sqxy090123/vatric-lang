@@ -781,3 +781,13 @@ future interactions.
   - 泛型阶段2（单态化）**被母编译器约束阻断，未落地**：给枚举变体 `Expr::Call` 加“显式类型实参”两字段（3→5 payload）后，**C 种子（build/vatricc，源自 src/，不可改）的 typechecker 报 `undefined identifier 'args'/'nargs'`**——即母编译器对“match 臂绑定数 < 变体 payload 数”不支持（前缀绑定只在自举/原生编译器里成立，C 种子不支持）。因此**不能改枚举变体 arity**（会波及 src/ 编译）。注意：`match` 臂少绑字段在 std/ 自举编译器可行（codegen 取 min(nbindings,npayloads)），但母编译器不行——这是硬约束。
   - **正确路线（未实施，留待后续）**：不动 `Expr::Call` arity。turbofish 用 **Program 级旁表**（`Expr** tc_exprs; byte*** tc_args; u64* tc_nt; u64 ntc`）把“调用节点指针 → 显式类型实参”存起来（Program 是 struct，母编译器支持加字段）；单态化 pass 在 resolve_paths 之后、inline 之前，按 `Expr*` 指针查旁表拿类型实参，否则从实参类型推断；mangling `__vatr_g_<name>__<enc>`（`*`→`p`，非字母数字→`_`，多类型 `_` 连接，仅用于生成不反解）；克隆模板体做类型替换（ret/param.ty/VarDecl.ty/AsCast）；按 mangled 名去重；实例化深度上限 64；`match(T)` 在实例化时静态拒绝；产物 `no_inline=1`（opt3 跳过）。局限：模板体内嵌套 turbofish 用推断替代（旁表按原始指针，克隆节点对不上）。
   - 教训：改共享 AST 枚举的**变体 arity** 前，先确认 **C 种子（src/）的 match 绑定**能否容忍少绑字段——它不能。共享 AST 的“加字段”要么加在 struct（安全），要么加在 enum 变体（危险，需同步 src/，但 src/ 禁改）。
+
+[Project Knowledge Summary]
+- Date: 2026-12-18
+- Context: Batch 39 generics phase 2 + phase 3 landed (monomorphization + no_inline)
+- Category: Architecture / Troubleshooting
+- Instructions:
+  - 泛型**已全量落地**：phase1 `bdd2d12`、phase2 单态化 `153691c`、phase3 no_inline `016765d`。单态化在 `std/parser/parser.vatr`（新 pass `mono_program`，main.vatr 在 `resolve_paths` 后调用 `ps::mono_program`）；turbofish 用「调用名编码 `name#T1#T2`」（`#` 不出现在类型名里）绕过母编译器对「枚举变体 match 必须绑满全部 payload」的硬约束（不能改 `Expr::Call` arity）。实例名 `__vatr_g_<name>__<suffix>`（`*`→`p`，多参 `_` 连接），去重、深度限 64、match(T) 拒绝。产物 `no_inline=1`，三处内联准入（`inl_body_ok`/`inl_void_ok`/opt3 单调用 general）都跳过。CTest 21/21，C/native/opt3 三定点 INTACT。
+  - **重大 gotcha（再次确认）：Vatric 的 `&&`/`||` 不短路**——写 `if (p != 0 && f(p))` 在 p==0 时仍会调 f(p) 导致空指针崩溃。判断型守卫一律用嵌套 if。单态化推理里踩过一次（cand[g]!=0 && ast_name_eq(cand[g],...) → 崩溃）。
+  - **x86 原生后端不支持 `as` 强制转换**（`expr as ty` 在 x86 下发 `/* N1: unsupported expr */`，结果为垃圾/0）；C 与 VM 支持。写需三后端一致的用户程序/测试时，避免 `as`（如 `return u64 值;` 从 i64 函数返回即可，无需 `as i64`）。这是既有后端缺口，与本轮无关。
+  - 泛型测试：`tests/test_generics.sh` + `tests/fixtures/generic_sum.vatr`（CTest `generics`）——模板 `sumn<T>` 两实例（推断 i64 + turbofish u64）去重且 C/x86/VM 一致(164)，加 match(T)/深度/无法推断/冲突四类报错用例。
