@@ -803,3 +803,14 @@ future interactions.
   - sizeof：`Program.used_sizeof` 标志（解析到 sizeof 置 1，mono 据此即使无泛型也运行）；`sizeof(T)/sizeof(expr)` 解析为 `Call("sizeof",[StrLit(ty)],1)`，mono 折叠为 `IntLit`（先替换 T 再实例化 struct，struct 大小=`字段数×8`，指针=8，byte/u8=1，i32/u32/f32=4）。复杂表达式 `sizeof(a+b)` 不支持。
   - 调试栈溢出假象：seed 构建的 mother 编译 selfhost 需要大栈（脚本内 `ulimit -s 65536`）；手工直接跑 mother 不设 ulimit 会在 lexer 处 SIGSEGV（栈溢出），别误判为 bug。
   - 测试：`tests/test_generic_struct.sh`(CTest generic_struct)、`tests/test_sizeof.sh`(CTest sizeof)；CTest 现 23 项。三内核 x86 asm 与 Batch-39 **逐字节一致**（无泛型→mono no-op），native opt0 计时不变。
+
+[Project Knowledge Summary]
+- Date: 2026-12-18
+- Context: Batch 41 (speed benchmark + nested generic >> split) landed
+- Category: Architecture / Troubleshooting
+- Instructions:
+  - **嵌套泛型 `A<B<C>>` 的 `>>` 拆分（不改词法）**：lexer 仍把 `>>` 发成 SHR。parser 用 `Parser.pending_gt` 计数器：关闭一个泛型参数列表时，`p_close_generic` 若遇 SHR 则消耗 1 个 `>` 给当前层、`pending_gt++` 欠外层 1 个；遇 pending_gt>0 先还欠账；遇普通 GT 直接消费。`p_typename` 和 `p_turbofish` 的闭合都用它；`parse_stmt` 入口重置 pending_gt。两个泛型声明**前瞻**扫描（`p_generic_decl_ahead`、顶层返回类型检测）改成按深度计数、把 SHR 当 2 个 GT。`mono_type` 找匹配 `>` 用深度计数、按顶层（depth 0）逗号切分类型实参。`x >> 2` 在非泛型上下文不受影响。
+  - **Vatric 结构体字段布局规则**（x86 `xtbl_register`）：字段偏移按 `max(x_sizeof(field.ty), 8)` 递增（所以 byte 字段也占 8 字节槽，嵌套结构体字段占其真实大小），结构体大小=各字段之和。故 `sizeof` 折叠里 struct = `Σ max(field_size,8)`（Batch 41 修正，支持嵌套）；`sizeof(Pair<i64,byte>)=16`、`sizeof(Pair<i64,Pair<i64,byte>>)=24`。
+  - **基准脚本 gotcha**：`set -e` 下 `t=$(median9 ...)` 若 median9 返回被测程序的校验和退出码（非 0，如 239），命令替换的非零会触发 errexit → 脚本静默中止。基准脚本不要用 `set -e`；退出码单独 `prog; rc=$?` 捕获。
+  - Batch 41 基准（mother 由 C 种子构建，等价 boot2，与本机 Release；native/C 中位 9，VM 单次）：sha256 opt0/opt3 native 237/234ms、C-O2 79/79ms；blake2b 103/79、C 25/21；aes 341/306、C 100/99；rsa 189/186、C 58/57。校验和 sha=239 blake=182 aes=185 rsa=31（跨 opt0/opt3/native/C/VM 全一致；rsa=31=Python pow(m,65537,n)&0xFF）。与 Batch 38 无回归。
+  - 新测试：`tests/test_generic_nested.sh`(CTest generic_nested，2/3 层嵌套+`>>`回归)；CTest 现 24 项。
