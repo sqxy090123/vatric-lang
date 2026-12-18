@@ -203,6 +203,13 @@ add_test(NAME cpu_has
     COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_cpu_has.sh
     $<TARGET_FILE:vatricc> $<TARGET_FILE:vatrvm>)
 
+# Batch 45 phase B: AES-NI intrinsics (aesenc/aesenclast/aeskeygenassist). The
+# FIPS-197 AES-128 vector must match software AES and the known answer on both
+# native x86 and C; the VM rejects the intrinsics by design.
+add_test(NAME aes_ni
+    COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_aes_ni.sh
+    $<TARGET_FILE:vatricc>)
+
 # Batch 38: opt3 regression for the cemit inline/enum-match type-loss bug
 # (payload-less enum binding used as an inlined match scrutinee must lower to a
 # value switch, not a bogus `.tag`).

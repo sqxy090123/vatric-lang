@@ -2562,6 +2562,13 @@ u8 x_is_vintrin(byte* name) {
     if (lx::streq(name, "vxor4") != 0) { return 1; }
     if (lx::streq(name, "vadd4") != 0) { return 1; }
     if (lx::streq(name, "vrotr4") != 0) { return 1; }
+    /* Batch 45: AES-NI / SHA-NI crypto intrinsics (pointer-based v4 ops). */
+    if (lx::streq(name, "aesenc") != 0) { return 1; }
+    if (lx::streq(name, "aesenclast") != 0) { return 1; }
+    if (lx::streq(name, "aeskeygenassist") != 0) { return 1; }
+    if (lx::streq(name, "sha256rnds2") != 0) { return 1; }
+    if (lx::streq(name, "sha256msg1") != 0) { return 1; }
+    if (lx::streq(name, "sha256msg2") != 0) { return 1; }
     return 0;
 }
 void x_vin_push(ce::Out* o, XLocals* t, ast::Expr* e, u64 nparams) {
@@ -2610,6 +2617,56 @@ void emit_x86_vintrin(ce::Out* o, XLocals* t, byte* name, ast::Expr** args, u64 
         ce::out_i64(o, 64 - n);
         ce::out_str(o, "\n    por xmm0, xmm1\n    movdqu [rdi], xmm0\n");
         ce::out_str(o, "    xor eax, eax\n");
+        return;
+    }
+    /* Batch 45: AES-NI. aesenc/aesenclast(state,key): state = AESRound(state) XOR
+     * key (in place). xmm0=state, xmm1=key. aesenc does the round; aesenclast
+     * skips MixColumns. dst pointer is args[0], key pointer args[1]. */
+    if (lx::streq(name, "aesenc") != 0 || lx::streq(name, "aesenclast") != 0) {
+        x_vin_push(o, t, args[0], nparams);
+        x_vin_push(o, t, args[1], nparams);
+        x_vin_pop(o, t, "rsi");
+        x_vin_pop(o, t, "rdi");
+        ce::out_str(o, "    movdqu xmm0, [rdi]\n    movdqu xmm1, [rsi]\n    ");
+        if (lx::streq(name, "aesenc") != 0) { ce::out_str(o, "aesenc"); }
+        else { ce::out_str(o, "aesenclast"); }
+        ce::out_str(o, " xmm0, xmm1\n    movdqu [rdi], xmm0\n    xor eax, eax\n");
+        return;
+    }
+    /* aeskeygenassist(dst,key,imm): dst = keygenassist(key, imm8). */
+    if (lx::streq(name, "aeskeygenassist") != 0) {
+        i64 imm = x_intlit_val(args[2]);
+        x_vin_push(o, t, args[0], nparams);
+        x_vin_push(o, t, args[1], nparams);
+        x_vin_pop(o, t, "rsi");
+        x_vin_pop(o, t, "rdi");
+        ce::out_str(o, "    movdqu xmm0, [rsi]\n    aeskeygenassist xmm0, xmm0, ");
+        ce::out_i64(o, imm & 255);
+        ce::out_str(o, "\n    movdqu [rdi], xmm0\n    xor eax, eax\n");
+        return;
+    }
+    /* sha256rnds2(state,msg,k): state = sha256rnds2(state,msg, xmm0=k). The
+     * instruction takes the 3rd operand implicitly from xmm0, so load k there. */
+    if (lx::streq(name, "sha256rnds2") != 0) {
+        x_vin_push(o, t, args[0], nparams);
+        x_vin_push(o, t, args[1], nparams);
+        x_vin_push(o, t, args[2], nparams);
+        x_vin_pop(o, t, "rdx");
+        x_vin_pop(o, t, "rsi");
+        x_vin_pop(o, t, "rdi");
+        ce::out_str(o, "    movdqu xmm1, [rdi]\n    movdqu xmm2, [rsi]\n    movdqu xmm0, [rdx]\n    sha256rnds2 xmm1, xmm2\n    movdqu [rdi], xmm1\n    xor eax, eax\n");
+        return;
+    }
+    /* sha256msg1/msg2(dst,w): dst = msgN(dst, w). xmm0=dst, xmm1=w. */
+    if (lx::streq(name, "sha256msg1") != 0 || lx::streq(name, "sha256msg2") != 0) {
+        x_vin_push(o, t, args[0], nparams);
+        x_vin_push(o, t, args[1], nparams);
+        x_vin_pop(o, t, "rsi");
+        x_vin_pop(o, t, "rdi");
+        ce::out_str(o, "    movdqu xmm0, [rdi]\n    movdqu xmm1, [rsi]\n    ");
+        if (lx::streq(name, "sha256msg1") != 0) { ce::out_str(o, "sha256msg1"); }
+        else { ce::out_str(o, "sha256msg2"); }
+        ce::out_str(o, " xmm0, xmm1\n    movdqu [rdi], xmm0\n    xor eax, eax\n");
         return;
     }
     /* vload16 / vstore16: 16-byte copy dst <- src. */

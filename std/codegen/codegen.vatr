@@ -1600,7 +1600,11 @@ void emit_expr(VecU8* c, Ctx* ctx, ast::Expr* e) {
              * supported on the C and native x86 backends. */
             if (lx::streq(name, "vload16") != 0 || lx::streq(name, "vstore16") != 0
                 || lx::streq(name, "vxor4") != 0 || lx::streq(name, "vadd4") != 0
-                || lx::streq(name, "vrotr4") != 0) {
+                || lx::streq(name, "vrotr4") != 0
+                || lx::streq(name, "aesenc") != 0 || lx::streq(name, "aesenclast") != 0
+                || lx::streq(name, "aeskeygenassist") != 0
+                || lx::streq(name, "sha256rnds2") != 0 || lx::streq(name, "sha256msg1") != 0
+                || lx::streq(name, "sha256msg2") != 0) {
                 if (ctx->has_error == 0) {
                     ctx->has_error = 1;
                     ctx->error_msg = "v4 SIMD intrinsics are not supported on the VM backend; compile with --target=c or x86";

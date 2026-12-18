@@ -487,9 +487,49 @@ u8 c_is_vintrin(byte* name) {
     if (streq_eq(name, "vxor4") != 0) { return 1; }
     if (streq_eq(name, "vadd4") != 0) { return 1; }
     if (streq_eq(name, "vrotr4") != 0) { return 1; }
+    /* Batch 45: AES-NI / SHA-NI. */
+    if (streq_eq(name, "aesenc") != 0) { return 1; }
+    if (streq_eq(name, "aesenclast") != 0) { return 1; }
+    if (streq_eq(name, "aeskeygenassist") != 0) { return 1; }
+    if (streq_eq(name, "sha256rnds2") != 0) { return 1; }
+    if (streq_eq(name, "sha256msg1") != 0) { return 1; }
+    if (streq_eq(name, "sha256msg2") != 0) { return 1; }
     return 0;
 }
 void emit_c_vintrin(CEmitCtx* cx, Out* o, byte* name, ast::Expr** args, u64 nargs) {
+    /* Batch 45: AES-NI / SHA-NI -> prelude helper calls (target-attributed
+     * wrappers around the GCC builtins). */
+    if (streq_eq(name, "aesenc") != 0 || streq_eq(name, "aesenclast") != 0
+        || streq_eq(name, "sha256msg1") != 0 || streq_eq(name, "sha256msg2") != 0) {
+        out_str(o, "__vatr_");
+        out_str(o, name);
+        out_str(o, "((void*)(");
+        emit_c_expr(cx, o, args[0]);
+        out_str(o, "), (void*)(");
+        emit_c_expr(cx, o, args[1]);
+        out_str(o, "))");
+        return;
+    }
+    if (streq_eq(name, "aeskeygenassist") != 0) {
+        out_str(o, "__vatr_aeskeygenassist((void*)(");
+        emit_c_expr(cx, o, args[0]);
+        out_str(o, "), (void*)(");
+        emit_c_expr(cx, o, args[1]);
+        out_str(o, "), ");
+        emit_c_expr(cx, o, args[2]);
+        out_str(o, ")");
+        return;
+    }
+    if (streq_eq(name, "sha256rnds2") != 0) {
+        out_str(o, "__vatr_sha256rnds2((void*)(");
+        emit_c_expr(cx, o, args[0]);
+        out_str(o, "), (void*)(");
+        emit_c_expr(cx, o, args[1]);
+        out_str(o, "), (void*)(");
+        emit_c_expr(cx, o, args[2]);
+        out_str(o, "))");
+        return;
+    }
     out_str(o, "*(__vatr_v4*)(");
     emit_c_expr(cx, o, args[0]);
     if (streq_eq(name, "vxor4") != 0 || streq_eq(name, "vadd4") != 0) {
@@ -1101,6 +1141,18 @@ void emit_c_func(CEmitCtx* cx, Out* o, ast::FuncDecl* fd) {
     out_str(o, "}\n\n");
 }
 
+/* Emit a GCC per-function target attribute: __attribute__((target("FEAT"))) .
+ * The double quotes are written with out_ch so this source file needs no \"
+ * escapes -- the self-hosted Vatric lexer has no \" support (only the C seed
+ * does), so a literal " here would break self-compilation of this file. */
+void c_tattr(Out* o, byte* feat) {
+    out_str(o, "__attribute__((target(");
+    out_ch(o, '"');
+    out_str(o, feat);
+    out_ch(o, '"');
+    out_str(o, "))) ");
+}
+
 /* Emit a full translation unit: includes + struct defs + function defs. */
 void emit_c_program(Out* o, ast::Program* prog) {
     out_str(o, "#include <stdint.h>\n");
@@ -1137,7 +1189,40 @@ void emit_c_program(Out* o, ast::Program* prog) {
     /* Batch 34 S1: 128-bit vector type for the v4 SIMD intrinsics. GNU vector
      * extension -- 'unsigned long long' lanes so >> is a logical per-lane shift
      * (matching the native SSE2 psrlq/psllq). 2 lanes x 8 bytes = 16 bytes. */
-    out_str(o, "typedef unsigned long long __vatr_v4 __attribute__((vector_size(16)));\n\n");
+    out_str(o, "typedef unsigned long long __vatr_v4 __attribute__((vector_size(16), may_alias));\n\n");
+    /* Batch 45: AES-NI / SHA-NI crypto intrinsics. The builtins require the
+     * matching -m flag, but the generated C is compiled without it, so each
+     * wrapper carries a per-function target attribute. AES uses a signed
+     * 2x64 vector; SHA256RNDS2/MSG use a 4x32 vector, and sha256rnds2 takes its
+     * third operand implicitly from xmm0 -- GCC's builtin exposes it as an
+     * explicit 3rd argument. */
+    out_str(o, "typedef long long __vatr_v4s __attribute__((vector_size(16), may_alias));\n");
+    out_str(o, "typedef int __vatr_v4i __attribute__((vector_size(16), may_alias));\n");
+    c_tattr(o, "aes"); out_str(o, "static void __vatr_aesenc(void* s, void* k) { *(__vatr_v4s*)s = __builtin_ia32_aesenc128(*(__vatr_v4s*)s, *(__vatr_v4s*)k); }\n");
+    c_tattr(o, "aes"); out_str(o, "static void __vatr_aesenclast(void* s, void* k) { *(__vatr_v4s*)s = __builtin_ia32_aesenclast128(*(__vatr_v4s*)s, *(__vatr_v4s*)k); }\n");
+    /* aeskeygenassist requires a compile-time 8-bit immediate, but our helper
+     * receives it at runtime; dispatch over the AES Rcon values (each branch
+     * passes a literal to the builtin). Unknown imm -> identity. */
+    c_tattr(o, "aes"); out_str(o, "static void __vatr_aeskeygenassist(void* d, void* k, unsigned long long imm) {\n");
+    out_str(o, "    __vatr_v4s kk = *(__vatr_v4s*)k; __vatr_v4s r = kk;\n");
+    out_str(o, "    switch (imm) {\n");
+    out_str(o, "    case 0x01: r = __builtin_ia32_aeskeygenassist128(kk, 0x01); break;\n");
+    out_str(o, "    case 0x02: r = __builtin_ia32_aeskeygenassist128(kk, 0x02); break;\n");
+    out_str(o, "    case 0x04: r = __builtin_ia32_aeskeygenassist128(kk, 0x04); break;\n");
+    out_str(o, "    case 0x08: r = __builtin_ia32_aeskeygenassist128(kk, 0x08); break;\n");
+    out_str(o, "    case 0x10: r = __builtin_ia32_aeskeygenassist128(kk, 0x10); break;\n");
+    out_str(o, "    case 0x20: r = __builtin_ia32_aeskeygenassist128(kk, 0x20); break;\n");
+    out_str(o, "    case 0x40: r = __builtin_ia32_aeskeygenassist128(kk, 0x40); break;\n");
+    out_str(o, "    case 0x80: r = __builtin_ia32_aeskeygenassist128(kk, 0x80); break;\n");
+    out_str(o, "    case 0x1b: r = __builtin_ia32_aeskeygenassist128(kk, 0x1b); break;\n");
+    out_str(o, "    case 0x36: r = __builtin_ia32_aeskeygenassist128(kk, 0x36); break;\n");
+    out_str(o, "    default: break;\n");
+    out_str(o, "    }\n");
+    out_str(o, "    *(__vatr_v4s*)d = r;\n");
+    out_str(o, "}\n");
+    c_tattr(o, "sha"); out_str(o, "static void __vatr_sha256rnds2(void* s, void* m, void* k) { *(__vatr_v4i*)s = __builtin_ia32_sha256rnds2(*(__vatr_v4i*)s, *(__vatr_v4i*)m, *(__vatr_v4i*)k); }\n");
+    c_tattr(o, "sha"); out_str(o, "static void __vatr_sha256msg1(void* d, void* w) { *(__vatr_v4i*)d = __builtin_ia32_sha256msg1(*(__vatr_v4i*)d, *(__vatr_v4i*)w); }\n");
+    c_tattr(o, "sha"); out_str(o, "static void __vatr_sha256msg2(void* d, void* w) { *(__vatr_v4i*)d = __builtin_ia32_sha256msg2(*(__vatr_v4i*)d, *(__vatr_v4i*)w); }\n\n");
     /* Bit-cast an f64 to its 64-bit IEEE 754 pattern (union, no memcpy/string.h
      * needed). Used by `f64 as u64` to reveal the exact bit representation. */
     out_str(o, "static uint64_t __vatr_f64bits(double d) {\n");
