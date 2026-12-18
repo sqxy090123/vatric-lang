@@ -41,11 +41,13 @@ struct Parser {
     u64 nc;          /* number of consts recorded */
     u64 ccap;
     u64 used_sizeof; /* 1 once a `sizeof(...)` is parsed (Batch 40 phase B) */
+    i64 pending_gt;  /* Batch 41: a SHR (`>>`) inside generic args supplies one
+                      * '>' for the current close and leaves one owed upward. */
 }
 
 Parser* parser_new(mem::Arena* a, lx::VecToken* toks) {
     /* Parser carries `depth` plus the const table: 13 words = 104 bytes. */
-    Parser* p = mem::arena_alloc(a, 112);
+    Parser* p = mem::arena_alloc(a, 120);
     p->toks = toks;
     p->pos = 0;
     p->a = a;
@@ -58,6 +60,7 @@ Parser* parser_new(mem::Arena* a, lx::VecToken* toks) {
     p->nc = 0;
     p->ccap = ccap0;
     p->used_sizeof = 0;
+    p->pending_gt = 0;
     p->err = "";
     p->err_line = 0;
     p->err_found = "";
@@ -1057,6 +1060,7 @@ i64 p_qualified_ty_decl(Parser* p) {
 
 ast::Stmt* parse_stmt(Parser* p) {
     if (p->failed != 0) { return 0; }
+    p->pending_gt = 0;
     lx::Token t = p_peek(p);
 
     /* dereference assignment: `*ptr = value;` */
@@ -1429,6 +1433,16 @@ i64 p_is_scope(Parser* p) {
  * type table (XTbl) -- see identical names. A `T*`/`T**` pointer is handled by
  * the caller (which consumes the '*' tokens after the name); only the name's
  * leading qualification is stripped here. */
+/* Close a generic argument list, tolerating a SHR (`>>`) that supplies two
+ * '>'s: consume one for this list and leave one owed to the enclosing list
+ * (Batch 41 nested generic `>>` split; lexer still emits SHR for `>>`). */
+void p_close_generic(Parser* p) {
+    if (p->pending_gt > 0) { p->pending_gt = p->pending_gt - 1; return; }
+    if (p_check(p, lx::TokenKind::GT) != 0) { p_advance(p); return; }
+    if (p_check(p, lx::TokenKind::SHR) != 0) { p_advance(p); p->pending_gt = p->pending_gt + 1; return; }
+    p_expect(p, lx::TokenKind::GT, "expected '>' after generic arguments");
+}
+
 byte* p_typename(Parser* p) {
     lx::Token first = p_expect(p, lx::TokenKind::IDENT, "expected type name");
     if (p->failed != 0) { return 0; }
@@ -1456,7 +1470,7 @@ byte* p_typename(Parser* p) {
         if (p_match(p, lx::TokenKind::COMMA) != 0) { continue; }
         break;
     }
-    p_expect(p, lx::TokenKind::GT, "expected '>' after generic type arguments");
+    p_close_generic(p);
     if (p->failed != 0) { return 0; }
     return p_join_generic(p->a, base, tys, n);
 }
@@ -1492,20 +1506,22 @@ byte* p_join_generic(mem::Arena* a, byte* base, byte** tys, u64 n) {
 }
 
 /* Lookahead: from the current IDENT (generic base), is this a declaration
- * `Base<...> [*...] name`? (single-level `<>`; EOF/semi/lbrace/SHR abort). */
+ * `Base<...> [*...] name`? Depth-aware so a nested SHR (`>>`) closes two
+ * levels (Batch 41). EOF/semi/lbrace abort. */
 u8 p_generic_decl_ahead(Parser* p) {
-    u64 i = 2; /* skip base IDENT and '<' */
-    lx::TokenKind k = p_tok_at(p, i).kind;
-    while (k != lx::TokenKind::GT && k != lx::TokenKind::EOF &&
-           k != lx::TokenKind::SEMI && k != lx::TokenKind::LBRACE) {
+    u64 i = 1; /* at '<' */
+    i64 depth = 0;
+    while (true) {
+        lx::TokenKind k = p_tok_at(p, i).kind;
+        if (k == lx::TokenKind::EOF || k == lx::TokenKind::SEMI || k == lx::TokenKind::LBRACE) { return 0; }
+        if (k == lx::TokenKind::LT) { depth = depth + 1; }
+        else if (k == lx::TokenKind::GT) { depth = depth - 1; if (depth <= 0) { i = i + 1; break; } }
+        else if (k == lx::TokenKind::SHR) { depth = depth - 2; if (depth <= 0) { i = i + 1; break; } }
         i = i + 1;
-        k = p_tok_at(p, i).kind;
     }
-    if (k != lx::TokenKind::GT) { return 0; }
-    i = i + 1;
-    k = p_tok_at(p, i).kind;
-    while (k == lx::TokenKind::STAR) { i = i + 1; k = p_tok_at(p, i).kind; }
-    if (k == lx::TokenKind::IDENT) { return 1; }
+    lx::TokenKind k2 = p_tok_at(p, i).kind;
+    while (k2 == lx::TokenKind::STAR) { i = i + 1; k2 = p_tok_at(p, i).kind; }
+    if (k2 == lx::TokenKind::IDENT) { return 1; }
     return 0;
 }
 
@@ -1589,7 +1605,7 @@ ast::Expr* p_turbofish(Parser* p, byte* base) {
             break;
         }
     }
-    p_expect(p, lx::TokenKind::GT, "expected '>' after type arguments");
+    p_close_generic(p);
     if (p->failed != 0) { return 0; }
     byte* name = turbofish_name(p->a, base, tys, n);
     p_expect(p, lx::TokenKind::LPAREN, "expected '(' after turbofish type arguments");
@@ -1929,15 +1945,18 @@ ast::Program* parse_program(Parser* p) {
                  * `Pair<i64,i64> name(...)` (func) or `Pair<i64,i64> G [= init];`
                  * (global). Distinguish by the token after the declared name. */
                 if (k0 == lx::TokenKind::IDENT && k1 == lx::TokenKind::LT) {
-                    u64 gi2 = 2;
-                    lx::TokenKind gk = p_tok_at(p, gi2).kind;
-                    while (gk != lx::TokenKind::GT && gk != lx::TokenKind::EOF &&
-                           gk != lx::TokenKind::SEMI && gk != lx::TokenKind::LBRACE) {
+                    u64 gi2 = 1; /* at '<' */
+                    i64 gd = 0;
+                    while (true) {
+                        lx::TokenKind gk = p_tok_at(p, gi2).kind;
+                        if (gk == lx::TokenKind::EOF || gk == lx::TokenKind::SEMI || gk == lx::TokenKind::LBRACE) { gi2 = 0; break; }
+                        if (gk == lx::TokenKind::LT) { gd = gd + 1; }
+                        else if (gk == lx::TokenKind::GT) { gd = gd - 1; if (gd <= 0) { gi2 = gi2 + 1; break; } }
+                        else if (gk == lx::TokenKind::SHR) { gd = gd - 2; if (gd <= 0) { gi2 = gi2 + 1; break; } }
                         gi2 = gi2 + 1;
-                        gk = p_tok_at(p, gi2).kind;
                     }
-                    if (gk == lx::TokenKind::GT) {
-                        u64 gj = gi2 + 1;
+                    if (gi2 != 0) {
+                        u64 gj = gi2;
                         lx::TokenKind jk = p_tok_at(p, gj).kind;
                         while (jk == lx::TokenKind::STAR) { gj = gj + 1; jk = p_tok_at(p, gj).kind; }
                         if (jk == lx::TokenKind::IDENT) {
@@ -2185,8 +2204,14 @@ byte* mono_type(mem::Arena* a, ast::Program* p, MonoInst* mi, byte* ty,
     u8 has_lt = 0;
     while (ty[lt] != 0) { if (ty[lt] == '<') { has_lt = 1; break; } lt = lt + 1; }
     if (has_lt == 0) { return ty; }
-    u64 gt = lt + 1;
-    while (ty[gt] != 0 && ty[gt] != '>') { gt = gt + 1; }
+    /* matching '>' by depth (nested generics; Batch 41) */
+    u64 gt = lt;
+    i64 d = 0;
+    while (ty[gt] != 0) {
+        if (ty[gt] == '<') { d = d + 1; }
+        else if (ty[gt] == '>') { d = d - 1; if (d == 0) { break; } }
+        gt = gt + 1;
+    }
     if (ty[gt] != '>') { return ty; }
     byte* base = mono_substr(a, ty, 0, lt);
     byte* inner = mono_substr(a, ty, lt + 1, gt - (lt + 1));
@@ -2195,11 +2220,15 @@ byte* mono_type(mem::Arena* a, ast::Program* p, MonoInst* mi, byte* ty,
     u64 n = 0;
     u64 start = 0;
     u64 pos = 0;
+    i64 id = 0;
     while (true) {
-        if (inner[pos] == 0 || inner[pos] == ',') {
+        byte c = inner[pos];
+        if (c == '<') { id = id + 1; }
+        else if (c == '>') { id = id - 1; }
+        if (c == 0 || (c == ',' && id == 0)) {
             byte* arg = mono_substr(a, inner, start, pos - start);
             if (n < 16) { args[n] = mono_type(a, p, mi, arg, gps, tas, ngp, depth); n = n + 1; }
-            if (inner[pos] == 0) { break; }
+            if (c == 0) { break; }
             start = pos + 1;
         }
         pos = pos + 1;
@@ -2239,10 +2268,15 @@ i64 mono_sizeof(mem::Arena* a, ast::Program* p, byte* ty) {
     u64 i = 0;
     while (i < p->nstructs) {
         if (ast::ast_name_eq(p->structs[i]->name, ty) != 0) {
-            i64 nf = 0;
+            i64 total = 0;
             u64 f = 0;
-            while (f < p->structs[i]->nfields) { nf = nf + 1; f = f + 1; }
-            return nf * 8;
+            while (f < p->structs[i]->nfields) {
+                i64 fsz = mono_sizeof(a, p, p->structs[i]->fields[f].ty);
+                if (fsz < 8) { fsz = 8; }
+                total = total + fsz;
+                f = f + 1;
+            }
+            return total;
         }
         i = i + 1;
     }

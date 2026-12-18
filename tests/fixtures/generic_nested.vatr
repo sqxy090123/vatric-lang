@@ -1,0 +1,27 @@
+// Nested-generic fixture (Batch 41): `A<B<C>>` with the `>>` lexed as SHR is
+// split in the parser's generic context. Exercises 2-level and 3-level nesting
+// (field read/write through nested structs) plus a plain `x >> 2` shift that
+// must keep working (the SHR split only happens inside generic arguments).
+// 30+5+3 + 2+1+1+0 + (42-42) = 42 -> exit 42.
+
+struct Pair<T, U> { T first; U second; }
+
+i64 main() {
+    Pair<i64, Pair<i64, byte>> p;
+    p.first = 30;
+    p.second.first = 5;
+    p.second.second = 3;
+
+    Pair<i64, Pair<i64, Pair<i64, byte>>> q;
+    q.first = 2;
+    q.second.first = 1;
+    q.second.second.first = 1;
+    q.second.second.second = 0;
+
+    i64 s = 168;
+    i64 shr = s >> 2;   /* plain right shift must still work */
+
+    return p.first + p.second.first + p.second.second
+         + q.first + q.second.first + q.second.second.first + q.second.second.second
+         + (shr - 42);
+}

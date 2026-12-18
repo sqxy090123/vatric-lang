@@ -3,9 +3,7 @@
 # Builds the product compiler (mother) from source, then checks:
 #   - generic_struct.vatr (Pair<T,U> / Triple<T> instances: local field rw,
 #     by-value param+return, 24B sret) exits 42 on C, native x86 and the VM;
-#   - the mangled instance symbols are emitted (no '#', legal C identifiers);
-#   - a nested generic struct (Pair<i64, Pair<i64,byte>>) is rejected (phase A
-#     defers nested `>>`, which lexes as SHR).
+#   - the mangled instance symbols are emitted (no '#', legal C identifiers).
 set -eu
 SRC_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 WORK="$(mktemp -d)"; trap 'rm -rf "$WORK"' EXIT
@@ -38,16 +36,7 @@ done
 if grep -q "__vatr_g_Pair__i64_byte.*#" "$WORK/gs.c"; then fail "illegal '#' in C symbol"; fi
 echo "PASS: mangled struct instances emitted (no '#')"
 
-# nested generic struct -> parse error (phase A limitation)
-cat > "$WORK/nest.vatr" <<'EOF'
-struct Pair<T, U> { T first; U second; }
-i64 main() { Pair<i64, Pair<i64, byte>> p; return 0; }
-EOF
-set +e
-VATR_TARGET=c VATR_IN="$WORK/nest.vatr" VATR_OUT="$WORK/nest.c" "$MOTHER" >"$WORK/nest.log" 2>&1
-rcn=$?
-set -e
-[ "$rcn" -ne 0 ] || fail "nested generic struct: expected failure, got success"
-echo "PASS: nested generic struct rejected"
+# (Nested generic structs like Pair<i64, Pair<i64,byte>> are supported as of
+# Batch 41; see tests/test_generic_nested.sh.)
 
 echo "PASS: generic_struct"
