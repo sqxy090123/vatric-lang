@@ -1,0 +1,25 @@
+/* Batch 42 B: CPU-bound kernel (Vatric). 50M iterations of xorshift64 + an
+ * extra multiply, all in registers (no memory). Seeds from env. Exit = c&0xFF. */
+extern public byte* getenv(byte* name);
+extern public u64 strtoul(byte* s, byte* end, u64 base);
+
+u64 seed_of(byte* nm) { byte* s = getenv(nm); if (s == 0) { return 0; } return strtoul(s, 0, 0); }
+i64 to_exit(u64 c) { u64 m = c & 255; i64 rc = 0; u64 k = 0; while (k < m) { rc = rc + 1; k = k + 1; } return rc; }
+
+i64 main() {
+    u64 seed1 = seed_of("VATR_S1");
+    u64 seed2 = seed_of("VATR_S2");
+    u64 seed3 = seed_of("VATR_S3");
+    u64 x = (seed1 ^ (seed2 << 1) ^ (seed3 << 2)) | 1;
+    u64 I = 50000000;
+    u64 k = 0;
+    while (k < I) {
+        x = x ^ (x << 13);
+        x = x ^ (x >> 7);
+        x = x ^ (x << 17);
+        x = x * 2685821657736338717 + 1;
+        k = k + 1;
+    }
+    u64 c = x ^ (x >> 32) ^ (x >> 16);
+    return to_exit(c);
+}

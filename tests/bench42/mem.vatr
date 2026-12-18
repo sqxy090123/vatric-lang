@@ -1,0 +1,35 @@
+/* Batch 42 A: memory-bound kernel (Vatric). 4MB u64 buffer, 3M random
+ * read-modify-write passes (power-of-two mask => no division). Seeds come from
+ * the environment at runtime (getenv+strtoul) so -O3 cannot constant-fold.
+ * Checksum & 0xFF is the exit code; identical to the C twin. */
+extern public byte* getenv(byte* name);
+extern public u64 strtoul(byte* s, byte* end, u64 base);
+extern public void* malloc(u64 n);
+
+u64 seed_of(byte* nm) { byte* s = getenv(nm); if (s == 0) { return 0; } return strtoul(s, 0, 0); }
+i64 to_exit(u64 c) { u64 m = c & 255; i64 rc = 0; u64 k = 0; while (k < m) { rc = rc + 1; k = k + 1; } return rc; }
+
+i64 main() {
+    u64 seed1 = seed_of("VATR_S1");
+    u64 seed2 = seed_of("VATR_S2");
+    u64 seed3 = seed_of("VATR_S3");
+    u64 N = 524288;            /* 2^19 u64 = 4 MiB */
+    u64 mask = N - 1;
+    u64* buf = malloc(N * 8);
+    u64 i = 0;
+    while (i < N) { buf[i] = (i * 2654435761 + seed1) ^ seed2; i = i + 1; }
+    u64 state = (seed3 ^ 0x9e3779b97f4a7c15) | 1;
+    u64 I = 3000000;
+    u64 k = 0;
+    while (k < I) {
+        state = state * 6364136223846793005 + 1442695040888963407;
+        u64 idx = state & mask;
+        u64 v = buf[idx];
+        v = (v ^ (v >> 17)) * 2685821657736338717 + state;
+        buf[idx] = v;
+        state = state ^ v;
+        k = k + 1;
+    }
+    u64 c = state ^ buf[0] ^ buf[N - 1] ^ buf[N >> 1] ^ buf[12345];
+    return to_exit(c);
+}

@@ -1,0 +1,37 @@
+/* Batch 42 C: mixed kernel (Vatric). Each iteration does an ALU burst
+ * (xorshift64 + multiply); every 64th iteration also does one random
+ * read-modify-write into a 1MB buffer. Seeds from env. Exit = c&0xFF. */
+extern public byte* getenv(byte* name);
+extern public u64 strtoul(byte* s, byte* end, u64 base);
+extern public void* malloc(u64 n);
+
+u64 seed_of(byte* nm) { byte* s = getenv(nm); if (s == 0) { return 0; } return strtoul(s, 0, 0); }
+i64 to_exit(u64 c) { u64 m = c & 255; i64 rc = 0; u64 k = 0; while (k < m) { rc = rc + 1; k = k + 1; } return rc; }
+
+i64 main() {
+    u64 seed1 = seed_of("VATR_S1");
+    u64 seed2 = seed_of("VATR_S2");
+    u64 seed3 = seed_of("VATR_S3");
+    u64 M = 131072;            /* 2^17 u64 = 1 MiB */
+    u64 mask = M - 1;
+    u64* buf = malloc(M * 8);
+    u64 i = 0;
+    while (i < M) { buf[i] = (i * 2246822519 + seed1) ^ seed2; i = i + 1; }
+    u64 state = (seed1 ^ seed2 ^ seed3) | 1;
+    u64 I = 8000000;
+    u64 k = 0;
+    while (k < I) {
+        state = state ^ (state << 13);
+        state = state ^ (state >> 7);
+        state = state ^ (state << 17);
+        state = state * 2685821657736338717 + 1;
+        if ((k & 63) == 0) {
+            u64 idx = state & mask;
+            buf[idx] = buf[idx] ^ state;
+            state = state ^ buf[idx];
+        }
+        k = k + 1;
+    }
+    u64 c = state ^ buf[0] ^ buf[M - 1] ^ buf[7];
+    return to_exit(c);
+}

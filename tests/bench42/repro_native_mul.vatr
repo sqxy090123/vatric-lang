@@ -1,0 +1,36 @@
+/* Batch 42 bug repro: native x86 backend vs C backend disagree on the SAME
+ * source (no C reference needed). Seeds from env; N=4096, I=136 fixed.
+ * Run with:
+ *   VATR_S1=0x12345678 VATR_S2=0x9abcdef0 VATR_S3=0x0f1e2d3c
+ * Emit final `state` (8 bytes) and diff native vs C backend:
+ *   native : 3f...  (first buffer divergence at idx 1939, low 32 same / high 32 wrong)
+ *   C-bknd : ...    (== reference C)
+ * Expected identical bytes; observed differ at iteration 136.
+ */
+extern public byte* getenv(byte* name);
+extern public u64 strtoul(byte* s, byte* end, u64 base);
+extern public void* malloc(u64 n);
+extern public i64 write(i64 fd, u64* b, u64 n);
+
+u64 seed_of(byte* nm) { byte* s = getenv(nm); if (s == 0) { return 0; } return strtoul(s, 0, 0); }
+
+i64 main() {
+    u64 seed1 = seed_of("VATR_S1");
+    u64 seed2 = seed_of("VATR_S2");
+    u64 seed3 = seed_of("VATR_S3");
+    u64 N = 4096; u64 mask = N - 1;
+    u64* buf = malloc(N * 8);
+    u64 i = 0;
+    while (i < N) { buf[i] = (i * 2654435761 + seed1) ^ seed2; i = i + 1; }
+    u64 state = (seed3 ^ 0x9e3779b97f4a7c15) | 1;
+    u64 I = 136; u64 k = 0;
+    while (k < I) {
+        state = state * 6364136223846793005 + 1442695040888963407;
+        u64 idx = state & mask;
+        u64 v = buf[idx];
+        v = (v ^ (v >> 17)) * 2685821657736338717 + state;
+        buf[idx] = v; state = state ^ v; k = k + 1;
+    }
+    write(1, &state, 8);
+    return 0;
+}
