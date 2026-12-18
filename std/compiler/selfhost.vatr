@@ -1801,6 +1801,7 @@ u64 inl_count_calls_prog(Program* p, byte* name) {
 
 u8 inl_body_ok(Program* p, FuncDecl* fd) {
     if (fd->nbody < 1) { return 0; }
+    if (fd->no_inline != 0) { return 0; }
     if (inl_is_struct_ty(p, fd->ret) != 0) { return 0; }
     
 
@@ -1884,6 +1885,7 @@ u64 inl_count_var_stmt(Stmt* s, byte* name) {
 
 u8 inl_void_ok(Program* p, FuncDecl* fd) {
     if (fd->nbody < 1) { return 0; }
+    if (fd->no_inline != 0) { return 0; }
     u64 i = 0;
     while (i < fd->nparams) {
         if (inl_is_struct_ty(p, fd->params[i].ty) != 0) { return 0; }
@@ -2364,6 +2366,7 @@ void inline_program(Arena* a, Program* p, u64 opt) {
             FuncDecl* fd = p->funcs[i];
             u8 ok = 0;
             if (ast_streq(fd->ret, "void") != 0) { ok = 1; }
+            if (fd->no_inline != 0) { ok = 0; }
             if (ok != 0) {
                 if (fd->nbody < 1) { ok = 0; }
             }
@@ -2562,6 +2565,7 @@ u64 hb_count_ret(Stmt* s) {
 
 u8 inl_bleaf_ok(Program* p, FuncDecl* fd) {
     if (fd->nbody < 1) { return 0; }
+    if (fd->no_inline != 0) { return 0; }
     if (ast_streq(fd->ret, "void") != 0) { return 0; }
     if (inl_is_struct_ty(p, fd->ret) != 0) { return 0; }
     u64 rt = 0;
