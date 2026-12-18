@@ -603,7 +603,11 @@ void emit_c_expr(CEmitCtx* cx, Out* o, ast::Expr* e) {
             }
         }
         ast::Expr::Call(name, args, nargs) => {
-            if (streq_eq(name, "prefetch") != 0) {
+            if (streq_eq(name, "alloc_huge") != 0) {
+                out_str(o, "__vatr_alloc_huge(");
+                if (nargs >= 1) { emit_c_expr(cx, o, args[0]); } else { out_str(o, "0"); }
+                out_str(o, ")");
+            } else if (streq_eq(name, "prefetch") != 0) {
                 /* Batch 44: prefetch(ptr, level) -> __builtin_prefetch(ptr,0,3). */
                 out_str(o, "__builtin_prefetch(");
                 if (nargs >= 1) { emit_c_expr(cx, o, args[0]); } else { out_str(o, "0"); }
@@ -1108,6 +1112,16 @@ void emit_c_program(Out* o, ast::Program* prog) {
      * collides with Vatric's EOF token kind), so stdout/fputs are unavailable.
      * A raw write(1, ...) to fd 1 needs no header. */
     out_str(o, "extern long write(int, const void*, unsigned long);\n\n");
+    /* Batch 44: alloc_huge(n) -> mmap MAP_HUGETLB, fall back to a normal anon
+     * mapping, else 0. mmap declared directly (no <sys/mman.h>); MAP_* constants
+     * inlined. MAP_FAILED == (void*)-1. */
+    out_str(o, "extern void* mmap(void*, unsigned long, int, int, int, long);\n");
+    out_str(o, "static void* __vatr_alloc_huge(unsigned long n) {\n");
+    out_str(o, "    void* p = mmap(0, n, 3, 2 | 0x20 | 0x40000, -1, 0);\n");
+    out_str(o, "    if (p == (void*)-1) { p = mmap(0, n, 3, 2 | 0x20, -1, 0); }\n");
+    out_str(o, "    if (p == (void*)-1) { return 0; }\n");
+    out_str(o, "    return p;\n");
+    out_str(o, "}\n\n");
     /* Batch 34 S1: 128-bit vector type for the v4 SIMD intrinsics. GNU vector
      * extension -- 'unsigned long long' lanes so >> is a logical per-lane shift
      * (matching the native SSE2 psrlq/psllq). 2 lanes x 8 bytes = 16 bytes. */

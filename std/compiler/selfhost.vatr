@@ -7854,6 +7854,13 @@ void emit_expr(VecU8* c, Ctx* ctx, Expr* e) {
             }
         }
         Expr::Call(name, args, nargs) => {
+            if (streq(name, "alloc_huge") != 0) {
+                if (ctx->has_error == 0) {
+                    ctx->has_error = 1;
+                    ctx->error_msg = "alloc_huge is not supported on the VM backend; compile with --target=c or x86";
+                }
+                return;
+            }
             if (streq(name, "prefetch") != 0) {
                 
 
@@ -9972,7 +9979,11 @@ void emit_c_expr(CEmitCtx* cx, Out* o, Expr* e) {
             }
         }
         Expr::Call(name, args, nargs) => {
-            if (streq_eq(name, "prefetch") != 0) {
+            if (streq_eq(name, "alloc_huge") != 0) {
+                out_str(o, "__vatr_alloc_huge(");
+                if (nargs >= 1) { emit_c_expr(cx, o, args[0]); } else { out_str(o, "0"); }
+                out_str(o, ")");
+            } else if (streq_eq(name, "prefetch") != 0) {
                 
                 out_str(o, "__builtin_prefetch(");
                 if (nargs >= 1) { emit_c_expr(cx, o, args[0]); } else { out_str(o, "0"); }
@@ -10477,6 +10488,16 @@ void emit_c_program(Out* o, Program* prog) {
 
 
     out_str(o, "extern long write(int, const void*, unsigned long);\n\n");
+    
+
+
+    out_str(o, "extern void* mmap(void*, unsigned long, int, int, int, long);\n");
+    out_str(o, "static void* __vatr_alloc_huge(unsigned long n) {\n");
+    out_str(o, "    void* p = mmap(0, n, 3, 2 | 0x20 | 0x40000, -1, 0);\n");
+    out_str(o, "    if (p == (void*)-1) { p = mmap(0, n, 3, 2 | 0x20, -1, 0); }\n");
+    out_str(o, "    if (p == (void*)-1) { return 0; }\n");
+    out_str(o, "    return p;\n");
+    out_str(o, "}\n\n");
     
 
 
@@ -12879,7 +12900,31 @@ void emit_x86_expr(Out* o, XLocals* t, Expr* e, u64 nparams) {
             }
         }
         Expr::Call(name, args, nargs) => {
-            if (streq(name, "prefetch") != 0) {
+            if (streq(name, "alloc_huge") != 0) {
+                
+
+
+
+
+                if (nargs >= 1) { emit_x86_expr(o, t, args[0], nparams); }
+                else { out_str(o, "    xor eax, eax\n"); }
+                out_str(o, "    mov rsi, rax\n");
+                u64 ok = x_next_label(o);
+                
+                out_str(o, "    xor edi, edi\n    mov edx, 3\n    mov r10, 0x40022\n    mov r8, -1\n    xor r9d, r9d\n    mov eax, 9\n    syscall\n");
+                out_str(o, "    test rax, rax\n    jns .L");
+                out_u64(o, ok);
+                out_str(o, "\n");
+                
+                out_str(o, "    xor edi, edi\n    mov edx, 3\n    mov r10, 0x22\n    mov r8, -1\n    xor r9d, r9d\n    mov eax, 9\n    syscall\n");
+                out_str(o, "    test rax, rax\n    jns .L");
+                out_u64(o, ok);
+                out_str(o, "\n");
+                out_str(o, "    xor eax, eax\n");
+                out_str(o, ".L");
+                out_u64(o, ok);
+                out_str(o, ":\n");
+            } else if (streq(name, "prefetch") != 0) {
                 
 
                 if (nargs >= 1) { emit_x86_expr(o, t, args[0], nparams); }

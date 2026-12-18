@@ -1,0 +1,8 @@
+extern public void* malloc(u64 n);
+i64 main() {
+    i64* p = malloc(2097152);
+    if (p == 0) { return 7; }
+    i64 s = 0; i64 i = 0;
+    while (i < 1000) { p[i] = i * 2654435761; s = s ^ p[i]; i = i + 1; }
+    return s & 255;
+}

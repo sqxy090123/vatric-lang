@@ -1574,6 +1574,13 @@ void emit_expr(VecU8* c, Ctx* ctx, ast::Expr* e) {
             }
         }
         ast::Expr::Call(name, args, nargs) => {
+            if (lx::streq(name, "alloc_huge") != 0) {
+                if (ctx->has_error == 0) {
+                    ctx->has_error = 1;
+                    ctx->error_msg = "alloc_huge is not supported on the VM backend; compile with --target=c or x86";
+                }
+                return;
+            }
             if (lx::streq(name, "prefetch") != 0) {
                 /* Batch 44: prefetch is a pure hint -> no-op on the VM. Push a
                  * dummy 0 so the enclosing ExprStmt's POP stays balanced. */

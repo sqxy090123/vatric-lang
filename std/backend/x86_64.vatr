@@ -2214,7 +2214,31 @@ void emit_x86_expr(ce::Out* o, XLocals* t, ast::Expr* e, u64 nparams) {
             }
         }
         ast::Expr::Call(name, args, nargs) => {
-            if (lx::streq(name, "prefetch") != 0) {
+            if (lx::streq(name, "alloc_huge") != 0) {
+                /* Batch 44: alloc_huge(n) -> mmap with MAP_HUGETLB, fall back to
+                 * a normal anonymous mapping, else return 0. Linux mmap is
+                 * syscall 9: rax=9, rdi=addr(0), rsi=len, rdx=prot(3),
+                 * r10=flags, r8=fd(-1), r9=off(0); returns addr in rax or a
+                 * negative errno. Only rcx/r11 are clobbered by `syscall`. */
+                if (nargs >= 1) { emit_x86_expr(o, t, args[0], nparams); }
+                else { ce::out_str(o, "    xor eax, eax\n"); }
+                ce::out_str(o, "    mov rsi, rax\n");
+                u64 ok = x_next_label(o);
+                /* huge attempt: MAP_PRIVATE|MAP_ANONYMOUS|MAP_HUGETLB = 0x40022 */
+                ce::out_str(o, "    xor edi, edi\n    mov edx, 3\n    mov r10, 0x40022\n    mov r8, -1\n    xor r9d, r9d\n    mov eax, 9\n    syscall\n");
+                ce::out_str(o, "    test rax, rax\n    jns .L");
+                ce::out_u64(o, ok);
+                ce::out_str(o, "\n");
+                /* normal fallback: MAP_PRIVATE|MAP_ANONYMOUS = 0x22 */
+                ce::out_str(o, "    xor edi, edi\n    mov edx, 3\n    mov r10, 0x22\n    mov r8, -1\n    xor r9d, r9d\n    mov eax, 9\n    syscall\n");
+                ce::out_str(o, "    test rax, rax\n    jns .L");
+                ce::out_u64(o, ok);
+                ce::out_str(o, "\n");
+                ce::out_str(o, "    xor eax, eax\n");
+                ce::out_str(o, ".L");
+                ce::out_u64(o, ok);
+                ce::out_str(o, ":\n");
+            } else if (lx::streq(name, "prefetch") != 0) {
                 /* Batch 44: prefetch(ptr, level) -> prefetcht0/t1/t2 [ptr]
                  * (level 0/1/2; unknown -> t0). A pure hint: no result. */
                 if (nargs >= 1) { emit_x86_expr(o, t, args[0], nparams); }

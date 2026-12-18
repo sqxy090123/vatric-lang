@@ -191,6 +191,12 @@ add_test(NAME prefetch
     COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_prefetch.sh
     $<TARGET_FILE:vatricc> $<TARGET_FILE:vatrvm>)
 
+# Batch 44: alloc_huge(n) -> mmap(MAP_HUGETLB) with normal fallback. Data via
+# alloc_huge must match malloc (native & C); the VM rejects with a clear error.
+add_test(NAME alloc_huge
+    COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_alloc_huge.sh
+    $<TARGET_FILE:vatricc> $<TARGET_FILE:vatrvm>)
+
 # Batch 38: opt3 regression for the cemit inline/enum-match type-loss bug
 # (payload-less enum binding used as an inlined match scrutinee must lower to a
 # value switch, not a bogus `.tag`).
