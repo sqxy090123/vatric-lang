@@ -71,6 +71,7 @@ u8 op_igt()      { return 0x15; }
 u8 op_ige()      { return 0x16; }
 u8 op_shl()      { return 0x30; }   /* SHL    -            a,b -> a << (b & 63)   */
 u8 op_shr()      { return 0x31; }   /* SHR    -            a,b -> a >> (b & 63) arithmetic */
+u8 op_ushr()     { return 0x3D; }   /* USHR   -            a,b -> a >> (b & 63) logical   */
 u8 op_bitand()   { return 0x32; }   /* BITAND -            a,b -> a & b           */
 u8 op_bitxor()   { return 0x36; }   /* IXOR   -            a,b -> a ^ b           */
 u8 op_bitor()    { return 0x37; }   /* IOR    -            a,b -> a | b           */
@@ -940,6 +941,24 @@ u8 type_has_u32(byte* ty) {
     return 0;
 }
 
+/* 1 if `ty` is an unsigned integer type (u64/u32/u8/byte): `>>` on these is
+ * logical (USHR). Matches the native and C backends (Batch 44). */
+u8 ty_is_unsigned(byte* ty) {
+    if (ty == 0) { return 0; }
+    if (ty[0] == 'u') { return 1; }
+    if (lx::streq(ty, "byte") != 0) { return 1; }
+    return 0;
+}
+/* Static unsigned-ness of an expression, used to pick USHR vs SHR for `>>`.
+ * A Binary's result type is its lhs type for arithmetic, so recurse on the lhs. */
+u8 expr_unsigned(Ctx* ctx, ast::Expr* e) {
+    if (e == 0) { return 0; }
+    match (*e) {
+        ast::Expr::Binary(bl, bop, br) => { return expr_unsigned(ctx, bl); }
+        _ => { return ty_is_unsigned(expr_type(ctx, e)); }
+    }
+}
+
 u8 op_call_native() { return 0x2C; }   /* CALL_NATIVE nid_lo nid_hi nargs rt */
 
 /* Does this binary opcode need a truncating AND 0xFFFFFFFF to keep a u32
@@ -1539,6 +1558,7 @@ void emit_expr(VecU8* c, Ctx* ctx, ast::Expr* e) {
             emit_expr(c, ctx, lhs);
             emit_expr(c, ctx, rhs);
             u8 bop = binop_opcode(op);
+            if (op == ast::BinOp::OP_SHR && expr_unsigned(ctx, lhs) != 0) { bop = op_ushr(); }
             emit_u8(c, bop);
             /* u32 auto-truncation: the VM stores a u32 in an 8-byte slot as a
              * masked i64, so after an arithmetic op that can exceed 32 bits we

@@ -93,6 +93,7 @@ typedef enum {
     VBC_OP_GET_PAYLOAD = 0x2F, /* field u8, byteoff u8, sz u8  ptr -> value   */
     VBC_OP_SHL = 0x30,       /* -            a,b      -> a << (b & 63)        */
     VBC_OP_SHR = 0x31,       /* -            a,b      -> a >> (b & 63) arith  */
+    VBC_OP_USHR = 0x3D,      /* -            a,b      -> a >> (b & 63) logical */
     VBC_OP_BITAND = 0x32,    /* -            a,b      -> a & b                */
     VBC_OP_IXOR = 0x36,      /* -            a,b      -> a ^ b                */
     VBC_OP_IOR = 0x37,       /* -            a,b      -> a | b                */

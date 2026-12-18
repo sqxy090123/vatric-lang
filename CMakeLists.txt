@@ -178,7 +178,7 @@ add_test(NAME sizeof
 # native vs C backend vs a C twin, full 64-bit compare.
 add_test(NAME u64_arith
     COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_u64_arith.sh
-    $<TARGET_FILE:vatricc>)
+    $<TARGET_FILE:vatricc> $<TARGET_FILE:vatrvm>)
 
 # Batch 42 kernels (mem/cpu/mix): checksum parity C vs Vatric native (no timing).
 add_test(NAME bench42

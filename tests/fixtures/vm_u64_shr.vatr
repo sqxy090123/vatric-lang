@@ -1,0 +1,16 @@
+/* Batch 44: VM-runnable u64 `>>` check. Builds 0x8000000000000000 at runtime,
+ * shifts right 56: LOGICAL -> 0x80 (exit 128); ARITHMETIC (bug) -> 0xFF (255).
+ * Uses only exit code so it runs on the VM (no write/getenv/strtoul natives).
+ * native / C backend / VM must all exit 128.
+ */
+i64 main() {
+    u64 x = 1;
+    u64 i = 0;
+    while (i < 63) { x = x << 1; i = i + 1; }   /* x = 0x8000000000000000 */
+    u64 sh = x >> 56;                           /* logical 0x80, arithmetic 0xFF */
+    u64 m = sh & 255;
+    i64 r = 0;
+    u64 k = 0;
+    while (k < m) { r = r + 1; k = k + 1; }
+    return r;
+}

@@ -253,6 +253,7 @@ static const char *op_name(uint8_t op) {
     case VBC_OP_IGE: return "IGE";
     case VBC_OP_SHL: return "SHL";
     case VBC_OP_SHR: return "SHR";
+    case VBC_OP_USHR: return "USHR";
     case VBC_OP_BITAND: return "BITAND";
     case VBC_OP_IXOR: return "IXOR";
     case VBC_OP_IOR: return "IOR";
@@ -623,6 +624,8 @@ int vatr_vm_run(const VatrVm *vm, int trace, int64_t *ret, VatrError *err) {
          * truncates to 64 bits. */
         case VBC_OP_SHL: { uint64_t a, b; POP2(a, b); PUSH((int64_t)a << (b & 63)); pc += 1; break; }
         case VBC_OP_SHR: { uint64_t a, b; POP2(a, b); PUSH((int64_t)a >> (b & 63)); pc += 1; break; }
+        /* Logical right shift: unsigned value, zero-fill (u64/u32/u8). */
+        case VBC_OP_USHR: { uint64_t a, b; POP2(a, b); PUSH(a >> (b & 63)); pc += 1; break; }
         case VBC_OP_BITAND: { uint64_t a, b; POP2(a, b); PUSH(a & b); pc += 1; break; }
         case VBC_OP_IXOR: { uint64_t a, b; POP2(a, b); PUSH(a ^ b); pc += 1; break; }
         case VBC_OP_IOR: { uint64_t a, b; POP2(a, b); PUSH(a | b); pc += 1; break; }
