@@ -585,6 +585,25 @@ Vatric 的自举不仅是里程碑，更是持续的**自我优化与自我检�
 
 > 注：C 后端由 **C 构建的母编译器**（`mother`）发射 C 源；原生构建的编译器在 `cemit` 的 `out_ctype` 上有一处已知误编译（见 `MEMORY.md`，待修），不影响本基准。VM 的按位运算（`& | ^ << >> ~`）此前 C 种子 codegen 未发射，本次已补齐（`src/ir/vatr_bc.c`；运行时 opcode 早已存在）。
 
+## 优化档位：opt0（默认）与 opt3（性能敏感）
+
+`VATR_OPT` 控制前端优化强度（在 `resolve_paths` 之后、任何后端之前；C / 原生 / VM 三后端共享）：
+
+- **opt0（默认）**：叶函数内联（如 `rotr`）+ 常量折叠 + 死代码消除 + 原生后端操作数栈/循环提升。**编译器自身与自举链始终用 opt0。**
+- **opt3**：额外内联「void 直线型函数」（如 Blake2b `g`）与「单次调用的 void 函数」（如 `aes_encrypt` / `compress`）。这会把原本因调用而无法提升的热循环变成 **call-free**，从而激活 6 寄存器循环提升（promotion）。准入按膨胀 < ~58% 控制，超阈值不内联。
+
+本机实测（单核，native 中位 9；opt3 相对 opt0）：
+
+| 内核 | native opt0 | native opt3 | 变化 | `.s` 膨胀 | vs C-O2 |
+|---|---:|---:|---:|---:|---:|
+| sha256 | 238 ms | 241 ms | ~0% | 0% | ~3.0x |
+| blake2b | 102 ms | 77 ms | **−24.5%** | +50.2% | ~3.1x |
+| aes | 341 ms | 309 ms | **−9.4%** | +3.1% | ~3.1x |
+
+数值 / 密码学等性能敏感内核推荐 `VATR_OPT=3`；三后端校验和在 opt0 / opt3 下一致。
+
+> **已知限制（Case B）：opt3 目前不能用于编译编译器自身，自举链必须 opt0。** 根因是一处 `cemit` + 内联的枚举-match 缺陷：内联某个 helper 后，其体内 `match(<枚举变量>)` 的推断类型丢失，C 后端误发 `(<x>).tag`（`<x>` 非结构体）→ 生成的 C 编译失败（实测在 `emit_x86_expr` 的 `match(op)` 处触发）。数值内核与 `enum_*` / `rand_struct_enum` 等 fixture 在 opt3 下均正确；该缺陷对「内联后 match 作用域绑定作为内层 match scrutinee」这类模式是潜在风险，故**默认仍 opt0**。修掉该缺陷后可再评估「编译器自身 opt3 自举」。
+
 ## v1.2.0：五路径语义一致性（native-consistency）
 
 Vatric 的三大后端在自举编译器下实现了 100% 语义一致。`tests/test_five_paths.sh`（已挂入 CTest，`five_paths`）对同一份源码断言 5 条路径退出码完全相同：
