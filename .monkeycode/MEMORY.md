@@ -760,3 +760,14 @@ future interactions.
     * 由此推断：内建 `vadd4` 等对“本来就在内存里批量处理、且旋转不是热点”的负载仍可能有用；但对“旋转主导且标量已 ror 折叠”的 G 无用。
   - 语言层踩坑：Vatric **不支持逗号分隔的多变量声明**（`i64 a=1,b=2;` → parse error "expected ';' after declaration (near ',')"），每个变量单独一行。
   - 设计权衡：内建取 `v4*` 指针（无值语义、无 sret、无 SysV 16 字节传参），换来三后端简单与自举零波及；代价是每个 op 内存往返（这正是 G 不快的另一半原因）。若要“值语义 + xmm 跨语句常驻”，需要给后端加 xmm 寄存器分配——更大改动。
+
+[Project Knowledge Summary]
+- Date: 2026-12-18
+- Context: Batch 35（GPR RA 停）/ Batch 36（opt3-for-benchmarks）/ Batch 37（cemit 内联-枚举-match 修复，opt3 自举 INTACT）
+- Category: Optimization / Troubleshooting / Architecture
+- Instructions:
+  - Batch 35 GPR RA **停止（不做）**：RA 已被吃满——promotion（call-free 循环 6 个 caller-saved）+ pin（每函数 1 个 r13）+ vbase（r15 全局数组基址）已覆盖；可再分配的仅 r14（+r15 当无 vbase）= +2；caller-saved 跨 call 失效，故“N=5-8”不可行。剩余可 pin 仅第二/第三热局部（compress `i`≈23%、mix_columns `a0/a1`≈20% of 该函数 [rbp-]）→ <30%，边际收益有限。
+  - Batch 36/37 **opt3（VATR_OPT=3）**：前端在 `resolve_paths` 之后、任何后端之前的内联档位（`inline_program(opt)`）。opt0 只内联叶函数（`inl_body_ok`：VarDecl+return 纯表达式，如 rotr）；**opt>=3 额外内联 void 直线型函数**（`inl_void_ok`，如 Blake2b `g`）**+ 单次调用的 void 函数**（如 `aes_encrypt`/`compress`）。内联使原本因 call 无法提升的热循环变 call-free → 激活 6 寄存器 promotion。实测（native 中位9）：blake2b 102→77ms(−24.5%)、.s +50.2%；aes 341→309ms(−9.4%)、+3.1%；sha ~0%（rotr 早已内联）。`xtime`/`gf3` **不可内联**（xtime 有 if/else 且返回值、gf3 调 xtime）。默认仍 opt0。
+  - **Batch 37 真凶 + 修复（关键）**：opt3 编 selfhost.vatr 时 cemit 输出 `switch((<x>).tag)`（x 是 payload-less 枚举、非 struct）→ gcc "request for member 'tag' in something not a structure" → 自举 exit=5（实测在 `emit_x86_expr` 的 `match(op)`，因 `emit_x86_binop` 被内联进来、其 param `op` 被替换成外层 match 的**臂绑定**）。根因：`cemit` 展开 match 臂时**只声明** payload 绑定（`out_ctype(vr->payload_tys[b]) name = (expr).payload...`），却**没把绑定类型 `cectx_vars_add` 进「声明类型环境」**；于是该绑定作内层 match scrutinee 时 `cectx_var_type` 返回 0 → `emit_c_match_head` 默认发 `.tag`。opt0 不炸是因为此时绑定是**未被内联函数的 param**（param 有登记）。修复（选 A：登记类型，非 B）：在绑定声明后 `cectx_vars_add(cx, arm->bindings[b], vr->payload_tys[b])`，并**按臂作用域 `saved_nvars`/restore**（避免同名不同类型 first-wins 误判、且不泄漏）。opt0 输出不变（opt0 下不存在“对简单枚举臂绑定直接 match”的、当前能编过的用例）。声明类型环境是**函数级扁平、first-wins、无 restore**（`cectx_vars_reset(cx,64)` 每函数一次；param/VarDecl 登记），所以按臂 save/restore 是关键。
+  - 验证法（可复现）：最小复现 = `enum BinOp{A,B}` + `enum Expr{Num(i64),Bin(i64,BinOp)}` + `void show(BinOp op){match(op){...}}` 被单调用内联到外层 `match(e){Expr::Bin(l,op)=>{show(op)}}` 的臂里；opt3 编 → 复现 `.tag` 错误。修复后 opt3 自举：C 定点 `sh1.c==sh2.c`、native `stage1.s==stage2.s==stage3.s` 字节一致；三内核 239/182/185 + 全部 enum/globals/consts/array_lit/memory_hard/rand_nest_loop 校验和 opt0==opt3。提交 9917d9d。默认仍 opt0（opt3 仍 opt-in）。
+  - 计时坑重申：bench 用校验和当退出码（非0），`set -e` 会中断计时循环；计时用 `prog || true`。`VATR_OUT` 扩展名决定产物（`.s`=汇编、`.c`=C、`.vatbc`=字节码、其它=直接出 ELF）。
