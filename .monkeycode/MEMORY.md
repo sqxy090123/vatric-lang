@@ -825,3 +825,16 @@ future interactions.
   - **类型敏感代码生成已有先例**：native 后端已用 `x_expr_is_u32` 做 u32 自动截断（`mov eax,eax`）；本次 `>>` 的 u/s 判定是同一思路（按 lhs 静态类型）。`x_type_of(t, expr)` 可解析 Var/Member/Index/Deref/AsCast/Call 的静态类型。
   - 回归测试：`tests/test_u64_arith.sh`(CTest u64_arith，native==C 后端==C twin，全 64 位比较，含 all-ones 逻辑右移 + 乘法边界)；`tests/bench42/run.sh check`(CTest bench42，mem/cpu/mix 校验和一致，不计时)。CTest 现 26 项。
   - 性能（修后，mother=C 种子构建，native/C 中位 9）：mem V 74.3/74.9 vs C-O2 76ms（略快）、cpu 175.1 vs 175、mix 31.2 vs 30.5；≈ gcc -O2，约 2x 于 C-O0。修前后无回归（shr/sar 同指令数）。
+
+[Project Knowledge Summary]
+- Date: 2026-12-18
+- Context: Batch 44 — VM u64>> consistency + prefetch/alloc_huge intrinsics
+- Category: Architecture / Environment
+- Instructions:
+  - **VM u64 `>>` 修复（方案 A，提交 20e8f50）**：VM 运行时值无类型，但**字节码发射器 `std/codegen/codegen.vatr` 有类型**（`expr_type`/`ctx_declare`）。故在发射期按 lhs 静态类型选 opcode：无符号(u64/u32/u8/byte)→新 `USHR`(0x3D)，其余→`SHR`(0x31，算术)。解释器 `src/vm/vatrvm.c`：`VBC_OP_USHR` 逻辑右移 `a>>(b&63)`，`SHR` 保持算术。opcode 枚举在 `include/vatr_bc.h`（加 `VBC_OP_USHR`）。`vm_u64_shr`（0x8000..>>56）在 native/C/VM 均 exit 128。
+  - **VM 字符串模型**：VM 字符串是"VM 区域指针"，`native_string_ok` 校验指针必须落在已注册区域（字符串blob/malloc区），**不是 host char***。因此 host `getenv`/`strtoul` 无法直接作为 VM native（需字符串 FFI 封送重设计）。VM native 仅 print/puts/malloc/free。→ 含 getenv/strtoul 的程序（如 bench42 的 mem/cpu/mix）**无法在 VM 上跑**（已报告，超范围）。VM 的 opcode 0x31 原为算术，已加 USHR 区分。
+  - **按名内建机制**：三个后端在 `Expr::Call` 分派里按函数名识别内建（如 `__vatr_print`、v4 SIMD、`prefetch`、`alloc_huge`），无需声明/类型检查。void 内建在 VM 里要 push 一个占位 0（因为 `ExprStmt` 会 `POP` 一个值）——prefetch 即如此。
+  - **prefetch(ptr,level)（acbca80）**：native 发 `prefetcht0/t1/t2 [rax]`（level 0/1/2，其它→t0）；C 发 `__builtin_prefetch(ptr,0,3)`；VM no-op（push 0）。
+  - **alloc_huge(n)（db3ba21）**：native 用 `syscall`（mmap=9）：`rax=9,rdi=0,rsi=len,rdx=3,r10=flags,r8=-1,r9=0`；先 `MAP_HUGETLB=0x40022`，负 errno(`test rax; jns`)则 `0x22`，再失败 `xor eax,eax`→0。**`syscall` 只破坏 rcx/r11，rsi 等保留**；失败返回 -errno（高位为1，用 `jns` 判成功）。C 后端 prelude 里 `__vatr_alloc_huge`（mmap extern + MAP_* 字面量，`MAP_FAILED==(void*)-1`）。VM 直接报 "not supported"。
+  - 本机 `/proc/meminfo HugePages_Total=0` → alloc_huge 走**回退普通 mmap**（数据正确，校验和==malloc 版）。若要真正 huge page 需 `echo N > /proc/sys/vm/nr_hugepages`（root）。
+  - CTest 现 28 项（新增 u64_arith[含VM]、bench42、prefetch、alloc_huge）。三内核校验和不变（prefetch/alloc_huge 未用于内核）。
