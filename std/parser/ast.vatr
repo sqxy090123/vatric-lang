@@ -98,6 +98,13 @@ struct FuncDecl {
     u64 nparams;
     Stmt** body;
     u64 nbody;
+    /* Batch 39 generics (phase 1): generic type-parameter names (`<T,U>`).
+     * ngparams == 0 for an ordinary function; > 0 marks a generic TEMPLATE
+     * (kept out of Program.funcs, stored in Program.gfuncs). no_inline marks a
+     * monomorphized instance so opt3's inliner leaves it alone. */
+    byte** gparams;
+    u64 ngparams;
+    u64 no_inline;
 }
 
 /* A parsed compilation unit: a list of function declarations and struct
@@ -117,6 +124,11 @@ struct Program {
     u64 nenums;
     GlobalVar** globals;
     u64 nglobals;
+    /* Batch 39 generics: generic function TEMPLATES (ngparams > 0). Kept apart
+     * from `funcs` so the backends never emit a template directly; the mono
+     * pass instantiates them into `funcs`. */
+    FuncDecl** gfuncs;
+    u64 ngfuncs;
 }
 
 /* An enum variant: `Name(payload_ty1, payload_ty2, ...)`. The payload is a

@@ -1239,13 +1239,41 @@ u64 field_cap() { return 128; }   /* max fields per struct / variants per enum (
 u64 param_sz() { return 16; }   /* ast::Param = byte* + byte* */
 u64 body_cap() { return 1024; }   /* max statements per function body (must fit low8/low8_i's ~256 if-branches) */
 u64 ptr_sz() { return 8; }      /* one ast::Stmt* slot */
-u64 funcdecl_sz() { return 48; }/* ast::FuncDecl = 5 words */
-u64 program_sz() { return 64; } /* ast::Program = funcs+nfuncs+structs+nstructs+enums+nenums+globals+nglobals (8*8) */
+u64 funcdecl_sz() { return 72; }/* ast::FuncDecl = 9 words (Batch 39: +gparams,ngparams,no_inline) */
+u64 program_sz() { return 80; } /* ast::Program = 10 words (Batch 39: +gfuncs,ngfuncs) */
+u64 gparam_cap() { return 16; } /* max generic type parameters per function */
+
+/* Parse an optional generic parameter list `'<' IDENT (',' IDENT)* '>'` right
+ * after a function name. Returns the arena array of names and sets *out_n (0 if
+ * no '<' present, i.e. an ordinary function). Used only in declaration
+ * position, where '<' after a function name is unambiguously a generic list. */
+byte** parse_gparams(Parser* p, u64* out_n) {
+    byte** gp = mem::arena_alloc(p->a, gparam_cap() * ptr_sz());
+    u64 n = 0;
+    if (p_check(p, lx::TokenKind::LT) == 0) { *out_n = 0; return gp; }
+    p_advance(p); /* '<' */
+    while (true) {
+        lx::Token t = p_expect(p, lx::TokenKind::IDENT, "expected generic type parameter");
+        if (p->failed != 0) { *out_n = 0; return gp; }
+        if (n >= gparam_cap()) {
+            p_error(p, "too many generic parameters (max 16)", t);
+            *out_n = 0;
+            return gp;
+        }
+        gp[n] = t.value;
+        n = n + 1;
+        if (p_match(p, lx::TokenKind::COMMA) != 0) { continue; }
+        break;
+    }
+    p_expect(p, lx::TokenKind::GT, "expected '>' after generic parameters");
+    *out_n = n;
+    return gp;
+}
 
 /* func IDENT '(' params? ')' '{' stmt* '}'  (params: `type name` comma-list) */
 /* Shared tail of both function forms: `( params ) { body }` -> FuncDecl.
  * `name` and `ret` are already consumed/resolved by the caller. */
-ast::FuncDecl* parse_func_tail(Parser* p, byte* name, byte* ret) {
+ast::FuncDecl* parse_func_tail(Parser* p, byte* name, byte* ret, byte** gp, u64 ngp) {
     p_expect(p, lx::TokenKind::LPAREN, "expected '(' after function name");
     if (p->failed != 0) { return 0; }
 
@@ -1316,6 +1344,9 @@ ast::FuncDecl* parse_func_tail(Parser* p, byte* name, byte* ret) {
     fd->nparams = nparams;
     fd->body = body;
     fd->nbody = nbody;
+    fd->gparams = gp;
+    fd->ngparams = ngp;
+    fd->no_inline = 0;
     return fd;
 }
 
@@ -1329,7 +1360,9 @@ ast::FuncDecl* parse_func(Parser* p) {
     }
     p_advance(p);
     lx::Token name = p_expect(p, lx::TokenKind::IDENT, "expected function name");
-    return parse_func_tail(p, name.value, "");
+    u64 ngp = 0;
+    byte** gp = parse_gparams(p, &ngp);
+    return parse_func_tail(p, name.value, "", gp, ngp);
 }
 
 /* C-style form: `RetType name(params) { body }` (explicit return type). The
@@ -1342,7 +1375,9 @@ ast::FuncDecl* parse_cfunc(Parser* p) {
     byte* ret_ty = p_tyref(p);
     lx::Token name = p_expect(p, lx::TokenKind::IDENT, "expected function name");
     if (p->failed != 0) { return 0; }
-    return parse_func_tail(p, name.value, ret_ty);
+    u64 ngp = 0;
+    byte** gp = parse_gparams(p, &ngp);
+    return parse_func_tail(p, name.value, ret_ty, gp, ngp);
 }
 
 /* Lookahead: is the current token the scope-resolution '::'? Used to decide
@@ -1646,7 +1681,7 @@ ast::Program* parse_program(Parser* p) {
                     byte* qty = p_tyref(p);
                     lx::Token qname = p_expect(p, lx::TokenKind::IDENT, "expected declaration name");
                     if (p->failed == 0 && p_check(p, lx::TokenKind::LPAREN) != 0) {
-                        ast::FuncDecl* fd = parse_func_tail(p, qname.value, qty);
+                        ast::FuncDecl* fd = parse_func_tail(p, qname.value, qty, 0, 0);
                         if (fd != 0) {
                             funcs[n] = fd;
                             n = n + 1;
@@ -1691,6 +1726,13 @@ ast::Program* parse_program(Parser* p) {
                     k4 == lx::TokenKind::LPAREN) {
                     is_cfunc = 1;
                 }
+                /* Generic function: `Type name<T,...>(...)` or `Type* name<T,...>(...)`.
+                 * A '<' right after the declarator name is unambiguous here (a
+                 * top-level declaration cannot be an expression / comparison). */
+                if (k0 == lx::TokenKind::IDENT && k1 == lx::TokenKind::IDENT &&
+                    k2 == lx::TokenKind::LT) { is_cfunc = 1; }
+                if (k0 == lx::TokenKind::IDENT && k1 == lx::TokenKind::STAR &&
+                    k2 == lx::TokenKind::IDENT && k3 == lx::TokenKind::LT) { is_cfunc = 1; }
                 /* Global variable: `Type Name = init;` or `Type Name;` (also
                  * `Type* Name`). Distinguished from a C-style function (which
                  * has '(' after the name) by '=' or ';' following the name. */
@@ -1732,6 +1774,24 @@ ast::Program* parse_program(Parser* p) {
         if (p->pos == pos_before) { p_advance(p); }
         if (p_check(p, lx::TokenKind::EOF) != 0) { break; }
     }
+    /* Batch 39: partition generic TEMPLATES (ngparams > 0) out of `funcs` into
+     * `gfuncs`, compacting `funcs` in place. The backends iterate `funcs` and so
+     * never emit a template; the mono pass instantiates templates into `funcs`. */
+    ast::FuncDecl** gfuncs = mem::arena_alloc(p->a, p->toks->length * ptr_sz());
+    u64 ngf = 0;
+    u64 fi = 0;
+    u64 fkeep = 0;
+    while (fi < n) {
+        if (funcs[fi]->ngparams > 0) {
+            gfuncs[ngf] = funcs[fi];
+            ngf = ngf + 1;
+        } else {
+            funcs[fkeep] = funcs[fi];
+            fkeep = fkeep + 1;
+        }
+        fi = fi + 1;
+    }
+    n = fkeep;
     ast::Program* prog = mem::arena_alloc(p->a, program_sz());
     prog->funcs = funcs;
     prog->nfuncs = n;
@@ -1741,5 +1801,7 @@ ast::Program* parse_program(Parser* p) {
     prog->nenums = nenums;
     prog->globals = globals;
     prog->nglobals = ng;
+    prog->gfuncs = gfuncs;
+    prog->ngfuncs = ngf;
     return prog;
 }

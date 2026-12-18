@@ -699,6 +699,13 @@ struct FuncDecl {
     u64 nparams;
     Stmt** body;
     u64 nbody;
+    
+
+
+
+    byte** gparams;
+    u64 ngparams;
+    u64 no_inline;
 }
 
 
@@ -718,6 +725,11 @@ struct Program {
     u64 nenums;
     GlobalVar** globals;
     u64 nglobals;
+    
+
+
+    FuncDecl** gfuncs;
+    u64 ngfuncs;
 }
 
 
@@ -4624,13 +4636,41 @@ u64 field_cap() { return 128; }
 u64 param_sz() { return 16; }   
 u64 body_cap() { return 1024; }   
 u64 ptr_sz() { return 8; }      
-u64 funcdecl_sz() { return 48; }
-u64 program_sz() { return 64; } 
+u64 funcdecl_sz() { return 72; }
+u64 program_sz() { return 80; } 
+u64 gparam_cap() { return 16; } 
 
 
 
 
-FuncDecl* parse_func_tail(Parser* p, byte* name, byte* ret) {
+
+byte** parse_gparams(Parser* p, u64* out_n) {
+    byte** gp = arena_alloc(p->a, gparam_cap() * ptr_sz());
+    u64 n = 0;
+    if (p_check(p, TokenKind::LT) == 0) { *out_n = 0; return gp; }
+    p_advance(p); 
+    while (true) {
+        Token t = p_expect(p, TokenKind::IDENT, "expected generic type parameter");
+        if (p->failed != 0) { *out_n = 0; return gp; }
+        if (n >= gparam_cap()) {
+            p_error(p, "too many generic parameters (max 16)", t);
+            *out_n = 0;
+            return gp;
+        }
+        gp[n] = t.value;
+        n = n + 1;
+        if (p_match(p, TokenKind::COMMA) != 0) { continue; }
+        break;
+    }
+    p_expect(p, TokenKind::GT, "expected '>' after generic parameters");
+    *out_n = n;
+    return gp;
+}
+
+
+
+
+FuncDecl* parse_func_tail(Parser* p, byte* name, byte* ret, byte** gp, u64 ngp) {
     p_expect(p, TokenKind::LPAREN, "expected '(' after function name");
     if (p->failed != 0) { return 0; }
 
@@ -4701,6 +4741,9 @@ FuncDecl* parse_func_tail(Parser* p, byte* name, byte* ret) {
     fd->nparams = nparams;
     fd->body = body;
     fd->nbody = nbody;
+    fd->gparams = gp;
+    fd->ngparams = ngp;
+    fd->no_inline = 0;
     return fd;
 }
 
@@ -4714,7 +4757,9 @@ FuncDecl* parse_func(Parser* p) {
     }
     p_advance(p);
     Token name = p_expect(p, TokenKind::IDENT, "expected function name");
-    return parse_func_tail(p, name.value, "");
+    u64 ngp = 0;
+    byte** gp = parse_gparams(p, &ngp);
+    return parse_func_tail(p, name.value, "", gp, ngp);
 }
 
 
@@ -4727,7 +4772,9 @@ FuncDecl* parse_cfunc(Parser* p) {
     byte* ret_ty = p_tyref(p);
     Token name = p_expect(p, TokenKind::IDENT, "expected function name");
     if (p->failed != 0) { return 0; }
-    return parse_func_tail(p, name.value, ret_ty);
+    u64 ngp = 0;
+    byte** gp = parse_gparams(p, &ngp);
+    return parse_func_tail(p, name.value, ret_ty, gp, ngp);
 }
 
 
@@ -5031,7 +5078,7 @@ Program* parse_program(Parser* p) {
                     byte* qty = p_tyref(p);
                     Token qname = p_expect(p, TokenKind::IDENT, "expected declaration name");
                     if (p->failed == 0 && p_check(p, TokenKind::LPAREN) != 0) {
-                        FuncDecl* fd = parse_func_tail(p, qname.value, qty);
+                        FuncDecl* fd = parse_func_tail(p, qname.value, qty, 0, 0);
                         if (fd != 0) {
                             funcs[n] = fd;
                             n = n + 1;
@@ -5079,6 +5126,13 @@ Program* parse_program(Parser* p) {
                 
 
 
+                if (k0 == TokenKind::IDENT && k1 == TokenKind::IDENT &&
+                    k2 == TokenKind::LT) { is_cfunc = 1; }
+                if (k0 == TokenKind::IDENT && k1 == TokenKind::STAR &&
+                    k2 == TokenKind::IDENT && k3 == TokenKind::LT) { is_cfunc = 1; }
+                
+
+
                 TokenKind g2 = TokenKind::EOF;
                 if (p->pos + 2 < p->toks->length) { g2 = p->toks->data[p->pos + 2].kind; }
                 u8 is_global = 0;
@@ -5117,6 +5171,24 @@ Program* parse_program(Parser* p) {
         if (p->pos == pos_before) { p_advance(p); }
         if (p_check(p, TokenKind::EOF) != 0) { break; }
     }
+    
+
+
+    FuncDecl** gfuncs = arena_alloc(p->a, p->toks->length * ptr_sz());
+    u64 ngf = 0;
+    u64 fi = 0;
+    u64 fkeep = 0;
+    while (fi < n) {
+        if (funcs[fi]->ngparams > 0) {
+            gfuncs[ngf] = funcs[fi];
+            ngf = ngf + 1;
+        } else {
+            funcs[fkeep] = funcs[fi];
+            fkeep = fkeep + 1;
+        }
+        fi = fi + 1;
+    }
+    n = fkeep;
     Program* prog = arena_alloc(p->a, program_sz());
     prog->funcs = funcs;
     prog->nfuncs = n;
@@ -5126,6 +5198,8 @@ Program* parse_program(Parser* p) {
     prog->nenums = nenums;
     prog->globals = globals;
     prog->nglobals = ng;
+    prog->gfuncs = gfuncs;
+    prog->ngfuncs = ngf;
     return prog;
 }
 
