@@ -80,6 +80,11 @@ struct StructDef {
     FieldDef* fields;
     u64 nfields;
     i64 alignment;
+    /* Batch 40 phase A: generic struct type-parameters (`<T,U>`). ngparams == 0
+     * for an ordinary struct; > 0 marks a generic TEMPLATE kept out of
+     * Program.structs (stored in Program.gstructs) and instantiated by mono. */
+    byte** gparams;
+    u64 ngparams;
 }
 
 /* A function parameter: `type name`. */
@@ -129,6 +134,10 @@ struct Program {
      * pass instantiates them into `funcs`. */
     FuncDecl** gfuncs;
     u64 ngfuncs;
+    /* Batch 40 phase A: generic struct TEMPLATES (ngparams > 0), kept apart from
+     * `structs`; mono instantiates them into `structs`. */
+    StructDef** gstructs;
+    u64 ngstructs;
 }
 
 /* An enum variant: `Name(payload_ty1, payload_ty2, ...)`. The payload is a
@@ -328,7 +337,7 @@ Stmt* new_index_store(mem::Arena* a, Expr* base, Expr* index, Expr* value) {
 
 /* Struct-definition helpers. */
 u64 fielddef_sz() { return 16; }   /* FieldDef = byte* + byte* */
-u64 structdef_sz() { return 40; }  /* StructDef = byte* + FieldDef* + u64 + u64(align) */
+u64 structdef_sz() { return 56; }  /* StructDef = name,fields,nfields,align,gparams,ngparams (7 words) */
 
 FieldDef* new_field_array(mem::Arena* a, u64 cap) {
     return mem::arena_alloc(a, cap * fielddef_sz());
@@ -357,6 +366,20 @@ StructDef* new_struct_def(mem::Arena* a, byte* name, FieldDef* fields, u64 nfiel
     sd->fields = fields;
     sd->nfields = nfields;
     sd->alignment = alignment;
+    sd->gparams = 0;
+    sd->ngparams = 0;
+    return sd;
+}
+
+StructDef* new_struct_tmpl(mem::Arena* a, byte* name, FieldDef* fields, u64 nfields, i64 alignment,
+                           byte** gparams, u64 ngparams) {
+    StructDef* sd = mem::arena_alloc(a, structdef_sz());
+    sd->name = name;
+    sd->fields = fields;
+    sd->nfields = nfields;
+    sd->alignment = alignment;
+    sd->gparams = gparams;
+    sd->ngparams = ngparams;
     return sd;
 }
 

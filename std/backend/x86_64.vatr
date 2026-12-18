@@ -143,9 +143,9 @@ struct XTbl {
     u64 g_cap;
 }
 
-u64 xtbl_scap() { return 64; }
-u64 xtbl_fcap() { return 512; }
-u64 xtbl_vcap() { return 256; }
+u64 xtbl_scap() { return 2048; }
+u64 xtbl_fcap() { return 16384; }
+u64 xtbl_vcap() { return 16384; }
 
 void xtbl_init(XTbl* tb) {
     tb->snames = malloc(xtbl_scap() * 8);

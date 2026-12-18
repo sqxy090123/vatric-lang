@@ -1,0 +1,38 @@
+// Generic-struct fixture (Batch 40 phase A): `Pair<T,U>` and `Triple<T>` are
+// instantiated as concrete structs. Exercises: local field read/write
+// (Pair<i64,byte>), by-value param + return (Pair<i64,i64>, 16B in RAX:RDX),
+// and a 3-field instance (Triple<i64>, 24B -> sret). All three backends must
+// agree. 20 + 3 + 19 = 42 -> exit 42.
+
+struct Pair<T, U> { T first; U second; }
+struct Triple<T> { T a; T b; T c; }
+
+i64 addp(Pair<i64, i64> p) { return p.first + p.second; }
+
+Pair<i64, i64> mk(i64 a, i64 b) {
+    Pair<i64, i64> r;
+    r.first = a;
+    r.second = b;
+    return r;
+}
+
+i64 sum3(Triple<i64> t) { return t.a + t.b + t.c; }
+
+Triple<i64> mk3() {
+    Triple<i64> r;
+    r.a = 10;
+    r.b = 20;
+    r.c = 12;
+    return r;
+}
+
+i64 main() {
+    Pair<i64, byte> q;
+    q.first = 20;
+    q.second = 3;
+    Pair<i64, i64> p = mk(19, 0);
+    i64 base = q.first + q.second + addp(p);
+    /* keep the 24B sret instance live too: sum3 = 42, so add 0 to stay at 42 */
+    Triple<i64> t = mk3();
+    return base + (sum3(t) - 42);
+}

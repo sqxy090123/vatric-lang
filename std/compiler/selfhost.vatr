@@ -681,6 +681,11 @@ struct StructDef {
     FieldDef* fields;
     u64 nfields;
     i64 alignment;
+    
+
+
+    byte** gparams;
+    u64 ngparams;
 }
 
 
@@ -730,6 +735,10 @@ struct Program {
 
     FuncDecl** gfuncs;
     u64 ngfuncs;
+    
+
+    StructDef** gstructs;
+    u64 ngstructs;
 }
 
 
@@ -929,7 +938,7 @@ Stmt* new_index_store(Arena* a, Expr* base, Expr* index, Expr* value) {
 
 
 u64 fielddef_sz() { return 16; }   
-u64 structdef_sz() { return 40; }  
+u64 structdef_sz() { return 56; }  
 
 FieldDef* new_field_array(Arena* a, u64 cap) {
     return arena_alloc(a, cap * fielddef_sz());
@@ -958,6 +967,20 @@ StructDef* new_struct_def(Arena* a, byte* name, FieldDef* fields, u64 nfields, i
     sd->fields = fields;
     sd->nfields = nfields;
     sd->alignment = alignment;
+    sd->gparams = 0;
+    sd->ngparams = 0;
+    return sd;
+}
+
+StructDef* new_struct_tmpl(Arena* a, byte* name, FieldDef* fields, u64 nfields, i64 alignment,
+                           byte** gparams, u64 ngparams) {
+    StructDef* sd = arena_alloc(a, structdef_sz());
+    sd->name = name;
+    sd->fields = fields;
+    sd->nfields = nfields;
+    sd->alignment = alignment;
+    sd->gparams = gparams;
+    sd->ngparams = ngparams;
     return sd;
 }
 
@@ -4554,6 +4577,17 @@ Stmt* parse_stmt(Parser* p) {
             if (p->failed != 0) { return 0; }
             return new_var_decl(p->a, name.value, tyname, init);
         }
+        
+
+        if (p_tok_at(p, 1).kind == TokenKind::LT && p_generic_decl_ahead(p) != 0) {
+            byte* gtyname = p_tyref(p);
+            Token gname = p_expect(p, TokenKind::IDENT, "expected variable name");
+            Expr* ginit = 0;
+            if (p_check(p, TokenKind::EQUAL) != 0) { p_advance(p); ginit = parse_expr(p); }
+            p_expect(p, TokenKind::SEMI, "expected ';' after declaration");
+            if (p->failed != 0) { return 0; }
+            return new_var_decl(p->a, gname.value, gtyname, ginit);
+        }
         TokenKind k1 = p_tok_at(p, 1).kind;
         TokenKind k2 = p_tok_at(p, 2).kind;
         TokenKind k3 = p_tok_at(p, 3).kind;
@@ -4646,7 +4680,7 @@ u64 param_sz() { return 16; }
 u64 body_cap() { return 1024; }   
 u64 ptr_sz() { return 8; }      
 u64 funcdecl_sz() { return 72; }
-u64 program_sz() { return 80; } 
+u64 program_sz() { return 96; } 
 u64 gparam_cap() { return 16; } 
 
 
@@ -4811,7 +4845,74 @@ byte* p_typename(Parser* p) {
         if (p->failed != 0) { return 0; }
         base = seg.value;
     }
-    return base;
+    
+
+
+    if (p_check(p, TokenKind::LT) == 0) { return base; }
+    p_advance(p); 
+    u64 cap = 8;
+    byte** tys = new_name_array(p->a, cap);
+    u64 n = 0;
+    while (true) {
+        byte* ty = p_tyref(p);
+        if (p->failed != 0) { return 0; }
+        if (n >= cap) { p_error(p, "too many generic type arguments", p_peek(p)); return 0; }
+        tys[n] = ty;
+        n = n + 1;
+        if (p_match(p, TokenKind::COMMA) != 0) { continue; }
+        break;
+    }
+    p_expect(p, TokenKind::GT, "expected '>' after generic type arguments");
+    if (p->failed != 0) { return 0; }
+    return p_join_generic(p->a, base, tys, n);
+}
+
+
+byte* p_join_generic(Arena* a, byte* base, byte** tys, u64 n) {
+    u64 total = 0;
+    while (base[total] != 0) { total = total + 1; }
+    total = total + 2; 
+    u64 i = 0;
+    while (i < n) {
+        u64 j = 0;
+        while (tys[i][j] != 0) { j = j + 1; }
+        total = total + j;
+        if (i + 1 < n) { total = total + 1; }
+        i = i + 1;
+    }
+    byte* s = arena_alloc(a, total + 1);
+    u64 k = 0;
+    i = 0;
+    while (base[i] != 0) { s[k] = base[i]; k = k + 1; i = i + 1; }
+    s[k] = '<'; k = k + 1;
+    i = 0;
+    while (i < n) {
+        u64 j = 0;
+        while (tys[i][j] != 0) { s[k] = tys[i][j]; k = k + 1; j = j + 1; }
+        if (i + 1 < n) { s[k] = ','; k = k + 1; }
+        i = i + 1;
+    }
+    s[k] = '>'; k = k + 1;
+    s[k] = 0;
+    return s;
+}
+
+
+
+u8 p_generic_decl_ahead(Parser* p) {
+    u64 i = 2; 
+    TokenKind k = p_tok_at(p, i).kind;
+    while (k != TokenKind::GT && k != TokenKind::EOF &&
+           k != TokenKind::SEMI && k != TokenKind::LBRACE) {
+        i = i + 1;
+        k = p_tok_at(p, i).kind;
+    }
+    if (k != TokenKind::GT) { return 0; }
+    i = i + 1;
+    k = p_tok_at(p, i).kind;
+    while (k == TokenKind::STAR) { i = i + 1; k = p_tok_at(p, i).kind; }
+    if (k == TokenKind::IDENT) { return 1; }
+    return 0;
 }
 
 
@@ -4936,6 +5037,10 @@ StructDef* parse_struct(Parser* p) {
     p_advance(p); 
     Token name = p_expect(p, TokenKind::IDENT, "expected struct name");
     
+    u64 sngp = 0;
+    byte** sgp = parse_gparams(p, &sngp);
+    if (p->failed != 0) { return 0; }
+    
 
 
 
@@ -4982,7 +5087,7 @@ StructDef* parse_struct(Parser* p) {
     }
     p_expect(p, TokenKind::RBRACE, "expected '}' to close struct body");
     if (p->failed != 0) { return 0; }
-    return new_struct_def(p->a, name.value, fields, nfields, salign);
+    return new_struct_tmpl(p->a, name.value, fields, nfields, salign, sgp, sngp);
 }
 
 
@@ -5226,6 +5331,28 @@ Program* parse_program(Parser* p) {
                     if (p->pos + 3 < p->toks->length) { g3 = p->toks->data[p->pos + 3].kind; }
                     if (g3 == TokenKind::EQUAL || g3 == TokenKind::SEMI) { is_global = 1; }
                 }
+                
+
+
+                if (k0 == TokenKind::IDENT && k1 == TokenKind::LT) {
+                    u64 gi2 = 2;
+                    TokenKind gk = p_tok_at(p, gi2).kind;
+                    while (gk != TokenKind::GT && gk != TokenKind::EOF &&
+                           gk != TokenKind::SEMI && gk != TokenKind::LBRACE) {
+                        gi2 = gi2 + 1;
+                        gk = p_tok_at(p, gi2).kind;
+                    }
+                    if (gk == TokenKind::GT) {
+                        u64 gj = gi2 + 1;
+                        TokenKind jk = p_tok_at(p, gj).kind;
+                        while (jk == TokenKind::STAR) { gj = gj + 1; jk = p_tok_at(p, gj).kind; }
+                        if (jk == TokenKind::IDENT) {
+                            TokenKind nk = p_tok_at(p, gj + 1).kind;
+                            if (nk == TokenKind::LPAREN) { is_cfunc = 1; }
+                            if (nk == TokenKind::EQUAL || nk == TokenKind::SEMI) { is_global = 1; }
+                        }
+                    }
+                }
                 if (is_global != 0) {
                     GlobalVar* gv = parse_global_var(p);
                     if (gv != 0) {
@@ -5269,6 +5396,23 @@ Program* parse_program(Parser* p) {
         fi = fi + 1;
     }
     n = fkeep;
+    
+
+    StructDef** gstructs = new_struct_array(p->a, p->toks->length);
+    u64 ngs = 0;
+    u64 si = 0;
+    u64 skeep = 0;
+    while (si < nstructs) {
+        if (structs[si]->ngparams > 0) {
+            gstructs[ngs] = structs[si];
+            ngs = ngs + 1;
+        } else {
+            structs[skeep] = structs[si];
+            skeep = skeep + 1;
+        }
+        si = si + 1;
+    }
+    nstructs = skeep;
     Program* prog = arena_alloc(p->a, program_sz());
     prog->funcs = funcs;
     prog->nfuncs = n;
@@ -5280,6 +5424,8 @@ Program* parse_program(Parser* p) {
     prog->nglobals = ng;
     prog->gfuncs = gfuncs;
     prog->ngfuncs = ngf;
+    prog->gstructs = gstructs;
+    prog->ngstructs = ngs;
     return prog;
 }
 
@@ -5300,6 +5446,9 @@ struct MonoInst {
     u64 n;
     u64 cap;
     u64 err;
+    byte** snames;
+    u64 sn;
+    u64 scap;
 }
 
 u64 mono_strlen(byte* s) { u64 n = 0; while (s[n] != 0) { n = n + 1; } return n; }
@@ -5318,6 +5467,204 @@ byte* mono_cat_star(Arena* a, byte* s) {
     r[l] = '*';
     r[l + 1] = 0;
     return r;
+}
+
+byte* mono_substr(Arena* a, byte* s, u64 off, u64 len) {
+    byte* r = arena_alloc(a, len + 1);
+    u64 i = 0;
+    while (i < len) { r[i] = s[off + i]; i = i + 1; }
+    r[len] = 0;
+    return r;
+}
+
+byte* mono_cat(Arena* a, byte* x, byte* y) {
+    u64 xl = mono_strlen(x);
+    u64 yl = mono_strlen(y);
+    byte* r = arena_alloc(a, xl + yl + 1);
+    u64 i = 0;
+    while (i < xl) { r[i] = x[i]; i = i + 1; }
+    u64 j = 0;
+    while (j < yl) { r[i + j] = y[j]; j = j + 1; }
+    r[xl + yl] = 0;
+    return r;
+}
+
+byte* mono_cat3(Arena* a, byte* x, byte* y, byte* z) {
+    return mono_cat(a, mono_cat(a, x, y), z);
+}
+
+u8 mono_sinst_has(MonoInst* mi, byte* name) {
+    u64 i = 0;
+    while (i < mi->sn) { if (ast_name_eq(mi->snames[i], name) != 0) { return 1; } i = i + 1; }
+    return 0;
+}
+
+void mono_sinst_add(Arena* a, MonoInst* mi, byte* name) {
+    if (mi->sn >= mi->scap) {
+        u64 ncap = mi->scap * 2;
+        byte** na = new_name_array(a, ncap + 1);
+        u64 i = 0;
+        while (i < mi->sn) { na[i] = mi->snames[i]; i = i + 1; }
+        mi->snames = na;
+        mi->scap = ncap;
+    }
+    mi->snames[mi->sn] = name;
+    mi->sn = mi->sn + 1;
+}
+
+StructDef* mono_find_stemplate(Program* p, byte* name) {
+    u64 i = 0;
+    while (i < p->ngstructs) {
+        if (ast_name_eq(p->gstructs[i]->name, name) != 0) { return p->gstructs[i]; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+
+
+byte* mono_struct_instance(Arena* a, Program* p, MonoInst* mi, byte* base,
+                           byte** args, u64 nargs, u64 depth) {
+    StructDef* tmpl = mono_find_stemplate(p, base);
+    if (tmpl == 0) {
+        mono_error("unknown generic struct");
+        mi->err = 1;
+        return base;
+    }
+    if (nargs != tmpl->ngparams) {
+        mono_error("wrong number of type arguments for struct");
+        mi->err = 1;
+        return base;
+    }
+    byte* mn = mono_mangle(a, base, args, nargs);
+    if (mono_sinst_has(mi, mn) != 0) { return mn; }
+    if (depth > 64) { mono_error("generic instantiation depth exceeds 64"); mi->err = 1; return mn; }
+    mono_sinst_add(a, mi, mn);
+    StructDef* sd = arena_alloc(a, structdef_sz());
+    sd->name = mn;
+    sd->nfields = tmpl->nfields;
+    sd->alignment = tmpl->alignment;
+    FieldDef* nf = new_field_array(a, tmpl->nfields + 1);
+    u64 i = 0;
+    while (i < tmpl->nfields) {
+        nf[i].name = tmpl->fields[i].name;
+        nf[i].ty = mono_type(a, p, mi, tmpl->fields[i].ty, tmpl->gparams, args, nargs, depth + 1);
+        i = i + 1;
+    }
+    sd->fields = nf;
+    sd->gparams = 0;
+    sd->ngparams = 0;
+    p->structs[p->nstructs] = sd;
+    p->nstructs = p->nstructs + 1;
+    return mn;
+}
+
+
+
+
+byte* mono_type(Arena* a, Program* p, MonoInst* mi, byte* ty,
+                byte** gps, byte** tas, u64 ngp, u64 depth) {
+    if (ty == 0) { return ty; }
+    u64 i = 0;
+    while (i < ngp) {
+        if (ast_name_eq(ty, gps[i]) != 0) { return tas[i]; }
+        u64 gl = mono_strlen(gps[i]);
+        u64 tl = mono_strlen(ty);
+        if (tl == gl + 1 && ty[gl] == '*' && mono_prefix_eq(ty, gps[i], gl) != 0) {
+            return mono_cat_star(a, tas[i]);
+        }
+        i = i + 1;
+    }
+    if (ty[0] == '[') {
+        u64 semi = 1;
+        while (ty[semi] != 0 && ty[semi] != ';') { semi = semi + 1; }
+        if (ty[semi] == ';') {
+            byte* elem = mono_substr(a, ty, 1, semi - 1);
+            byte* rest = mono_substr(a, ty, semi, mono_strlen(ty) - semi);
+            byte* nelem = mono_type(a, p, mi, elem, gps, tas, ngp, depth);
+            return mono_cat3(a, "[", nelem, rest);
+        }
+        return ty;
+    }
+    u64 lt = 0;
+    u8 has_lt = 0;
+    while (ty[lt] != 0) { if (ty[lt] == '<') { has_lt = 1; break; } lt = lt + 1; }
+    if (has_lt == 0) { return ty; }
+    u64 gt = lt + 1;
+    while (ty[gt] != 0 && ty[gt] != '>') { gt = gt + 1; }
+    if (ty[gt] != '>') { return ty; }
+    byte* base = mono_substr(a, ty, 0, lt);
+    byte* inner = mono_substr(a, ty, lt + 1, gt - (lt + 1));
+    byte* trailing = mono_substr(a, ty, gt + 1, mono_strlen(ty) - (gt + 1));
+    byte** args = new_name_array(a, 17);
+    u64 n = 0;
+    u64 start = 0;
+    u64 pos = 0;
+    while (true) {
+        if (inner[pos] == 0 || inner[pos] == ',') {
+            byte* arg = mono_substr(a, inner, start, pos - start);
+            if (n < 16) { args[n] = mono_type(a, p, mi, arg, gps, tas, ngp, depth); n = n + 1; }
+            if (inner[pos] == 0) { break; }
+            start = pos + 1;
+        }
+        pos = pos + 1;
+    }
+    byte* inst = mono_struct_instance(a, p, mi, base, args, n, depth);
+    if (trailing[0] == 0) { return inst; }
+    return mono_cat(a, inst, trailing);
+}
+
+
+
+u64 mono_struct_index(StructDef** arr, u64 n, byte* ty) {
+    u64 l = mono_strlen(ty);
+    if (l > 0 && ty[l - 1] == '*') { return 0; }
+    if (l > 0 && ty[0] == '[') { return 0; }
+    u64 i = 0;
+    while (i < n) { if (ast_name_eq(arr[i]->name, ty) != 0) { return i + 1; } i = i + 1; }
+    return 0;
+}
+
+
+
+
+
+void mono_order_structs(Arena* a, Program* p) {
+    u64 N = p->nstructs;
+    if (N <= 1) { return; }
+    byte* placed = arena_alloc(a, N + 1);
+    u64 i = 0;
+    while (i < N) { placed[i] = 0; i = i + 1; }
+    StructDef** out = new_struct_array(a, N + 1);
+    u64 k = 0;
+    u8 progress = 1;
+    while (k < N && progress != 0) {
+        progress = 0;
+        i = 0;
+        while (i < N) {
+            if (placed[i] == 0) {
+                StructDef* sd = p->structs[i];
+                u8 ready = 1;
+                u64 f = 0;
+                while (f < sd->nfields) {
+                    u64 dep = mono_struct_index(p->structs, N, sd->fields[f].ty);
+                    if (dep != 0) {
+                        if (placed[dep - 1] == 0) { ready = 0; }
+                    }
+                    f = f + 1;
+                }
+                if (ready != 0) { out[k] = sd; k = k + 1; placed[i] = 1; progress = 1; }
+            }
+            i = i + 1;
+        }
+    }
+    i = 0;
+    while (i < N) {
+        if (placed[i] == 0) { out[k] = p->structs[i]; k = k + 1; placed[i] = 1; }
+        i = i + 1;
+    }
+    i = 0;
+    while (i < N) { p->structs[i] = out[i]; i = i + 1; }
 }
 
 
@@ -5640,7 +5987,7 @@ Expr* mono_expr(Arena* a, Program* p, MonoInst* mi, byte** gps, byte** tas, u64 
         Expr::EnumAsInt(x) => { return new_enum_as_int(a, mono_expr(a, p, mi, gps, tas, ngp, sn, st, nsp, x, depth)); }
         Expr::AsCast(x, ty) => {
             return new_as_cast(a, mono_expr(a, p, mi, gps, tas, ngp, sn, st, nsp, x, depth),
-                                    mono_subst_ty(a, ty, gps, tas, ngp));
+                                    mono_type(a, p, mi, ty, gps, tas, ngp, depth));
         }
         Expr::ArrayLit(elems, n) => {
             Expr** na = new_expr_array(a, n + 1);
@@ -5677,7 +6024,7 @@ Stmt* mono_stmt(Arena* a, Program* p, MonoInst* mi, byte** gps, byte** tas, u64 
     if (s == 0) { return 0; }
     match (*s) {
         Stmt::VarDecl(name, ty, init) => {
-            byte* nty = mono_subst_ty(a, ty, gps, tas, ngp);
+            byte* nty = mono_type(a, p, mi, ty, gps, tas, ngp, depth);
             Expr* ninit = mono_expr(a, p, mi, gps, tas, ngp, sn, st, nsp, init, depth);
             if (*nsp < 512) { sn[*nsp] = name; st[*nsp] = ty; *nsp = *nsp + 1; }
             return new_var_decl(a, name, nty, ninit);
@@ -5749,13 +6096,13 @@ byte* mono_instance(Arena* a, Program* p, MonoInst* mi, FuncDecl* tmpl,
     mono_inst_add(a, mi, mn);
     FuncDecl* fd = arena_alloc(a, funcdecl_sz());
     fd->name = mn;
-    fd->ret = mono_subst_ty(a, tmpl->ret, tmpl->gparams, targs, ntargs);
+    fd->ret = mono_type(a, p, mi, tmpl->ret, tmpl->gparams, targs, ntargs, depth + 1);
     fd->nparams = tmpl->nparams;
     Param* np = arena_alloc(a, (tmpl->nparams + 1) * param_sz());
     u64 i = 0;
     while (i < tmpl->nparams) {
         np[i].name = tmpl->params[i].name;
-        np[i].ty = mono_subst_ty(a, tmpl->params[i].ty, tmpl->gparams, targs, ntargs);
+        np[i].ty = mono_type(a, p, mi, tmpl->params[i].ty, tmpl->gparams, targs, ntargs, depth + 1);
         i = i + 1;
     }
     fd->params = np;
@@ -5777,24 +6124,44 @@ byte* mono_instance(Arena* a, Program* p, MonoInst* mi, FuncDecl* tmpl,
 
 
 u64 mono_program(Arena* a, Program* p) {
-    if (p->ngfuncs == 0) { return 0; }
+    if (p->ngfuncs == 0 && p->ngstructs == 0) { return 0; }
     MonoInst mi;
     mi.cap = p->nfuncs + p->ngfuncs + 16;
     mi.names = new_name_array(a, mi.cap + 1);
     mi.n = 0;
     mi.err = 0;
+    mi.scap = p->nstructs + p->ngstructs + 16;
+    mi.snames = new_name_array(a, mi.scap + 1);
+    mi.sn = 0;
+    
+
+
+    u64 origS = p->nstructs;
+    u64 si = 0;
+    while (si < origS) {
+        StructDef* sd = p->structs[si];
+        u64 k = 0;
+        while (k < sd->nfields) { sd->fields[k].ty = mono_type(a, p, &mi, sd->fields[k].ty, 0, 0, 0, 0); k = k + 1; }
+        si = si + 1;
+    }
+    u64 gi = 0;
+    while (gi < p->nglobals) { p->globals[gi]->ty = mono_type(a, p, &mi, p->globals[gi]->ty, 0, 0, 0, 0); gi = gi + 1; }
     u64 orig = p->nfuncs;
     u64 fi = 0;
     while (fi < orig) {
         FuncDecl* fd = p->funcs[fi];
+        u64 k = 0;
+        while (k < fd->nparams) { fd->params[k].ty = mono_type(a, p, &mi, fd->params[k].ty, 0, 0, 0, 0); k = k + 1; }
+        fd->ret = mono_type(a, p, &mi, fd->ret, 0, 0, 0, 0);
         byte** sn = new_name_array(a, 513);
         byte** st = new_name_array(a, 513);
         u64 nsp = 0;
-        u64 k = 0;
+        k = 0;
         while (k < fd->nparams) { sn[nsp] = fd->params[k].name; st[nsp] = fd->params[k].ty; nsp = nsp + 1; k = k + 1; }
         fd->body = mono_block(a, p, &mi, 0, 0, 0, sn, st, &nsp, fd->body, fd->nbody, 0);
         fi = fi + 1;
     }
+    mono_order_structs(a, p);
     return mi.err;
 }
 
@@ -10295,9 +10662,9 @@ struct XTbl {
     u64 g_cap;
 }
 
-u64 xtbl_scap() { return 64; }
-u64 xtbl_fcap() { return 512; }
-u64 xtbl_vcap() { return 256; }
+u64 xtbl_scap() { return 2048; }
+u64 xtbl_fcap() { return 16384; }
+u64 xtbl_vcap() { return 16384; }
 
 void xtbl_init(XTbl* tb) {
     tb->snames = malloc(xtbl_scap() * 8);

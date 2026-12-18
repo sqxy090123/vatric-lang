@@ -1153,6 +1153,17 @@ ast::Stmt* parse_stmt(Parser* p) {
             if (p->failed != 0) { return 0; }
             return ast::new_var_decl(p->a, name.value, tyname, init);
         }
+        /* Batch 40 phase A: generic-struct-typed local decl
+         * `Pair<i64,byte> p;` / `Pair<i64,byte>* p = expr;`. */
+        if (p_tok_at(p, 1).kind == lx::TokenKind::LT && p_generic_decl_ahead(p) != 0) {
+            byte* gtyname = p_tyref(p);
+            lx::Token gname = p_expect(p, lx::TokenKind::IDENT, "expected variable name");
+            ast::Expr* ginit = 0;
+            if (p_check(p, lx::TokenKind::EQUAL) != 0) { p_advance(p); ginit = parse_expr(p); }
+            p_expect(p, lx::TokenKind::SEMI, "expected ';' after declaration");
+            if (p->failed != 0) { return 0; }
+            return ast::new_var_decl(p->a, gname.value, gtyname, ginit);
+        }
         lx::TokenKind k1 = p_tok_at(p, 1).kind;
         lx::TokenKind k2 = p_tok_at(p, 2).kind;
         lx::TokenKind k3 = p_tok_at(p, 3).kind;
@@ -1245,7 +1256,7 @@ u64 param_sz() { return 16; }   /* ast::Param = byte* + byte* */
 u64 body_cap() { return 1024; }   /* max statements per function body (must fit low8/low8_i's ~256 if-branches) */
 u64 ptr_sz() { return 8; }      /* one ast::Stmt* slot */
 u64 funcdecl_sz() { return 72; }/* ast::FuncDecl = 9 words (Batch 39: +gparams,ngparams,no_inline) */
-u64 program_sz() { return 80; } /* ast::Program = 10 words (Batch 39: +gfuncs,ngfuncs) */
+u64 program_sz() { return 96; } /* ast::Program = 12 words (Batch 40: +gstructs,ngstructs) */
 u64 gparam_cap() { return 16; } /* max generic type parameters per function */
 
 /* Parse an optional generic parameter list `'<' IDENT (',' IDENT)* '>'` right
@@ -1410,7 +1421,74 @@ byte* p_typename(Parser* p) {
         if (p->failed != 0) { return 0; }
         base = seg.value;
     }
-    return base;
+    /* Batch 40 phase A: generic type application `Base<ty, ty, ...>`. Phase A
+     * is single-level only (nested `A<B<C>>` lexes `>>` as SHR and is deferred),
+     * so the closing `>` is a single GT token. */
+    if (p_check(p, lx::TokenKind::LT) == 0) { return base; }
+    p_advance(p); /* '<' */
+    u64 cap = 8;
+    byte** tys = ast::new_name_array(p->a, cap);
+    u64 n = 0;
+    while (true) {
+        byte* ty = p_tyref(p);
+        if (p->failed != 0) { return 0; }
+        if (n >= cap) { p_error(p, "too many generic type arguments", p_peek(p)); return 0; }
+        tys[n] = ty;
+        n = n + 1;
+        if (p_match(p, lx::TokenKind::COMMA) != 0) { continue; }
+        break;
+    }
+    p_expect(p, lx::TokenKind::GT, "expected '>' after generic type arguments");
+    if (p->failed != 0) { return 0; }
+    return p_join_generic(p->a, base, tys, n);
+}
+
+/* Build "base<ty1,ty2>" for a generic type application. */
+byte* p_join_generic(mem::Arena* a, byte* base, byte** tys, u64 n) {
+    u64 total = 0;
+    while (base[total] != 0) { total = total + 1; }
+    total = total + 2; /* '<' '>' */
+    u64 i = 0;
+    while (i < n) {
+        u64 j = 0;
+        while (tys[i][j] != 0) { j = j + 1; }
+        total = total + j;
+        if (i + 1 < n) { total = total + 1; }
+        i = i + 1;
+    }
+    byte* s = mem::arena_alloc(a, total + 1);
+    u64 k = 0;
+    i = 0;
+    while (base[i] != 0) { s[k] = base[i]; k = k + 1; i = i + 1; }
+    s[k] = '<'; k = k + 1;
+    i = 0;
+    while (i < n) {
+        u64 j = 0;
+        while (tys[i][j] != 0) { s[k] = tys[i][j]; k = k + 1; j = j + 1; }
+        if (i + 1 < n) { s[k] = ','; k = k + 1; }
+        i = i + 1;
+    }
+    s[k] = '>'; k = k + 1;
+    s[k] = 0;
+    return s;
+}
+
+/* Lookahead: from the current IDENT (generic base), is this a declaration
+ * `Base<...> [*...] name`? (single-level `<>`; EOF/semi/lbrace/SHR abort). */
+u8 p_generic_decl_ahead(Parser* p) {
+    u64 i = 2; /* skip base IDENT and '<' */
+    lx::TokenKind k = p_tok_at(p, i).kind;
+    while (k != lx::TokenKind::GT && k != lx::TokenKind::EOF &&
+           k != lx::TokenKind::SEMI && k != lx::TokenKind::LBRACE) {
+        i = i + 1;
+        k = p_tok_at(p, i).kind;
+    }
+    if (k != lx::TokenKind::GT) { return 0; }
+    i = i + 1;
+    k = p_tok_at(p, i).kind;
+    while (k == lx::TokenKind::STAR) { i = i + 1; k = p_tok_at(p, i).kind; }
+    if (k == lx::TokenKind::IDENT) { return 1; }
+    return 0;
 }
 
 /* Like p_typename but works by LOOKAHEAD (does not consume the leading IDENT).
@@ -1534,6 +1612,10 @@ ast::StructDef* parse_struct(Parser* p) {
     if (p->failed != 0) { return 0; }
     p_advance(p); /* 'struct' */
     lx::Token name = p_expect(p, lx::TokenKind::IDENT, "expected struct name");
+    /* Batch 40 phase A: optional generic type parameters `struct Name<T,U>`. */
+    u64 sngp = 0;
+    byte** sgp = parse_gparams(p, &sngp);
+    if (p->failed != 0) { return 0; }
     /* Optional `layout(align=N)` modifier. `layout` and `align` are CONTEXTUAL
      * keywords: they are only meaningful here (right after the struct name /
      * inside layout(...)); they are NOT in the global is_keyword table, so user
@@ -1581,7 +1663,7 @@ ast::StructDef* parse_struct(Parser* p) {
     }
     p_expect(p, lx::TokenKind::RBRACE, "expected '}' to close struct body");
     if (p->failed != 0) { return 0; }
-    return ast::new_struct_def(p->a, name.value, fields, nfields, salign);
+    return ast::new_struct_tmpl(p->a, name.value, fields, nfields, salign, sgp, sngp);
 }
 
 /* enum Name { Variant(ty, ...), ... } -- each variant has a name and an
@@ -1825,6 +1907,28 @@ ast::Program* parse_program(Parser* p) {
                     if (p->pos + 3 < p->toks->length) { g3 = p->toks->data[p->pos + 3].kind; }
                     if (g3 == lx::TokenKind::EQUAL || g3 == lx::TokenKind::SEMI) { is_global = 1; }
                 }
+                /* Batch 40 phase A: return type is a generic struct --
+                 * `Pair<i64,i64> name(...)` (func) or `Pair<i64,i64> G [= init];`
+                 * (global). Distinguish by the token after the declared name. */
+                if (k0 == lx::TokenKind::IDENT && k1 == lx::TokenKind::LT) {
+                    u64 gi2 = 2;
+                    lx::TokenKind gk = p_tok_at(p, gi2).kind;
+                    while (gk != lx::TokenKind::GT && gk != lx::TokenKind::EOF &&
+                           gk != lx::TokenKind::SEMI && gk != lx::TokenKind::LBRACE) {
+                        gi2 = gi2 + 1;
+                        gk = p_tok_at(p, gi2).kind;
+                    }
+                    if (gk == lx::TokenKind::GT) {
+                        u64 gj = gi2 + 1;
+                        lx::TokenKind jk = p_tok_at(p, gj).kind;
+                        while (jk == lx::TokenKind::STAR) { gj = gj + 1; jk = p_tok_at(p, gj).kind; }
+                        if (jk == lx::TokenKind::IDENT) {
+                            lx::TokenKind nk = p_tok_at(p, gj + 1).kind;
+                            if (nk == lx::TokenKind::LPAREN) { is_cfunc = 1; }
+                            if (nk == lx::TokenKind::EQUAL || nk == lx::TokenKind::SEMI) { is_global = 1; }
+                        }
+                    }
+                }
                 if (is_global != 0) {
                     ast::GlobalVar* gv = parse_global_var(p);
                     if (gv != 0) {
@@ -1868,6 +1972,23 @@ ast::Program* parse_program(Parser* p) {
         fi = fi + 1;
     }
     n = fkeep;
+    /* Batch 40 phase A: partition generic struct TEMPLATES (ngparams > 0) out of
+     * `structs` into `gstructs`, compacting `structs` in place. */
+    ast::StructDef** gstructs = ast::new_struct_array(p->a, p->toks->length);
+    u64 ngs = 0;
+    u64 si = 0;
+    u64 skeep = 0;
+    while (si < nstructs) {
+        if (structs[si]->ngparams > 0) {
+            gstructs[ngs] = structs[si];
+            ngs = ngs + 1;
+        } else {
+            structs[skeep] = structs[si];
+            skeep = skeep + 1;
+        }
+        si = si + 1;
+    }
+    nstructs = skeep;
     ast::Program* prog = mem::arena_alloc(p->a, program_sz());
     prog->funcs = funcs;
     prog->nfuncs = n;
@@ -1879,6 +2000,8 @@ ast::Program* parse_program(Parser* p) {
     prog->nglobals = ng;
     prog->gfuncs = gfuncs;
     prog->ngfuncs = ngf;
+    prog->gstructs = gstructs;
+    prog->ngstructs = ngs;
     return prog;
 }
 
@@ -1899,6 +2022,9 @@ struct MonoInst {
     u64 n;
     u64 cap;
     u64 err;
+    byte** snames;
+    u64 sn;
+    u64 scap;
 }
 
 u64 mono_strlen(byte* s) { u64 n = 0; while (s[n] != 0) { n = n + 1; } return n; }
@@ -1917,6 +2043,204 @@ byte* mono_cat_star(mem::Arena* a, byte* s) {
     r[l] = '*';
     r[l + 1] = 0;
     return r;
+}
+
+byte* mono_substr(mem::Arena* a, byte* s, u64 off, u64 len) {
+    byte* r = mem::arena_alloc(a, len + 1);
+    u64 i = 0;
+    while (i < len) { r[i] = s[off + i]; i = i + 1; }
+    r[len] = 0;
+    return r;
+}
+
+byte* mono_cat(mem::Arena* a, byte* x, byte* y) {
+    u64 xl = mono_strlen(x);
+    u64 yl = mono_strlen(y);
+    byte* r = mem::arena_alloc(a, xl + yl + 1);
+    u64 i = 0;
+    while (i < xl) { r[i] = x[i]; i = i + 1; }
+    u64 j = 0;
+    while (j < yl) { r[i + j] = y[j]; j = j + 1; }
+    r[xl + yl] = 0;
+    return r;
+}
+
+byte* mono_cat3(mem::Arena* a, byte* x, byte* y, byte* z) {
+    return mono_cat(a, mono_cat(a, x, y), z);
+}
+
+u8 mono_sinst_has(MonoInst* mi, byte* name) {
+    u64 i = 0;
+    while (i < mi->sn) { if (ast::ast_name_eq(mi->snames[i], name) != 0) { return 1; } i = i + 1; }
+    return 0;
+}
+
+void mono_sinst_add(mem::Arena* a, MonoInst* mi, byte* name) {
+    if (mi->sn >= mi->scap) {
+        u64 ncap = mi->scap * 2;
+        byte** na = ast::new_name_array(a, ncap + 1);
+        u64 i = 0;
+        while (i < mi->sn) { na[i] = mi->snames[i]; i = i + 1; }
+        mi->snames = na;
+        mi->scap = ncap;
+    }
+    mi->snames[mi->sn] = name;
+    mi->sn = mi->sn + 1;
+}
+
+ast::StructDef* mono_find_stemplate(ast::Program* p, byte* name) {
+    u64 i = 0;
+    while (i < p->ngstructs) {
+        if (ast::ast_name_eq(p->gstructs[i]->name, name) != 0) { return p->gstructs[i]; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+/* Instantiate generic struct (base, args) into p->structs exactly once; return
+ * its mangled name (`__vatr_g_<base>__<suffix>`). */
+byte* mono_struct_instance(mem::Arena* a, ast::Program* p, MonoInst* mi, byte* base,
+                           byte** args, u64 nargs, u64 depth) {
+    ast::StructDef* tmpl = mono_find_stemplate(p, base);
+    if (tmpl == 0) {
+        mono_error("unknown generic struct");
+        mi->err = 1;
+        return base;
+    }
+    if (nargs != tmpl->ngparams) {
+        mono_error("wrong number of type arguments for struct");
+        mi->err = 1;
+        return base;
+    }
+    byte* mn = mono_mangle(a, base, args, nargs);
+    if (mono_sinst_has(mi, mn) != 0) { return mn; }
+    if (depth > 64) { mono_error("generic instantiation depth exceeds 64"); mi->err = 1; return mn; }
+    mono_sinst_add(a, mi, mn);
+    ast::StructDef* sd = mem::arena_alloc(a, ast::structdef_sz());
+    sd->name = mn;
+    sd->nfields = tmpl->nfields;
+    sd->alignment = tmpl->alignment;
+    ast::FieldDef* nf = ast::new_field_array(a, tmpl->nfields + 1);
+    u64 i = 0;
+    while (i < tmpl->nfields) {
+        nf[i].name = tmpl->fields[i].name;
+        nf[i].ty = mono_type(a, p, mi, tmpl->fields[i].ty, tmpl->gparams, args, nargs, depth + 1);
+        i = i + 1;
+    }
+    sd->fields = nf;
+    sd->gparams = 0;
+    sd->ngparams = 0;
+    p->structs[p->nstructs] = sd;
+    p->nstructs = p->nstructs + 1;
+    return mn;
+}
+
+/* Rewrite a type string: substitute generic type parameters (T / T*), recurse
+ * into array element types `[elem; N]`, and instantiate any generic struct
+ * application `Base<ty,...>` (replaced by its mangled name). */
+byte* mono_type(mem::Arena* a, ast::Program* p, MonoInst* mi, byte* ty,
+                byte** gps, byte** tas, u64 ngp, u64 depth) {
+    if (ty == 0) { return ty; }
+    u64 i = 0;
+    while (i < ngp) {
+        if (ast::ast_name_eq(ty, gps[i]) != 0) { return tas[i]; }
+        u64 gl = mono_strlen(gps[i]);
+        u64 tl = mono_strlen(ty);
+        if (tl == gl + 1 && ty[gl] == '*' && mono_prefix_eq(ty, gps[i], gl) != 0) {
+            return mono_cat_star(a, tas[i]);
+        }
+        i = i + 1;
+    }
+    if (ty[0] == '[') {
+        u64 semi = 1;
+        while (ty[semi] != 0 && ty[semi] != ';') { semi = semi + 1; }
+        if (ty[semi] == ';') {
+            byte* elem = mono_substr(a, ty, 1, semi - 1);
+            byte* rest = mono_substr(a, ty, semi, mono_strlen(ty) - semi);
+            byte* nelem = mono_type(a, p, mi, elem, gps, tas, ngp, depth);
+            return mono_cat3(a, "[", nelem, rest);
+        }
+        return ty;
+    }
+    u64 lt = 0;
+    u8 has_lt = 0;
+    while (ty[lt] != 0) { if (ty[lt] == '<') { has_lt = 1; break; } lt = lt + 1; }
+    if (has_lt == 0) { return ty; }
+    u64 gt = lt + 1;
+    while (ty[gt] != 0 && ty[gt] != '>') { gt = gt + 1; }
+    if (ty[gt] != '>') { return ty; }
+    byte* base = mono_substr(a, ty, 0, lt);
+    byte* inner = mono_substr(a, ty, lt + 1, gt - (lt + 1));
+    byte* trailing = mono_substr(a, ty, gt + 1, mono_strlen(ty) - (gt + 1));
+    byte** args = ast::new_name_array(a, 17);
+    u64 n = 0;
+    u64 start = 0;
+    u64 pos = 0;
+    while (true) {
+        if (inner[pos] == 0 || inner[pos] == ',') {
+            byte* arg = mono_substr(a, inner, start, pos - start);
+            if (n < 16) { args[n] = mono_type(a, p, mi, arg, gps, tas, ngp, depth); n = n + 1; }
+            if (inner[pos] == 0) { break; }
+            start = pos + 1;
+        }
+        pos = pos + 1;
+    }
+    byte* inst = mono_struct_instance(a, p, mi, base, args, n, depth);
+    if (trailing[0] == 0) { return inst; }
+    return mono_cat(a, inst, trailing);
+}
+
+/* Index+1 of the by-value struct named `ty` in `arr` (0 = not a struct, a
+ * pointer to one, or an array). Used to order struct definitions. */
+u64 mono_struct_index(ast::StructDef** arr, u64 n, byte* ty) {
+    u64 l = mono_strlen(ty);
+    if (l > 0 && ty[l - 1] == '*') { return 0; }
+    if (l > 0 && ty[0] == '[') { return 0; }
+    u64 i = 0;
+    while (i < n) { if (ast::ast_name_eq(arr[i]->name, ty) != 0) { return i + 1; } i = i + 1; }
+    return 0;
+}
+
+/* Reorder p->structs so a struct's by-value struct-typed field dependencies
+ * precede it (needed by the C backend's "incomplete type" rule and the VM's
+ * layout pass). Field offsets within a struct are unchanged; backends look
+ * structs up by name, so array order is otherwise irrelevant. */
+void mono_order_structs(mem::Arena* a, ast::Program* p) {
+    u64 N = p->nstructs;
+    if (N <= 1) { return; }
+    byte* placed = mem::arena_alloc(a, N + 1);
+    u64 i = 0;
+    while (i < N) { placed[i] = 0; i = i + 1; }
+    ast::StructDef** out = ast::new_struct_array(a, N + 1);
+    u64 k = 0;
+    u8 progress = 1;
+    while (k < N && progress != 0) {
+        progress = 0;
+        i = 0;
+        while (i < N) {
+            if (placed[i] == 0) {
+                ast::StructDef* sd = p->structs[i];
+                u8 ready = 1;
+                u64 f = 0;
+                while (f < sd->nfields) {
+                    u64 dep = mono_struct_index(p->structs, N, sd->fields[f].ty);
+                    if (dep != 0) {
+                        if (placed[dep - 1] == 0) { ready = 0; }
+                    }
+                    f = f + 1;
+                }
+                if (ready != 0) { out[k] = sd; k = k + 1; placed[i] = 1; progress = 1; }
+            }
+            i = i + 1;
+        }
+    }
+    i = 0;
+    while (i < N) {
+        if (placed[i] == 0) { out[k] = p->structs[i]; k = k + 1; placed[i] = 1; }
+        i = i + 1;
+    }
+    i = 0;
+    while (i < N) { p->structs[i] = out[i]; i = i + 1; }
 }
 
 /* Copy `ty` with its trailing '*' removed; 0 when `ty` is not a pointer type. */
@@ -2239,7 +2563,7 @@ ast::Expr* mono_expr(mem::Arena* a, ast::Program* p, MonoInst* mi, byte** gps, b
         ast::Expr::EnumAsInt(x) => { return ast::new_enum_as_int(a, mono_expr(a, p, mi, gps, tas, ngp, sn, st, nsp, x, depth)); }
         ast::Expr::AsCast(x, ty) => {
             return ast::new_as_cast(a, mono_expr(a, p, mi, gps, tas, ngp, sn, st, nsp, x, depth),
-                                    mono_subst_ty(a, ty, gps, tas, ngp));
+                                    mono_type(a, p, mi, ty, gps, tas, ngp, depth));
         }
         ast::Expr::ArrayLit(elems, n) => {
             ast::Expr** na = ast::new_expr_array(a, n + 1);
@@ -2276,7 +2600,7 @@ ast::Stmt* mono_stmt(mem::Arena* a, ast::Program* p, MonoInst* mi, byte** gps, b
     if (s == 0) { return 0; }
     match (*s) {
         ast::Stmt::VarDecl(name, ty, init) => {
-            byte* nty = mono_subst_ty(a, ty, gps, tas, ngp);
+            byte* nty = mono_type(a, p, mi, ty, gps, tas, ngp, depth);
             ast::Expr* ninit = mono_expr(a, p, mi, gps, tas, ngp, sn, st, nsp, init, depth);
             if (*nsp < 512) { sn[*nsp] = name; st[*nsp] = ty; *nsp = *nsp + 1; }
             return ast::new_var_decl(a, name, nty, ninit);
@@ -2348,13 +2672,13 @@ byte* mono_instance(mem::Arena* a, ast::Program* p, MonoInst* mi, ast::FuncDecl*
     mono_inst_add(a, mi, mn);
     ast::FuncDecl* fd = mem::arena_alloc(a, funcdecl_sz());
     fd->name = mn;
-    fd->ret = mono_subst_ty(a, tmpl->ret, tmpl->gparams, targs, ntargs);
+    fd->ret = mono_type(a, p, mi, tmpl->ret, tmpl->gparams, targs, ntargs, depth + 1);
     fd->nparams = tmpl->nparams;
     ast::Param* np = mem::arena_alloc(a, (tmpl->nparams + 1) * param_sz());
     u64 i = 0;
     while (i < tmpl->nparams) {
         np[i].name = tmpl->params[i].name;
-        np[i].ty = mono_subst_ty(a, tmpl->params[i].ty, tmpl->gparams, targs, ntargs);
+        np[i].ty = mono_type(a, p, mi, tmpl->params[i].ty, tmpl->gparams, targs, ntargs, depth + 1);
         i = i + 1;
     }
     fd->params = np;
@@ -2376,23 +2700,43 @@ byte* mono_instance(mem::Arena* a, ast::Program* p, MonoInst* mi, ast::FuncDecl*
 /* Entry point: rewrite all original functions, instantiating templates on
  * demand. Returns 0 on success, 1 on a mono error (already printed). */
 u64 mono_program(mem::Arena* a, ast::Program* p) {
-    if (p->ngfuncs == 0) { return 0; }
+    if (p->ngfuncs == 0 && p->ngstructs == 0) { return 0; }
     MonoInst mi;
     mi.cap = p->nfuncs + p->ngfuncs + 16;
     mi.names = ast::new_name_array(a, mi.cap + 1);
     mi.n = 0;
     mi.err = 0;
+    mi.scap = p->nstructs + p->ngstructs + 16;
+    mi.snames = ast::new_name_array(a, mi.scap + 1);
+    mi.sn = 0;
+    /* Rewrite type strings in non-generic struct fields, globals and function
+     * signatures first (they may reference generic structs, incl. arrays of
+     * them). Instantiations append to p->structs; snapshot the original count. */
+    u64 origS = p->nstructs;
+    u64 si = 0;
+    while (si < origS) {
+        ast::StructDef* sd = p->structs[si];
+        u64 k = 0;
+        while (k < sd->nfields) { sd->fields[k].ty = mono_type(a, p, &mi, sd->fields[k].ty, 0, 0, 0, 0); k = k + 1; }
+        si = si + 1;
+    }
+    u64 gi = 0;
+    while (gi < p->nglobals) { p->globals[gi]->ty = mono_type(a, p, &mi, p->globals[gi]->ty, 0, 0, 0, 0); gi = gi + 1; }
     u64 orig = p->nfuncs;
     u64 fi = 0;
     while (fi < orig) {
         ast::FuncDecl* fd = p->funcs[fi];
+        u64 k = 0;
+        while (k < fd->nparams) { fd->params[k].ty = mono_type(a, p, &mi, fd->params[k].ty, 0, 0, 0, 0); k = k + 1; }
+        fd->ret = mono_type(a, p, &mi, fd->ret, 0, 0, 0, 0);
         byte** sn = ast::new_name_array(a, 513);
         byte** st = ast::new_name_array(a, 513);
         u64 nsp = 0;
-        u64 k = 0;
+        k = 0;
         while (k < fd->nparams) { sn[nsp] = fd->params[k].name; st[nsp] = fd->params[k].ty; nsp = nsp + 1; k = k + 1; }
         fd->body = mono_block(a, p, &mi, 0, 0, 0, sn, st, &nsp, fd->body, fd->nbody, 0);
         fi = fi + 1;
     }
+    mono_order_structs(a, p);
     return mi.err;
 }

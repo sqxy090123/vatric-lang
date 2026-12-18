@@ -155,6 +155,13 @@ add_test(NAME generics
     COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_generics.sh
     $<TARGET_FILE:vatricc> $<TARGET_FILE:vatrvm>)
 
+# Batch 40 phase A: generic structs. Pair<T,U>/Triple<T> instantiate as plain
+# mangled structs (local field rw, by-value param+return, 24B sret) and agree on
+# the C, native x86 and VM backends; a nested generic struct is rejected.
+add_test(NAME generic_struct
+    COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_generic_struct.sh
+    $<TARGET_FILE:vatricc> $<TARGET_FILE:vatrvm>)
+
 # Batch 38: opt3 regression for the cemit inline/enum-match type-loss bug
 # (payload-less enum binding used as an inlined match scrutinee must lower to a
 # value switch, not a bogus `.tag`).
