@@ -310,6 +310,15 @@ i32 main() {
     /* 2c) Resolve qualified `A::B` references now that the enum table is known. */
     ast::resolve_paths(&a, prog);
 
+    /* 2c.0) Batch 39 phase 2: monomorphize generic template calls into concrete
+     * functions before inlining. No-op for programs without generics. */
+    if (ps::mono_program(&a, prog) != 0) {
+        mem::arena_free(&a);
+        free(src);
+        free(toks.data);
+        return 1;
+    }
+
     /* 2c.1) Optimization level (equivalent of --opt-level=N). Default 0 (off).
      * Read from VATR_OPT; opt>=3 turns on aggressive, bloat-tolerant inlining.
      * Vatric has no u8->u64 widening, so map the leading digit char to the level

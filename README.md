@@ -604,6 +604,37 @@ Vatric 的自举不仅是里程碑，更是持续的**自我优化与自我检�
 
 > **opt3 自举已验证 INTACT（Batch 37 修复后）。** 此前 `VATR_OPT=3` 编 `selfhost.vatr` 会触发一处 `cemit` + 内联的枚举-match 缺陷：内联某个 helper 后，其体内 `match(<枚举绑定>)` 的推断类型丢失，C 后端误发 `(<x>).tag`（`<x>` 非结构体）→ 生成的 C 编译失败（实测在 `emit_x86_expr` 的 `match(op)` 处触发）。根因是 `cemit` 展开 match 臂时只**声明**了 payload 绑定、却没把其类型登记进「声明类型环境」；现修复为「登记绑定类型 + 按臂作用域保存/恢复」。验证：`VATR_OPT=3` 下 mother→boot1→boot2 的 **C 定点 `sh1.c==sh2.c`**、原生三阶段 **`stage1.s==stage2.s==stage3.s`** 均字节一致；三内核与 `enum_*`/`globals`/`consts`/`array_lit`/`memory_hard`/`rand_nest_loop` 等 fixture 在 opt0/opt3 下校验和一致。**opt3 仍为 opt-in，默认 opt0 不变**（非性能敏感场景无需膨胀）。
 
+## 泛型函数（Batch 39）
+
+Vatric 支持**泛型函数**：在函数名后写 `<T, U, ...>` 声明类型参数，单态化（monomorphization）在 `resolve_paths` 之后、内联之前把每个具体调用实例化为独立的具体函数（三后端零改动，按普通函数发射）。
+
+```vatr
+i64 sumn<T>(T* a, u64 n) {
+    T s = 0;
+    u64 i = 0;
+    while (i < n) { s = s + a[i]; i = i + 1; }
+    return s;
+}
+
+i64 main() {
+    i64* p = malloc(40);
+    /* ...填 p... */
+    i64 a = sumn(p, 5);        /* 类型推断：由 p 的 i64* 推出 T = i64 */
+    i64 b = sumn::<u64>(q, 5); /* turbofish：显式指定 T = u64 */
+    return a + b;
+}
+```
+
+- **类型推断**：从实参类型推断类型参数（如 `sumn(p, 5)` 由 `i64*` 推出 `T = i64`）；多个实参推断同一 `T` 必须一致，否则报 `conflicting type inference`；无法推断时报 `cannot infer type parameter`。
+- **turbofish**：`name::<T1, T2>(...)` 显式给出类型实参，绕过推断。
+- **实例化**：生成 `__vatr_g_<name>__<类型后缀>`（`*` → `p`，多类型参数用 `_` 连接，如 `__vatr_g_sumn__i64`、`__vatr_g_pair_map__i64_u64`）；同一 `(模板, 类型实参)` 只生成一份（按 mangled 名去重）。
+- **拒绝规则**：泛型体内 `match(<类型参数变量>)` 静态报 `cannot match on type parameter`；递归实例化深度超 64 报 `generic instantiation depth exceeds 64`。
+- **opt3**：单态化产物带 `no_inline` 标记，opt0/opt3 的内联器都跳过它（避免代码膨胀）。
+
+**阶段 1 限定**：类型实参只接受**非嵌套简单类型**（`i64`/`u64`/`byte`/指针 `T*`/结构体名）；`match(T)`、`sizeof(T)`、trait、const generic 暂不支持；嵌套泛型 `A<B<C>>`（`>>` 被词法成右移）留待后续。**已知限制**：模块前缀在 `resolve_paths` 期已扁平化，跨模块同名泛型冲突属既有扁平化缺陷，本轮不处理。
+
+`tests/test_generics.sh`（已挂入 CTest，`generics`）断言：`sumn<i64>`（推断）与 `sumn<u64>`（turbofish）两实例去重且 C / 原生 / VM 三后端一致；`id::<i64>(42)` → 42；以及上述拒绝规则均以错误中止。
+
 ## v1.2.0：五路径语义一致性（native-consistency）
 
 Vatric 的三大后端在自举编译器下实现了 100% 语义一致。`tests/test_five_paths.sh`（已挂入 CTest，`five_paths`）对同一份源码断言 5 条路径退出码完全相同：

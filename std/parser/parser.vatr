@@ -343,6 +343,10 @@ ast::Expr* parse_primary(Parser* p) {
                 /* `Enum::Variant(args)` -- enum construction. Vatric's `&&`/`||`
                  * do not short-circuit, but here we use nested ifs anyway. */
                 if (p_check(p, lx::TokenKind::SCOPE) != 0) {
+                    if (p->toks->data[p->pos + 1].kind == lx::TokenKind::LT) {
+                        p_advance(p); /* consume '::' */
+                        e = p_turbofish(p, t.value);
+                    } else {
                     /* Qualified path `A::B[::C...][(args)]`: collect EVERY
                      * segment + optional args and defer call-vs-enum to
                      * resolve_paths. */
@@ -380,6 +384,7 @@ ast::Expr* parse_primary(Parser* p) {
                         if (p->failed != 0) { return 0; }
                     }
                     e = ast::new_path(p->a, segs, nsegs, args, nargs);
+                    }
                 } else {
                     if (p_check(p, lx::TokenKind::LPAREN) == 0) {
                         u64 ci = p_const_lookup(p, t.value);
@@ -1439,6 +1444,77 @@ byte* p_tyref(Parser* p) {
     return ast::make_type_name(p->a, base, is_ptr);
 }
 
+/* Build the encoded turbofish call name: `base#ty1#ty2...` ('#' can never
+ * appear in a type name, so the mono pass splits on it to recover the raw
+ * type arguments). */
+byte* turbofish_name(mem::Arena* a, byte* base, byte** tys, u64 n) {
+    u64 bl = 0;
+    while (base[bl] != 0) { bl = bl + 1; }
+    u64 total = bl + 1;
+    u64 i = 0;
+    while (i < n) {
+        u64 tl = 0;
+        while (tys[i][tl] != 0) { tl = tl + 1; }
+        total = total + 1 + tl;
+        i = i + 1;
+    }
+    byte* s = mem::arena_alloc(a, total + 1);
+    u64 k = 0;
+    i = 0;
+    while (i < bl) { s[k] = base[i]; k = k + 1; i = i + 1; }
+    i = 0;
+    while (i < n) {
+        s[k] = '#'; k = k + 1;
+        u64 j = 0;
+        while (tys[i][j] != 0) { s[k] = tys[i][j]; k = k + 1; j = j + 1; }
+        i = i + 1;
+    }
+    s[k] = 0;
+    return s;
+}
+
+/* Parse `::<T,...>(args)` -- the '::' has already been consumed and the
+ * current token is '<'. Builds a Call whose name is the encoded turbofish name
+ * (resolved by the mono pass, never seen by the backends). */
+ast::Expr* p_turbofish(Parser* p, byte* base) {
+    p_expect(p, lx::TokenKind::LT, "expected '<'");
+    if (p->failed != 0) { return 0; }
+    u64 cap = 8;
+    byte** tys = ast::new_name_array(p->a, cap);
+    u64 n = 0;
+    if (p_check(p, lx::TokenKind::GT) == 0) {
+        while (true) {
+            byte* ty = p_tyref(p);
+            if (p->failed != 0) { return 0; }
+            if (n >= cap) { p_error(p, "too many type arguments", p_peek(p)); return 0; }
+            tys[n] = ty;
+            n = n + 1;
+            if (p_match(p, lx::TokenKind::COMMA) != 0) { continue; }
+            break;
+        }
+    }
+    p_expect(p, lx::TokenKind::GT, "expected '>' after type arguments");
+    if (p->failed != 0) { return 0; }
+    byte* name = turbofish_name(p->a, base, tys, n);
+    p_expect(p, lx::TokenKind::LPAREN, "expected '(' after turbofish type arguments");
+    if (p->failed != 0) { return 0; }
+    ast::Expr** args = ast::new_expr_array(p->a, call_arg_cap());
+    u64 nargs = 0;
+    if (p_check(p, lx::TokenKind::RPAREN) == 0) {
+        while (true) {
+            ast::Expr* a = parse_expr(p);
+            if (p->failed != 0) { return 0; }
+            args[nargs] = a;
+            nargs = nargs + 1;
+            if (p_match(p, lx::TokenKind::COMMA) != 0) { continue; }
+            break;
+        }
+    }
+    p_expect(p, lx::TokenKind::RPAREN, "expected ')' after arguments");
+    if (p->failed != 0) { return 0; }
+    return ast::new_call(p->a, name, args, nargs);
+}
+
 /* Lookahead (NO consumption): does a type name at the cursor carry a module
  * qualifier (`A::B`)? Used by the declaration dispatchers to recognize a
  * qualified type at statement/top-level start, which the bare-IDENT lookahead
@@ -1804,4 +1880,519 @@ ast::Program* parse_program(Parser* p) {
     prog->gfuncs = gfuncs;
     prog->ngfuncs = ngf;
     return prog;
+}
+
+/* =====================================================================
+ * Batch 39 phase 2: monomorphization.
+ *
+ * Templates (ast::FuncDecl.ngparams > 0) live in ast::Program.gfuncs and are never
+ * emitted.  This pass rewrites every call in ast::Program.funcs whose callee is a
+ * template into a call to a freshly instantiated concrete function
+ * (`__vatr_g_<name>__<suffix>`), cloning + type-substituting the template body.
+ * Turbofish calls carry their type arguments encoded in the callee name as
+ * `base#ty1#ty2` ('#' never appears in a type name); inference fills the rest
+ * from argument types.  Runs after resolve_paths, before inline_program.
+ * ===================================================================== */
+
+struct MonoInst {
+    byte** names;
+    u64 n;
+    u64 cap;
+    u64 err;
+}
+
+u64 mono_strlen(byte* s) { u64 n = 0; while (s[n] != 0) { n = n + 1; } return n; }
+
+u8 mono_prefix_eq(byte* s, byte* pfx, u64 pl) {
+    u64 i = 0;
+    while (i < pl) { if (s[i] != pfx[i]) { return 0; } i = i + 1; }
+    return 1;
+}
+
+byte* mono_cat_star(mem::Arena* a, byte* s) {
+    u64 l = mono_strlen(s);
+    byte* r = mem::arena_alloc(a, l + 2);
+    u64 i = 0;
+    while (i < l) { r[i] = s[i]; i = i + 1; }
+    r[l] = '*';
+    r[l + 1] = 0;
+    return r;
+}
+
+/* Copy `ty` with its trailing '*' removed; 0 when `ty` is not a pointer type. */
+byte* mono_strip_star(mem::Arena* a, byte* ty) {
+    u64 l = mono_strlen(ty);
+    if (l == 0) { return 0; }
+    if (ty[l - 1] != '*') { return 0; }
+    byte* r = mem::arena_alloc(a, l);
+    u64 i = 0;
+    while (i < l - 1) { r[i] = ty[i]; i = i + 1; }
+    r[l - 1] = 0;
+    return r;
+}
+
+/* Substitute generic type parameters (T, or T*) in a type string. */
+byte* mono_subst_ty(mem::Arena* a, byte* ty, byte** gps, byte** tas, u64 n) {
+    if (ty == 0) { return ty; }
+    u64 i = 0;
+    while (i < n) {
+        if (ast::ast_name_eq(ty, gps[i]) != 0) { return tas[i]; }
+        u64 gl = mono_strlen(gps[i]);
+        u64 tl = mono_strlen(ty);
+        if (tl == gl + 1 && ty[gl] == '*' && mono_prefix_eq(ty, gps[i], gl) != 0) {
+            return mono_cat_star(a, tas[i]);
+        }
+        i = i + 1;
+    }
+    return ty;
+}
+
+byte* mono_suffix1(mem::Arena* a, byte* ty) {
+    u64 l = mono_strlen(ty);
+    byte* s = mem::arena_alloc(a, l + 1);
+    u64 i = 0;
+    while (i < l) {
+        byte c = ty[i];
+        if (c == '*') { s[i] = 'p'; }
+        else if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) { s[i] = c; }
+        else { s[i] = '_'; }
+        i = i + 1;
+    }
+    s[l] = 0;
+    return s;
+}
+
+/* "__vatr_g_<base>__<suffix1>_<suffix2>..." */
+byte* mono_mangle(mem::Arena* a, byte* base, byte** tas, u64 n) {
+    u64 total = 9 + mono_strlen(base) + 2 + 1;
+    u64 i = 0;
+    while (i < n) {
+        byte* sf = mono_suffix1(a, tas[i]);
+        total = total + mono_strlen(sf);
+        if (i + 1 < n) { total = total + 1; }
+        i = i + 1;
+    }
+    byte* s = mem::arena_alloc(a, total + 1);
+    u64 k = 0;
+    byte* pre = "__vatr_g_";
+    i = 0;
+    while (pre[i] != 0) { s[k] = pre[i]; k = k + 1; i = i + 1; }
+    i = 0;
+    while (base[i] != 0) { s[k] = base[i]; k = k + 1; i = i + 1; }
+    s[k] = '_'; k = k + 1;
+    s[k] = '_'; k = k + 1;
+    i = 0;
+    while (i < n) {
+        byte* sf = mono_suffix1(a, tas[i]);
+        u64 j = 0;
+        while (sf[j] != 0) { s[k] = sf[j]; k = k + 1; j = j + 1; }
+        if (i + 1 < n) { s[k] = '_'; k = k + 1; }
+        i = i + 1;
+    }
+    s[k] = 0;
+    return s;
+}
+
+/* ---- turbofish name decoding (base#ty1#ty2...) ---- */
+u8 mono_has_hash(byte* name) {
+    u64 i = 0;
+    while (name[i] != 0) { if (name[i] == '#') { return 1; } i = i + 1; }
+    return 0;
+}
+
+u64 mono_seg_off(byte* name, u64 idx) {
+    u64 i = 0;
+    u64 seg = 0;
+    while (name[i] != 0) {
+        if (seg == idx) { return i; }
+        if (name[i] == '#') { seg = seg + 1; }
+        i = i + 1;
+    }
+    return i;
+}
+
+u64 mono_seg_len(byte* name, u64 off) {
+    u64 l = 0;
+    while (name[off + l] != 0 && name[off + l] != '#') { l = l + 1; }
+    return l;
+}
+
+u64 mono_seg_count(byte* name) {
+    u64 cnt = 1;
+    u64 i = 0;
+    while (name[i] != 0) { if (name[i] == '#') { cnt = cnt + 1; } i = i + 1; }
+    return cnt;
+}
+
+byte* mono_seg_copy(mem::Arena* a, byte* name, u64 idx) {
+    u64 off = mono_seg_off(name, idx);
+    u64 len = mono_seg_len(name, off);
+    byte* s = mem::arena_alloc(a, len + 1);
+    u64 i = 0;
+    while (i < len) { s[i] = name[off + i]; i = i + 1; }
+    s[len] = 0;
+    return s;
+}
+
+/* ---- errors ---- */
+void mono_error(byte* msg) {
+    __vatr_print("error: ");
+    __vatr_print(msg);
+    __vatr_print("\n");
+}
+
+/* ---- template lookup + instantiation dedup set ---- */
+ast::FuncDecl* mono_find_template(ast::Program* p, byte* name) {
+    u64 i = 0;
+    while (i < p->ngfuncs) {
+        if (ast::ast_name_eq(p->gfuncs[i]->name, name) != 0) { return p->gfuncs[i]; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+u8 mono_inst_has(MonoInst* mi, byte* name) {
+    u64 i = 0;
+    while (i < mi->n) { if (ast::ast_name_eq(mi->names[i], name) != 0) { return 1; } i = i + 1; }
+    return 0;
+}
+
+void mono_inst_add(mem::Arena* a, MonoInst* mi, byte* name) {
+    if (mi->n >= mi->cap) {
+        u64 ncap = mi->cap * 2;
+        byte** na = ast::new_name_array(a, ncap + 1);
+        u64 i = 0;
+        while (i < mi->n) { na[i] = mi->names[i]; i = i + 1; }
+        mi->names = na;
+        mi->cap = ncap;
+    }
+    mi->names[mi->n] = name;
+    mi->n = mi->n + 1;
+}
+
+/* ---- minimal type oracle for inference ---- */
+byte* mono_scope_get(byte** sn, byte** st, u64 n, byte* name) {
+    u64 i = 0;
+    while (i < n) { if (ast::ast_name_eq(sn[i], name) != 0) { return st[i]; } i = i + 1; }
+    return 0;
+}
+
+byte* mono_func_ret(ast::Program* p, byte* name) {
+    u64 i = 0;
+    while (i < p->nfuncs) { if (ast::ast_name_eq(p->funcs[i]->name, name) != 0) { return p->funcs[i]->ret; } i = i + 1; }
+    return 0;
+}
+
+byte* mono_expr_type(mem::Arena* a, ast::Program* p, byte** sn, byte** st, u64 ns, ast::Expr* e) {
+    if (e == 0) { return 0; }
+    match (*e) {
+        ast::Expr::IntLit(_) => { return "i64"; }
+        ast::Expr::FloatLit(_) => { return "f64"; }
+        ast::Expr::StrLit(_) => { return "byte*"; }
+        ast::Expr::Var(n) => { return mono_scope_get(sn, st, ns, n); }
+        ast::Expr::AddrOf(x) => {
+            byte* t = mono_expr_type(a, p, sn, st, ns, x);
+            if (t == 0) { return 0; }
+            return mono_cat_star(a, t);
+        }
+        ast::Expr::Deref(x) => {
+            byte* t = mono_expr_type(a, p, sn, st, ns, x);
+            if (t == 0) { return 0; }
+            return mono_strip_star(a, t);
+        }
+        ast::Expr::AsCast(_, ty) => { return ty; }
+        ast::Expr::Index(b, _) => {
+            byte* t = mono_expr_type(a, p, sn, st, ns, b);
+            if (t == 0) { return 0; }
+            return mono_strip_star(a, t);
+        }
+        ast::Expr::Binary(l, _, _) => { return mono_expr_type(a, p, sn, st, ns, l); }
+        ast::Expr::Call(nm, _, _) => { return mono_func_ret(p, nm); }
+        _ => { return 0; }
+    }
+}
+
+/* Infer a full type-argument list for a template from call arguments.
+ * Returns an array of ngparams type names (0-filled sentinel == unset), or 0
+ * on error (mi->err set). */
+byte** mono_infer(mem::Arena* a, ast::Program* p, MonoInst* mi, ast::FuncDecl* tmpl,
+                  ast::Expr** args, u64 nargs, byte** sn, byte** st, u64 nsp) {
+    u64 ng = tmpl->ngparams;
+    byte** cand = ast::new_name_array(a, ng + 1);
+    u64 j = 0;
+    while (j < ng) { cand[j] = 0; j = j + 1; }
+    u64 i = 0;
+    while (i < tmpl->nparams && i < nargs) {
+        byte* pty = tmpl->params[i].ty;
+        byte* ai = mono_expr_type(a, p, sn, st, nsp, args[i]);
+        if (ai != 0) {
+            u64 g = 0;
+            while (g < ng) {
+                byte* gp = tmpl->gparams[g];
+                if (ast::ast_name_eq(pty, gp) != 0) {
+                    if (cand[g] != 0) {
+                        if (ast::ast_name_eq(cand[g], ai) == 0) {
+                            mono_error("conflicting type inference for type parameter");
+                            mi->err = 1;
+                            return 0;
+                        }
+                    }
+                    cand[g] = ai;
+                } else {
+                    u64 gl = mono_strlen(gp);
+                    u64 pl = mono_strlen(pty);
+                    if (pl == gl + 1 && pty[gl] == '*' && mono_prefix_eq(pty, gp, gl) != 0) {
+                        byte* elem = mono_strip_star(a, ai);
+                        if (elem != 0) {
+                            if (cand[g] != 0) {
+                                if (ast::ast_name_eq(cand[g], elem) == 0) {
+                                    mono_error("conflicting type inference for type parameter");
+                                    mi->err = 1;
+                                    return 0;
+                                }
+                            }
+                            cand[g] = elem;
+                        }
+                    }
+                }
+                g = g + 1;
+            }
+        }
+        i = i + 1;
+    }
+    j = 0;
+    while (j < ng) {
+        if (cand[j] == 0) { mono_error("cannot infer type parameter"); mi->err = 1; return 0; }
+        j = j + 1;
+    }
+    return cand;
+}
+
+/* Rewrite every call in a function body: template calls become mangled
+ * instance calls (instantiating on demand). Returns the final callee name. */
+byte* mono_resolve_call_name(mem::Arena* a, ast::Program* p, MonoInst* mi,
+                             byte** gps, byte** tas, u64 ngp,
+                             byte** sn, byte** st, u64 nsp,
+                             ast::Expr** args, u64 nargs, byte* name, u64 depth) {
+    u8 is_tf = mono_has_hash(name);
+    byte* base = name;
+    byte** targs = 0;
+    u64 ntargs = 0;
+    if (is_tf != 0) {
+        base = mono_seg_copy(a, name, 0);
+        u64 total = mono_seg_count(name);
+        if (total >= 1) { ntargs = total - 1; }
+        targs = ast::new_name_array(a, ntargs + 1);
+        u64 k = 0;
+        while (k < ntargs) {
+            targs[k] = mono_subst_ty(a, mono_seg_copy(a, name, k + 1), gps, tas, ngp);
+            k = k + 1;
+        }
+    }
+    ast::FuncDecl* tmpl = mono_find_template(p, base);
+    if (tmpl == 0) {
+        if (is_tf != 0) {
+            mono_error("turbofish on non-generic function");
+            mi->err = 1;
+        }
+        return base;
+    }
+    if (is_tf != 0) {
+        if (ntargs != tmpl->ngparams) {
+            mono_error("wrong number of type arguments");
+            mi->err = 1;
+            return base;
+        }
+    } else {
+        targs = mono_infer(a, p, mi, tmpl, args, nargs, sn, st, nsp);
+        if (targs == 0) { return base; }
+        ntargs = tmpl->ngparams;
+    }
+    return mono_instance(a, p, mi, tmpl, targs, ntargs, depth);
+}
+
+ast::Expr* mono_expr(mem::Arena* a, ast::Program* p, MonoInst* mi, byte** gps, byte** tas, u64 ngp,
+                byte** sn, byte** st, u64* nsp, ast::Expr* e, u64 depth) {
+    if (e == 0) { return 0; }
+    match (*e) {
+        ast::Expr::Call(name, args, n) => {
+            ast::Expr** na = ast::new_expr_array(a, n + 1);
+            u64 i = 0;
+            while (i < n) { na[i] = mono_expr(a, p, mi, gps, tas, ngp, sn, st, nsp, args[i], depth); i = i + 1; }
+            byte* nn = mono_resolve_call_name(a, p, mi, gps, tas, ngp, sn, st, *nsp, na, n, name, depth);
+            return ast::new_call(a, nn, na, n);
+        }
+        ast::Expr::Binary(l, op, r) => {
+            return ast::new_binary(a, mono_expr(a, p, mi, gps, tas, ngp, sn, st, nsp, l, depth), op,
+                                   mono_expr(a, p, mi, gps, tas, ngp, sn, st, nsp, r, depth));
+        }
+        ast::Expr::Index(b, idx) => {
+            return ast::new_index(a, mono_expr(a, p, mi, gps, tas, ngp, sn, st, nsp, b, depth),
+                                  mono_expr(a, p, mi, gps, tas, ngp, sn, st, nsp, idx, depth));
+        }
+        ast::Expr::Member(b, f, d) => { return ast::new_member(a, mono_expr(a, p, mi, gps, tas, ngp, sn, st, nsp, b, depth), f, d); }
+        ast::Expr::AddrOf(x) => { return ast::new_addr_of(a, mono_expr(a, p, mi, gps, tas, ngp, sn, st, nsp, x, depth)); }
+        ast::Expr::Deref(x) => { return ast::new_deref(a, mono_expr(a, p, mi, gps, tas, ngp, sn, st, nsp, x, depth)); }
+        ast::Expr::Neg(x) => { return ast::new_neg(a, mono_expr(a, p, mi, gps, tas, ngp, sn, st, nsp, x, depth)); }
+        ast::Expr::BitNot(x) => { return ast::new_bitnot(a, mono_expr(a, p, mi, gps, tas, ngp, sn, st, nsp, x, depth)); }
+        ast::Expr::LogNot(x) => { return ast::new_lognot(a, mono_expr(a, p, mi, gps, tas, ngp, sn, st, nsp, x, depth)); }
+        ast::Expr::EnumAsInt(x) => { return ast::new_enum_as_int(a, mono_expr(a, p, mi, gps, tas, ngp, sn, st, nsp, x, depth)); }
+        ast::Expr::AsCast(x, ty) => {
+            return ast::new_as_cast(a, mono_expr(a, p, mi, gps, tas, ngp, sn, st, nsp, x, depth),
+                                    mono_subst_ty(a, ty, gps, tas, ngp));
+        }
+        ast::Expr::ArrayLit(elems, n) => {
+            ast::Expr** na = ast::new_expr_array(a, n + 1);
+            u64 i = 0;
+            while (i < n) { na[i] = mono_expr(a, p, mi, gps, tas, ngp, sn, st, nsp, elems[i], depth); i = i + 1; }
+            return ast::new_array_lit(a, na, n);
+        }
+        ast::Expr::EnumConstruct(en, vn, args, n) => {
+            ast::Expr** na = ast::new_expr_array(a, n + 1);
+            u64 i = 0;
+            while (i < n) { na[i] = mono_expr(a, p, mi, gps, tas, ngp, sn, st, nsp, args[i], depth); i = i + 1; }
+            return ast::new_enum_construct(a, en, vn, na, n);
+        }
+        ast::Expr::Path(segs, ns, args, n) => {
+            ast::Expr** na = ast::new_expr_array(a, n + 1);
+            u64 i = 0;
+            while (i < n) { na[i] = mono_expr(a, p, mi, gps, tas, ngp, sn, st, nsp, args[i], depth); i = i + 1; }
+            return ast::new_path(a, segs, ns, na, n);
+        }
+        _ => { return e; }
+    }
+}
+
+ast::Stmt** mono_block(mem::Arena* a, ast::Program* p, MonoInst* mi, byte** gps, byte** tas, u64 ngp,
+                  byte** sn, byte** st, u64* nsp, ast::Stmt** body, u64 n, u64 depth) {
+    ast::Stmt** nb = ast::new_stmt_array(a, n + 1);
+    u64 i = 0;
+    while (i < n) { nb[i] = mono_stmt(a, p, mi, gps, tas, ngp, sn, st, nsp, body[i], depth); i = i + 1; }
+    return nb;
+}
+
+ast::Stmt* mono_stmt(mem::Arena* a, ast::Program* p, MonoInst* mi, byte** gps, byte** tas, u64 ngp,
+                byte** sn, byte** st, u64* nsp, ast::Stmt* s, u64 depth) {
+    if (s == 0) { return 0; }
+    match (*s) {
+        ast::Stmt::VarDecl(name, ty, init) => {
+            byte* nty = mono_subst_ty(a, ty, gps, tas, ngp);
+            ast::Expr* ninit = mono_expr(a, p, mi, gps, tas, ngp, sn, st, nsp, init, depth);
+            if (*nsp < 512) { sn[*nsp] = name; st[*nsp] = ty; *nsp = *nsp + 1; }
+            return ast::new_var_decl(a, name, nty, ninit);
+        }
+        ast::Stmt::AssignStmt(name, v) => { return ast::new_assign(a, name, mono_expr(a, p, mi, gps, tas, ngp, sn, st, nsp, v, depth)); }
+        ast::Stmt::ReturnStmt(v) => { return ast::new_return(a, mono_expr(a, p, mi, gps, tas, ngp, sn, st, nsp, v, depth)); }
+        ast::Stmt::ExprStmt(e) => { return ast::new_expr_stmt(a, mono_expr(a, p, mi, gps, tas, ngp, sn, st, nsp, e, depth)); }
+        ast::Stmt::IfStmt(c2, tb, ntb, eb, neb) => {
+            return ast::new_if(a, mono_expr(a, p, mi, gps, tas, ngp, sn, st, nsp, c2, depth),
+                               mono_block(a, p, mi, gps, tas, ngp, sn, st, nsp, tb, ntb, depth), ntb,
+                               mono_block(a, p, mi, gps, tas, ngp, sn, st, nsp, eb, neb, depth), neb);
+        }
+        ast::Stmt::WhileStmt(c2, body, n) => {
+            return ast::new_while(a, mono_expr(a, p, mi, gps, tas, ngp, sn, st, nsp, c2, depth),
+                                  mono_block(a, p, mi, gps, tas, ngp, sn, st, nsp, body, n, depth), n);
+        }
+        ast::Stmt::ForContinue(step) => { return ast::new_for_continue(a, mono_stmt(a, p, mi, gps, tas, ngp, sn, st, nsp, step, depth)); }
+        ast::Stmt::DerefAssign(t2, v) => {
+            return ast::new_deref_assign(a, mono_expr(a, p, mi, gps, tas, ngp, sn, st, nsp, t2, depth),
+                                         mono_expr(a, p, mi, gps, tas, ngp, sn, st, nsp, v, depth));
+        }
+        ast::Stmt::MemberAssign(b, f, d, v) => {
+            return ast::new_member_assign(a, mono_expr(a, p, mi, gps, tas, ngp, sn, st, nsp, b, depth), f, d,
+                                          mono_expr(a, p, mi, gps, tas, ngp, sn, st, nsp, v, depth));
+        }
+        ast::Stmt::IndexStore(b, idx, v) => {
+            return ast::new_index_store(a, mono_expr(a, p, mi, gps, tas, ngp, sn, st, nsp, b, depth),
+                                        mono_expr(a, p, mi, gps, tas, ngp, sn, st, nsp, idx, depth),
+                                        mono_expr(a, p, mi, gps, tas, ngp, sn, st, nsp, v, depth));
+        }
+        ast::Stmt::MatchStmt(e, arms, na) => {
+            match (*e) {
+                ast::Expr::Var(vn) => {
+                    byte* vt = mono_scope_get(sn, st, *nsp, vn);
+                    if (vt != 0) {
+                        u64 g = 0;
+                        while (g < ngp) {
+                            if (ast::ast_name_eq(vt, gps[g]) != 0) { mono_error("cannot match on type parameter"); mi->err = 1; }
+                            g = g + 1;
+                        }
+                    }
+                }
+                _ => { }
+            }
+            ast::MatchArm** na2 = ast::new_match_arm_array(a, na + 1);
+            u64 i = 0;
+            while (i < na) {
+                ast::MatchArm* ar = arms[i];
+                na2[i] = ast::new_match_arm(a, ar->variant_name, ar->bindings, ar->nbindings,
+                                            mono_block(a, p, mi, gps, tas, ngp, sn, st, nsp, ar->body, ar->nbody, depth), ar->nbody);
+                i = i + 1;
+            }
+            return ast::new_match(a, mono_expr(a, p, mi, gps, tas, ngp, sn, st, nsp, e, depth), na2, na);
+        }
+        ast::Stmt::BlockStmt(body, n) => { return ast::new_block(a, mono_block(a, p, mi, gps, tas, ngp, sn, st, nsp, body, n, depth), n); }
+        _ => { return s; }
+    }
+}
+
+/* Instantiate (tmpl, targs) into p->funcs exactly once; return its mangled
+ * name.  The mangled name is reserved before the body is rewritten so a
+ * recursive generic call resolves to the same instance (depth guard catches
+ * genuine runaway recursion). */
+byte* mono_instance(mem::Arena* a, ast::Program* p, MonoInst* mi, ast::FuncDecl* tmpl,
+                    byte** targs, u64 ntargs, u64 depth) {
+    byte* mn = mono_mangle(a, tmpl->name, targs, ntargs);
+    if (mono_inst_has(mi, mn) != 0) { return mn; }
+    if (depth > 64) { mono_error("generic instantiation depth exceeds 64"); mi->err = 1; return mn; }
+    mono_inst_add(a, mi, mn);
+    ast::FuncDecl* fd = mem::arena_alloc(a, funcdecl_sz());
+    fd->name = mn;
+    fd->ret = mono_subst_ty(a, tmpl->ret, tmpl->gparams, targs, ntargs);
+    fd->nparams = tmpl->nparams;
+    ast::Param* np = mem::arena_alloc(a, (tmpl->nparams + 1) * param_sz());
+    u64 i = 0;
+    while (i < tmpl->nparams) {
+        np[i].name = tmpl->params[i].name;
+        np[i].ty = mono_subst_ty(a, tmpl->params[i].ty, tmpl->gparams, targs, ntargs);
+        i = i + 1;
+    }
+    fd->params = np;
+    byte** sn = ast::new_name_array(a, 513);
+    byte** st = ast::new_name_array(a, 513);
+    u64 nsp = 0;
+    i = 0;
+    while (i < tmpl->nparams) { sn[nsp] = np[i].name; st[nsp] = tmpl->params[i].ty; nsp = nsp + 1; i = i + 1; }
+    fd->body = mono_block(a, p, mi, tmpl->gparams, targs, ntargs, sn, st, &nsp, tmpl->body, tmpl->nbody, depth + 1);
+    fd->nbody = tmpl->nbody;
+    fd->gparams = 0;
+    fd->ngparams = 0;
+    fd->no_inline = 1;
+    p->funcs[p->nfuncs] = fd;
+    p->nfuncs = p->nfuncs + 1;
+    return mn;
+}
+
+/* Entry point: rewrite all original functions, instantiating templates on
+ * demand. Returns 0 on success, 1 on a mono error (already printed). */
+u64 mono_program(mem::Arena* a, ast::Program* p) {
+    if (p->ngfuncs == 0) { return 0; }
+    MonoInst mi;
+    mi.cap = p->nfuncs + p->ngfuncs + 16;
+    mi.names = ast::new_name_array(a, mi.cap + 1);
+    mi.n = 0;
+    mi.err = 0;
+    u64 orig = p->nfuncs;
+    u64 fi = 0;
+    while (fi < orig) {
+        ast::FuncDecl* fd = p->funcs[fi];
+        byte** sn = ast::new_name_array(a, 513);
+        byte** st = ast::new_name_array(a, 513);
+        u64 nsp = 0;
+        u64 k = 0;
+        while (k < fd->nparams) { sn[nsp] = fd->params[k].name; st[nsp] = fd->params[k].ty; nsp = nsp + 1; k = k + 1; }
+        fd->body = mono_block(a, p, &mi, 0, 0, 0, sn, st, &nsp, fd->body, fd->nbody, 0);
+        fi = fi + 1;
+    }
+    return mi.err;
 }

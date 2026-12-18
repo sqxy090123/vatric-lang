@@ -1,0 +1,27 @@
+// Generic-function fixture (Batch 39 phase 2): one template `sumn<T>` is
+// instantiated twice -- sumn<i64> via type inference from an `i64*` argument
+// and sumn<u64> via turbofish `sumn::<u64>`. Both instances must be generated
+// exactly once (dedup) and produce identical results on the C, native x86 and
+// VM backends. Sum: 14 + 150 = 164 -> process exit code 164.
+
+extern public void* malloc(u64 n);
+
+i64 sumn<T>(T* a, u64 n) {
+    T s = 0;
+    u64 i = 0;
+    while (i < n) {
+        s = s + a[i];
+        i = i + 1;
+    }
+    return s;
+}
+
+i64 main() {
+    i64* p = malloc(40);
+    p[0] = 3; p[1] = 1; p[2] = 4; p[3] = 1; p[4] = 5;
+    u64* q = malloc(40);
+    q[0] = 10; q[1] = 20; q[2] = 30; q[3] = 40; q[4] = 50;
+    i64 s1 = sumn(p, 5);
+    i64 s2 = sumn::<u64>(q, 5);
+    return s1 + s2;
+}

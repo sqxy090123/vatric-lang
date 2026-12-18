@@ -3740,6 +3740,10 @@ Expr* parse_primary(Parser* p) {
                 
 
                 if (p_check(p, TokenKind::SCOPE) != 0) {
+                    if (p->toks->data[p->pos + 1].kind == TokenKind::LT) {
+                        p_advance(p); 
+                        e = p_turbofish(p, t.value);
+                    } else {
                     
 
 
@@ -3777,6 +3781,7 @@ Expr* parse_primary(Parser* p) {
                         if (p->failed != 0) { return 0; }
                     }
                     e = new_path(p->a, segs, nsegs, args, nargs);
+                    }
                 } else {
                     if (p_check(p, TokenKind::LPAREN) == 0) {
                         u64 ci = p_const_lookup(p, t.value);
@@ -4839,6 +4844,77 @@ byte* p_tyref(Parser* p) {
 
 
 
+byte* turbofish_name(Arena* a, byte* base, byte** tys, u64 n) {
+    u64 bl = 0;
+    while (base[bl] != 0) { bl = bl + 1; }
+    u64 total = bl + 1;
+    u64 i = 0;
+    while (i < n) {
+        u64 tl = 0;
+        while (tys[i][tl] != 0) { tl = tl + 1; }
+        total = total + 1 + tl;
+        i = i + 1;
+    }
+    byte* s = arena_alloc(a, total + 1);
+    u64 k = 0;
+    i = 0;
+    while (i < bl) { s[k] = base[i]; k = k + 1; i = i + 1; }
+    i = 0;
+    while (i < n) {
+        s[k] = '#'; k = k + 1;
+        u64 j = 0;
+        while (tys[i][j] != 0) { s[k] = tys[i][j]; k = k + 1; j = j + 1; }
+        i = i + 1;
+    }
+    s[k] = 0;
+    return s;
+}
+
+
+
+
+Expr* p_turbofish(Parser* p, byte* base) {
+    p_expect(p, TokenKind::LT, "expected '<'");
+    if (p->failed != 0) { return 0; }
+    u64 cap = 8;
+    byte** tys = new_name_array(p->a, cap);
+    u64 n = 0;
+    if (p_check(p, TokenKind::GT) == 0) {
+        while (true) {
+            byte* ty = p_tyref(p);
+            if (p->failed != 0) { return 0; }
+            if (n >= cap) { p_error(p, "too many type arguments", p_peek(p)); return 0; }
+            tys[n] = ty;
+            n = n + 1;
+            if (p_match(p, TokenKind::COMMA) != 0) { continue; }
+            break;
+        }
+    }
+    p_expect(p, TokenKind::GT, "expected '>' after type arguments");
+    if (p->failed != 0) { return 0; }
+    byte* name = turbofish_name(p->a, base, tys, n);
+    p_expect(p, TokenKind::LPAREN, "expected '(' after turbofish type arguments");
+    if (p->failed != 0) { return 0; }
+    Expr** args = new_expr_array(p->a, call_arg_cap());
+    u64 nargs = 0;
+    if (p_check(p, TokenKind::RPAREN) == 0) {
+        while (true) {
+            Expr* a = parse_expr(p);
+            if (p->failed != 0) { return 0; }
+            args[nargs] = a;
+            nargs = nargs + 1;
+            if (p_match(p, TokenKind::COMMA) != 0) { continue; }
+            break;
+        }
+    }
+    p_expect(p, TokenKind::RPAREN, "expected ')' after arguments");
+    if (p->failed != 0) { return 0; }
+    return new_call(p->a, name, args, nargs);
+}
+
+
+
+
 
 i64 p_ty_is_qualified(Parser* p) {
     u64 ntoks = p->toks->length;
@@ -5201,6 +5277,521 @@ Program* parse_program(Parser* p) {
     prog->gfuncs = gfuncs;
     prog->ngfuncs = ngf;
     return prog;
+}
+
+
+
+
+
+
+
+
+
+
+
+
+
+struct MonoInst {
+    byte** names;
+    u64 n;
+    u64 cap;
+    u64 err;
+}
+
+u64 mono_strlen(byte* s) { u64 n = 0; while (s[n] != 0) { n = n + 1; } return n; }
+
+u8 mono_prefix_eq(byte* s, byte* pfx, u64 pl) {
+    u64 i = 0;
+    while (i < pl) { if (s[i] != pfx[i]) { return 0; } i = i + 1; }
+    return 1;
+}
+
+byte* mono_cat_star(Arena* a, byte* s) {
+    u64 l = mono_strlen(s);
+    byte* r = arena_alloc(a, l + 2);
+    u64 i = 0;
+    while (i < l) { r[i] = s[i]; i = i + 1; }
+    r[l] = '*';
+    r[l + 1] = 0;
+    return r;
+}
+
+
+byte* mono_strip_star(Arena* a, byte* ty) {
+    u64 l = mono_strlen(ty);
+    if (l == 0) { return 0; }
+    if (ty[l - 1] != '*') { return 0; }
+    byte* r = arena_alloc(a, l);
+    u64 i = 0;
+    while (i < l - 1) { r[i] = ty[i]; i = i + 1; }
+    r[l - 1] = 0;
+    return r;
+}
+
+
+byte* mono_subst_ty(Arena* a, byte* ty, byte** gps, byte** tas, u64 n) {
+    if (ty == 0) { return ty; }
+    u64 i = 0;
+    while (i < n) {
+        if (ast_name_eq(ty, gps[i]) != 0) { return tas[i]; }
+        u64 gl = mono_strlen(gps[i]);
+        u64 tl = mono_strlen(ty);
+        if (tl == gl + 1 && ty[gl] == '*' && mono_prefix_eq(ty, gps[i], gl) != 0) {
+            return mono_cat_star(a, tas[i]);
+        }
+        i = i + 1;
+    }
+    return ty;
+}
+
+byte* mono_suffix1(Arena* a, byte* ty) {
+    u64 l = mono_strlen(ty);
+    byte* s = arena_alloc(a, l + 1);
+    u64 i = 0;
+    while (i < l) {
+        byte c = ty[i];
+        if (c == '*') { s[i] = 'p'; }
+        else if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) { s[i] = c; }
+        else { s[i] = '_'; }
+        i = i + 1;
+    }
+    s[l] = 0;
+    return s;
+}
+
+
+byte* mono_mangle(Arena* a, byte* base, byte** tas, u64 n) {
+    u64 total = 9 + mono_strlen(base) + 2 + 1;
+    u64 i = 0;
+    while (i < n) {
+        byte* sf = mono_suffix1(a, tas[i]);
+        total = total + mono_strlen(sf);
+        if (i + 1 < n) { total = total + 1; }
+        i = i + 1;
+    }
+    byte* s = arena_alloc(a, total + 1);
+    u64 k = 0;
+    byte* pre = "__vatr_g_";
+    i = 0;
+    while (pre[i] != 0) { s[k] = pre[i]; k = k + 1; i = i + 1; }
+    i = 0;
+    while (base[i] != 0) { s[k] = base[i]; k = k + 1; i = i + 1; }
+    s[k] = '_'; k = k + 1;
+    s[k] = '_'; k = k + 1;
+    i = 0;
+    while (i < n) {
+        byte* sf = mono_suffix1(a, tas[i]);
+        u64 j = 0;
+        while (sf[j] != 0) { s[k] = sf[j]; k = k + 1; j = j + 1; }
+        if (i + 1 < n) { s[k] = '_'; k = k + 1; }
+        i = i + 1;
+    }
+    s[k] = 0;
+    return s;
+}
+
+
+u8 mono_has_hash(byte* name) {
+    u64 i = 0;
+    while (name[i] != 0) { if (name[i] == '#') { return 1; } i = i + 1; }
+    return 0;
+}
+
+u64 mono_seg_off(byte* name, u64 idx) {
+    u64 i = 0;
+    u64 seg = 0;
+    while (name[i] != 0) {
+        if (seg == idx) { return i; }
+        if (name[i] == '#') { seg = seg + 1; }
+        i = i + 1;
+    }
+    return i;
+}
+
+u64 mono_seg_len(byte* name, u64 off) {
+    u64 l = 0;
+    while (name[off + l] != 0 && name[off + l] != '#') { l = l + 1; }
+    return l;
+}
+
+u64 mono_seg_count(byte* name) {
+    u64 cnt = 1;
+    u64 i = 0;
+    while (name[i] != 0) { if (name[i] == '#') { cnt = cnt + 1; } i = i + 1; }
+    return cnt;
+}
+
+byte* mono_seg_copy(Arena* a, byte* name, u64 idx) {
+    u64 off = mono_seg_off(name, idx);
+    u64 len = mono_seg_len(name, off);
+    byte* s = arena_alloc(a, len + 1);
+    u64 i = 0;
+    while (i < len) { s[i] = name[off + i]; i = i + 1; }
+    s[len] = 0;
+    return s;
+}
+
+
+void mono_error(byte* msg) {
+    __vatr_print("error: ");
+    __vatr_print(msg);
+    __vatr_print("\n");
+}
+
+
+FuncDecl* mono_find_template(Program* p, byte* name) {
+    u64 i = 0;
+    while (i < p->ngfuncs) {
+        if (ast_name_eq(p->gfuncs[i]->name, name) != 0) { return p->gfuncs[i]; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+u8 mono_inst_has(MonoInst* mi, byte* name) {
+    u64 i = 0;
+    while (i < mi->n) { if (ast_name_eq(mi->names[i], name) != 0) { return 1; } i = i + 1; }
+    return 0;
+}
+
+void mono_inst_add(Arena* a, MonoInst* mi, byte* name) {
+    if (mi->n >= mi->cap) {
+        u64 ncap = mi->cap * 2;
+        byte** na = new_name_array(a, ncap + 1);
+        u64 i = 0;
+        while (i < mi->n) { na[i] = mi->names[i]; i = i + 1; }
+        mi->names = na;
+        mi->cap = ncap;
+    }
+    mi->names[mi->n] = name;
+    mi->n = mi->n + 1;
+}
+
+
+byte* mono_scope_get(byte** sn, byte** st, u64 n, byte* name) {
+    u64 i = 0;
+    while (i < n) { if (ast_name_eq(sn[i], name) != 0) { return st[i]; } i = i + 1; }
+    return 0;
+}
+
+byte* mono_func_ret(Program* p, byte* name) {
+    u64 i = 0;
+    while (i < p->nfuncs) { if (ast_name_eq(p->funcs[i]->name, name) != 0) { return p->funcs[i]->ret; } i = i + 1; }
+    return 0;
+}
+
+byte* mono_expr_type(Arena* a, Program* p, byte** sn, byte** st, u64 ns, Expr* e) {
+    if (e == 0) { return 0; }
+    match (*e) {
+        Expr::IntLit(_) => { return "i64"; }
+        Expr::FloatLit(_) => { return "f64"; }
+        Expr::StrLit(_) => { return "byte*"; }
+        Expr::Var(n) => { return mono_scope_get(sn, st, ns, n); }
+        Expr::AddrOf(x) => {
+            byte* t = mono_expr_type(a, p, sn, st, ns, x);
+            if (t == 0) { return 0; }
+            return mono_cat_star(a, t);
+        }
+        Expr::Deref(x) => {
+            byte* t = mono_expr_type(a, p, sn, st, ns, x);
+            if (t == 0) { return 0; }
+            return mono_strip_star(a, t);
+        }
+        Expr::AsCast(_, ty) => { return ty; }
+        Expr::Index(b, _) => {
+            byte* t = mono_expr_type(a, p, sn, st, ns, b);
+            if (t == 0) { return 0; }
+            return mono_strip_star(a, t);
+        }
+        Expr::Binary(l, _, _) => { return mono_expr_type(a, p, sn, st, ns, l); }
+        Expr::Call(nm, _, _) => { return mono_func_ret(p, nm); }
+        _ => { return 0; }
+    }
+}
+
+
+
+
+byte** mono_infer(Arena* a, Program* p, MonoInst* mi, FuncDecl* tmpl,
+                  Expr** args, u64 nargs, byte** sn, byte** st, u64 nsp) {
+    u64 ng = tmpl->ngparams;
+    byte** cand = new_name_array(a, ng + 1);
+    u64 j = 0;
+    while (j < ng) { cand[j] = 0; j = j + 1; }
+    u64 i = 0;
+    while (i < tmpl->nparams && i < nargs) {
+        byte* pty = tmpl->params[i].ty;
+        byte* ai = mono_expr_type(a, p, sn, st, nsp, args[i]);
+        if (ai != 0) {
+            u64 g = 0;
+            while (g < ng) {
+                byte* gp = tmpl->gparams[g];
+                if (ast_name_eq(pty, gp) != 0) {
+                    if (cand[g] != 0) {
+                        if (ast_name_eq(cand[g], ai) == 0) {
+                            mono_error("conflicting type inference for type parameter");
+                            mi->err = 1;
+                            return 0;
+                        }
+                    }
+                    cand[g] = ai;
+                } else {
+                    u64 gl = mono_strlen(gp);
+                    u64 pl = mono_strlen(pty);
+                    if (pl == gl + 1 && pty[gl] == '*' && mono_prefix_eq(pty, gp, gl) != 0) {
+                        byte* elem = mono_strip_star(a, ai);
+                        if (elem != 0) {
+                            if (cand[g] != 0) {
+                                if (ast_name_eq(cand[g], elem) == 0) {
+                                    mono_error("conflicting type inference for type parameter");
+                                    mi->err = 1;
+                                    return 0;
+                                }
+                            }
+                            cand[g] = elem;
+                        }
+                    }
+                }
+                g = g + 1;
+            }
+        }
+        i = i + 1;
+    }
+    j = 0;
+    while (j < ng) {
+        if (cand[j] == 0) { mono_error("cannot infer type parameter"); mi->err = 1; return 0; }
+        j = j + 1;
+    }
+    return cand;
+}
+
+
+
+byte* mono_resolve_call_name(Arena* a, Program* p, MonoInst* mi,
+                             byte** gps, byte** tas, u64 ngp,
+                             byte** sn, byte** st, u64 nsp,
+                             Expr** args, u64 nargs, byte* name, u64 depth) {
+    u8 is_tf = mono_has_hash(name);
+    byte* base = name;
+    byte** targs = 0;
+    u64 ntargs = 0;
+    if (is_tf != 0) {
+        base = mono_seg_copy(a, name, 0);
+        u64 total = mono_seg_count(name);
+        if (total >= 1) { ntargs = total - 1; }
+        targs = new_name_array(a, ntargs + 1);
+        u64 k = 0;
+        while (k < ntargs) {
+            targs[k] = mono_subst_ty(a, mono_seg_copy(a, name, k + 1), gps, tas, ngp);
+            k = k + 1;
+        }
+    }
+    FuncDecl* tmpl = mono_find_template(p, base);
+    if (tmpl == 0) {
+        if (is_tf != 0) {
+            mono_error("turbofish on non-generic function");
+            mi->err = 1;
+        }
+        return base;
+    }
+    if (is_tf != 0) {
+        if (ntargs != tmpl->ngparams) {
+            mono_error("wrong number of type arguments");
+            mi->err = 1;
+            return base;
+        }
+    } else {
+        targs = mono_infer(a, p, mi, tmpl, args, nargs, sn, st, nsp);
+        if (targs == 0) { return base; }
+        ntargs = tmpl->ngparams;
+    }
+    return mono_instance(a, p, mi, tmpl, targs, ntargs, depth);
+}
+
+Expr* mono_expr(Arena* a, Program* p, MonoInst* mi, byte** gps, byte** tas, u64 ngp,
+                byte** sn, byte** st, u64* nsp, Expr* e, u64 depth) {
+    if (e == 0) { return 0; }
+    match (*e) {
+        Expr::Call(name, args, n) => {
+            Expr** na = new_expr_array(a, n + 1);
+            u64 i = 0;
+            while (i < n) { na[i] = mono_expr(a, p, mi, gps, tas, ngp, sn, st, nsp, args[i], depth); i = i + 1; }
+            byte* nn = mono_resolve_call_name(a, p, mi, gps, tas, ngp, sn, st, *nsp, na, n, name, depth);
+            return new_call(a, nn, na, n);
+        }
+        Expr::Binary(l, op, r) => {
+            return new_binary(a, mono_expr(a, p, mi, gps, tas, ngp, sn, st, nsp, l, depth), op,
+                                   mono_expr(a, p, mi, gps, tas, ngp, sn, st, nsp, r, depth));
+        }
+        Expr::Index(b, idx) => {
+            return new_index(a, mono_expr(a, p, mi, gps, tas, ngp, sn, st, nsp, b, depth),
+                                  mono_expr(a, p, mi, gps, tas, ngp, sn, st, nsp, idx, depth));
+        }
+        Expr::Member(b, f, d) => { return new_member(a, mono_expr(a, p, mi, gps, tas, ngp, sn, st, nsp, b, depth), f, d); }
+        Expr::AddrOf(x) => { return new_addr_of(a, mono_expr(a, p, mi, gps, tas, ngp, sn, st, nsp, x, depth)); }
+        Expr::Deref(x) => { return new_deref(a, mono_expr(a, p, mi, gps, tas, ngp, sn, st, nsp, x, depth)); }
+        Expr::Neg(x) => { return new_neg(a, mono_expr(a, p, mi, gps, tas, ngp, sn, st, nsp, x, depth)); }
+        Expr::BitNot(x) => { return new_bitnot(a, mono_expr(a, p, mi, gps, tas, ngp, sn, st, nsp, x, depth)); }
+        Expr::LogNot(x) => { return new_lognot(a, mono_expr(a, p, mi, gps, tas, ngp, sn, st, nsp, x, depth)); }
+        Expr::EnumAsInt(x) => { return new_enum_as_int(a, mono_expr(a, p, mi, gps, tas, ngp, sn, st, nsp, x, depth)); }
+        Expr::AsCast(x, ty) => {
+            return new_as_cast(a, mono_expr(a, p, mi, gps, tas, ngp, sn, st, nsp, x, depth),
+                                    mono_subst_ty(a, ty, gps, tas, ngp));
+        }
+        Expr::ArrayLit(elems, n) => {
+            Expr** na = new_expr_array(a, n + 1);
+            u64 i = 0;
+            while (i < n) { na[i] = mono_expr(a, p, mi, gps, tas, ngp, sn, st, nsp, elems[i], depth); i = i + 1; }
+            return new_array_lit(a, na, n);
+        }
+        Expr::EnumConstruct(en, vn, args, n) => {
+            Expr** na = new_expr_array(a, n + 1);
+            u64 i = 0;
+            while (i < n) { na[i] = mono_expr(a, p, mi, gps, tas, ngp, sn, st, nsp, args[i], depth); i = i + 1; }
+            return new_enum_construct(a, en, vn, na, n);
+        }
+        Expr::Path(segs, ns, args, n) => {
+            Expr** na = new_expr_array(a, n + 1);
+            u64 i = 0;
+            while (i < n) { na[i] = mono_expr(a, p, mi, gps, tas, ngp, sn, st, nsp, args[i], depth); i = i + 1; }
+            return new_path(a, segs, ns, na, n);
+        }
+        _ => { return e; }
+    }
+}
+
+Stmt** mono_block(Arena* a, Program* p, MonoInst* mi, byte** gps, byte** tas, u64 ngp,
+                  byte** sn, byte** st, u64* nsp, Stmt** body, u64 n, u64 depth) {
+    Stmt** nb = new_stmt_array(a, n + 1);
+    u64 i = 0;
+    while (i < n) { nb[i] = mono_stmt(a, p, mi, gps, tas, ngp, sn, st, nsp, body[i], depth); i = i + 1; }
+    return nb;
+}
+
+Stmt* mono_stmt(Arena* a, Program* p, MonoInst* mi, byte** gps, byte** tas, u64 ngp,
+                byte** sn, byte** st, u64* nsp, Stmt* s, u64 depth) {
+    if (s == 0) { return 0; }
+    match (*s) {
+        Stmt::VarDecl(name, ty, init) => {
+            byte* nty = mono_subst_ty(a, ty, gps, tas, ngp);
+            Expr* ninit = mono_expr(a, p, mi, gps, tas, ngp, sn, st, nsp, init, depth);
+            if (*nsp < 512) { sn[*nsp] = name; st[*nsp] = ty; *nsp = *nsp + 1; }
+            return new_var_decl(a, name, nty, ninit);
+        }
+        Stmt::AssignStmt(name, v) => { return new_assign(a, name, mono_expr(a, p, mi, gps, tas, ngp, sn, st, nsp, v, depth)); }
+        Stmt::ReturnStmt(v) => { return new_return(a, mono_expr(a, p, mi, gps, tas, ngp, sn, st, nsp, v, depth)); }
+        Stmt::ExprStmt(e) => { return new_expr_stmt(a, mono_expr(a, p, mi, gps, tas, ngp, sn, st, nsp, e, depth)); }
+        Stmt::IfStmt(c2, tb, ntb, eb, neb) => {
+            return new_if(a, mono_expr(a, p, mi, gps, tas, ngp, sn, st, nsp, c2, depth),
+                               mono_block(a, p, mi, gps, tas, ngp, sn, st, nsp, tb, ntb, depth), ntb,
+                               mono_block(a, p, mi, gps, tas, ngp, sn, st, nsp, eb, neb, depth), neb);
+        }
+        Stmt::WhileStmt(c2, body, n) => {
+            return new_while(a, mono_expr(a, p, mi, gps, tas, ngp, sn, st, nsp, c2, depth),
+                                  mono_block(a, p, mi, gps, tas, ngp, sn, st, nsp, body, n, depth), n);
+        }
+        Stmt::ForContinue(step) => { return new_for_continue(a, mono_stmt(a, p, mi, gps, tas, ngp, sn, st, nsp, step, depth)); }
+        Stmt::DerefAssign(t2, v) => {
+            return new_deref_assign(a, mono_expr(a, p, mi, gps, tas, ngp, sn, st, nsp, t2, depth),
+                                         mono_expr(a, p, mi, gps, tas, ngp, sn, st, nsp, v, depth));
+        }
+        Stmt::MemberAssign(b, f, d, v) => {
+            return new_member_assign(a, mono_expr(a, p, mi, gps, tas, ngp, sn, st, nsp, b, depth), f, d,
+                                          mono_expr(a, p, mi, gps, tas, ngp, sn, st, nsp, v, depth));
+        }
+        Stmt::IndexStore(b, idx, v) => {
+            return new_index_store(a, mono_expr(a, p, mi, gps, tas, ngp, sn, st, nsp, b, depth),
+                                        mono_expr(a, p, mi, gps, tas, ngp, sn, st, nsp, idx, depth),
+                                        mono_expr(a, p, mi, gps, tas, ngp, sn, st, nsp, v, depth));
+        }
+        Stmt::MatchStmt(e, arms, na) => {
+            match (*e) {
+                Expr::Var(vn) => {
+                    byte* vt = mono_scope_get(sn, st, *nsp, vn);
+                    if (vt != 0) {
+                        u64 g = 0;
+                        while (g < ngp) {
+                            if (ast_name_eq(vt, gps[g]) != 0) { mono_error("cannot match on type parameter"); mi->err = 1; }
+                            g = g + 1;
+                        }
+                    }
+                }
+                _ => { }
+            }
+            MatchArm** na2 = new_match_arm_array(a, na + 1);
+            u64 i = 0;
+            while (i < na) {
+                MatchArm* ar = arms[i];
+                na2[i] = new_match_arm(a, ar->variant_name, ar->bindings, ar->nbindings,
+                                            mono_block(a, p, mi, gps, tas, ngp, sn, st, nsp, ar->body, ar->nbody, depth), ar->nbody);
+                i = i + 1;
+            }
+            return new_match(a, mono_expr(a, p, mi, gps, tas, ngp, sn, st, nsp, e, depth), na2, na);
+        }
+        Stmt::BlockStmt(body, n) => { return new_block(a, mono_block(a, p, mi, gps, tas, ngp, sn, st, nsp, body, n, depth), n); }
+        _ => { return s; }
+    }
+}
+
+
+
+
+
+byte* mono_instance(Arena* a, Program* p, MonoInst* mi, FuncDecl* tmpl,
+                    byte** targs, u64 ntargs, u64 depth) {
+    byte* mn = mono_mangle(a, tmpl->name, targs, ntargs);
+    if (mono_inst_has(mi, mn) != 0) { return mn; }
+    if (depth > 64) { mono_error("generic instantiation depth exceeds 64"); mi->err = 1; return mn; }
+    mono_inst_add(a, mi, mn);
+    FuncDecl* fd = arena_alloc(a, funcdecl_sz());
+    fd->name = mn;
+    fd->ret = mono_subst_ty(a, tmpl->ret, tmpl->gparams, targs, ntargs);
+    fd->nparams = tmpl->nparams;
+    Param* np = arena_alloc(a, (tmpl->nparams + 1) * param_sz());
+    u64 i = 0;
+    while (i < tmpl->nparams) {
+        np[i].name = tmpl->params[i].name;
+        np[i].ty = mono_subst_ty(a, tmpl->params[i].ty, tmpl->gparams, targs, ntargs);
+        i = i + 1;
+    }
+    fd->params = np;
+    byte** sn = new_name_array(a, 513);
+    byte** st = new_name_array(a, 513);
+    u64 nsp = 0;
+    i = 0;
+    while (i < tmpl->nparams) { sn[nsp] = np[i].name; st[nsp] = tmpl->params[i].ty; nsp = nsp + 1; i = i + 1; }
+    fd->body = mono_block(a, p, mi, tmpl->gparams, targs, ntargs, sn, st, &nsp, tmpl->body, tmpl->nbody, depth + 1);
+    fd->nbody = tmpl->nbody;
+    fd->gparams = 0;
+    fd->ngparams = 0;
+    fd->no_inline = 1;
+    p->funcs[p->nfuncs] = fd;
+    p->nfuncs = p->nfuncs + 1;
+    return mn;
+}
+
+
+
+u64 mono_program(Arena* a, Program* p) {
+    if (p->ngfuncs == 0) { return 0; }
+    MonoInst mi;
+    mi.cap = p->nfuncs + p->ngfuncs + 16;
+    mi.names = new_name_array(a, mi.cap + 1);
+    mi.n = 0;
+    mi.err = 0;
+    u64 orig = p->nfuncs;
+    u64 fi = 0;
+    while (fi < orig) {
+        FuncDecl* fd = p->funcs[fi];
+        byte** sn = new_name_array(a, 513);
+        byte** st = new_name_array(a, 513);
+        u64 nsp = 0;
+        u64 k = 0;
+        while (k < fd->nparams) { sn[nsp] = fd->params[k].name; st[nsp] = fd->params[k].ty; nsp = nsp + 1; k = k + 1; }
+        fd->body = mono_block(a, p, &mi, 0, 0, 0, sn, st, &nsp, fd->body, fd->nbody, 0);
+        fi = fi + 1;
+    }
+    return mi.err;
 }
 
 /* ==== end parser ==== */
@@ -13454,6 +14045,15 @@ i32 main() {
 
     
     resolve_paths(&a, prog);
+
+    
+
+    if (mono_program(&a, prog) != 0) {
+        arena_free(&a);
+        free(src);
+        free(toks.data);
+        return 1;
+    }
 
     
 

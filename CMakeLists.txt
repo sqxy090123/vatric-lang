@@ -146,6 +146,15 @@ add_test(NAME v4
     COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_v4.sh
     $<TARGET_FILE:vatricc> $<TARGET_FILE:vatrvm>)
 
+# Batch 39 phase 2: generic-function monomorphization. One template is
+# instantiated twice (type inference from i64* + turbofish u64); both instances
+# must be generated once and agree on the C, native x86 and VM backends. Also
+# checks the rejection rules (match on T, depth runaway, cannot-infer,
+# conflicting inference) abort with an error.
+add_test(NAME generics
+    COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_generics.sh
+    $<TARGET_FILE:vatricc> $<TARGET_FILE:vatrvm>)
+
 # Batch 38: opt3 regression for the cemit inline/enum-match type-loss bug
 # (payload-less enum binding used as an inlined match scrutinee must lower to a
 # value switch, not a bogus `.tag`).
