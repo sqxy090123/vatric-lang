@@ -848,3 +848,12 @@ future interactions.
   - **cpu_has(feat) 内建（提交 67ef29f，Batch45 阶段A）**：`feat` 为字符串字面量 "aes"/"sha"。native 发 `cpuid`：AES-NI=leaf1 **ECX bit25**，SHA-NI=leaf7 subleaf0 **EBX bit29**（注意 SHA 在 EBX 不是 ECX！）；`push rbx; mov eax,leaf; xor ecx,ecx; cpuid; bt <reg>,bit; setc al; movzx eax,al; pop rbx`。C 后端=`(__builtin_cpu_supports(feat) != 0)`（**该内建返回非1的位掩码**，必须归一化）。VM 返回 0（无 CPUID→走标量回退）。本机 Xeon 支持 aes+sha_ni。
   - **aes_ni/sha_ni 前置评估结论**：native 后端已能发 xmm 指令（movdqu/pxor/paddq，见 v4 intrinsics）；`v4` 是**一等类型**（可 `v4 t;`、`v4*`），现有 v4 内建是**指针式**（`v4* dst` 就地写）。→ AES-NI/SHA-NI 建议沿用**指针式**（`aesenc(dst,a,key)`），避免 xmm 值 ABI；C 后端用 `__builtin_ia32_aesenc128`/`_mm_aesenc_si128`（需验证无需 header）；SHA-NI 组合复杂（sha256rnds2 隐式用 xmm0）。回退建议**方案 B**（用户写 `if(cpu_has("aes")){AES-NI}else{标量}`）。阶段 B/C/D 尚未落地（本次仅完成评估 + 阶段 A 基础）。
   - CTest 现 29 项（新增 cpu_has）。
+
+[Project Knowledge Summary]
+- Date: 2026-12-18
+- Context: Batch 45 phase B (AES-NI done) + phase C (SHA-NI blocked)
+- Category: Backend / Intrinsics
+- Instructions:
+  - **AES-NI 内建（提交 6f6a6af）**：`aesenc/aesenclast(state,key)`、`aeskeygenassist(dst,key,imm)`，指针式 v4。native 发 SSE 指令；C 用 `target("aes")` 包装的 `__builtin_ia32_aesenc128/...`。FIPS-197 KAT 通过（软件==AES-NI==已知答案，checksum 29），native/C 一致。性能 100k：软件 345ms→AES-NI 5ms（native，69x），100→4ms（C -O2，25x）。
+  - **两个关键坑（本阶段）**：① C prelude 里 `target("aes")` 的引号不能写成 `\"`（自举词法器无 `\"`）——用 `out_ch(o,'"')` 的 `c_tattr` 辅助函数发出。② 向量 typedef 必须加 `__attribute__((may_alias))`：否则 `-O2` 严格别名把 i64↔vector 重解释误优化（AES 密文仅在 -O2 出错，-O0/-O1 正确）。blake2b v4 之前没触发是运气。
+  - **SHA-NI 阶段 C 卡点（未解决）**：`sha256rnds2/msg1/msg2` 已实现（native/C/VM-reject）且 native==C 一致，但**无法拼出正确 SHA-256**。实测硬件 `sha256rnds2` 语义与 Intel SDM 记载的"标准 2 轮函数"不符：`K0=1` 与 `A=1` 输出完全相同（说明把 WK0 预加进 A、WK1 预加进 E），且输出 dword 打包非 (A2,B2,E2,F2)（试过 8! 输入置换 + 预加模型 + 输出打包均无匹配）。Phase C 的 SHA-256 KAT 未落地；SHA-NI 内建属"已发指令但 SHA-256 组装未验证"。后续需查权威 SHA-NI 参考实现（OpenSSL sha256-x86_64.pl）重做。
