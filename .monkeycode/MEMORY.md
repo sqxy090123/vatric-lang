@@ -791,3 +791,15 @@ future interactions.
   - **重大 gotcha（再次确认）：Vatric 的 `&&`/`||` 不短路**——写 `if (p != 0 && f(p))` 在 p==0 时仍会调 f(p) 导致空指针崩溃。判断型守卫一律用嵌套 if。单态化推理里踩过一次（cand[g]!=0 && ast_name_eq(cand[g],...) → 崩溃）。
   - **x86 原生后端不支持 `as` 强制转换**（`expr as ty` 在 x86 下发 `/* N1: unsupported expr */`，结果为垃圾/0）；C 与 VM 支持。写需三后端一致的用户程序/测试时，避免 `as`（如 `return u64 值;` 从 i64 函数返回即可，无需 `as i64`）。这是既有后端缺口，与本轮无关。
   - 泛型测试：`tests/test_generics.sh` + `tests/fixtures/generic_sum.vatr`（CTest `generics`）——模板 `sumn<T>` 两实例（推断 i64 + turbofish u64）去重且 C/x86/VM 一致(164)，加 match(T)/深度/无法推断/冲突四类报错用例。
+
+[Project Knowledge Summary]
+- Date: 2026-12-18
+- Context: Batch 40 generic structs + sizeof (phases A/B/C landed)
+- Category: Architecture / Troubleshooting
+- Instructions:
+  - **Vatric 结构体字段语法是 C 风格 `type name;`**（如 `struct P { i64 x; i64 y; }`、`public i64 tag;`），**不是** Rust 的 `name: type;`。写 struct 测试/代码时用 C 风格。
+  - **x86 原生后端的固定容量表会溢出并破坏 sret 表**（`std/backend/x86_64.vatr` 的 `xtbl_scap/xtbl_fcap/xtbl_vcap`，原 64/512/256，`xf_register` 等无边界检查）。selfhost 函数数一旦超过 512（Batch 40 加了 ~12 个 mono 函数后达 528），`xf_register` 越界写坏堆 → 返回类型表(sret)损坏 → 生成的 x86 编译器在 `arena_new`(24B struct sret)处崩溃（汇编里**缺少 `lea rdi,[sret]`**）。**修复：把三常量抬到 2048/16384/16384**。教训：selfhost 函数数增长后必须复查这些固定容量。
+  - 泛型结构体：`StructDef` 加 `gparams/ngparams`(sz 56)、`Program` 加 `gstructs/ngstructs`(sz 96)。mono 在 var/param/return/struct 字段/global/数组元素类型处实例化 `Base<...>` → `__vatr_g_<Name>__<suffix>`；**须对 `p->structs` 做拓扑排序**（按 by-value 字段依赖，被引用者在前），否则 C 后端报「field has incomplete type」、VM 布局扫描出错（表现为字段读到错误偏移）。仅单层 `A<B>`；嵌套 `A<B<C>>` 的 `>>` 被词法成 SHR，暂不支持。
+  - sizeof：`Program.used_sizeof` 标志（解析到 sizeof 置 1，mono 据此即使无泛型也运行）；`sizeof(T)/sizeof(expr)` 解析为 `Call("sizeof",[StrLit(ty)],1)`，mono 折叠为 `IntLit`（先替换 T 再实例化 struct，struct 大小=`字段数×8`，指针=8，byte/u8=1，i32/u32/f32=4）。复杂表达式 `sizeof(a+b)` 不支持。
+  - 调试栈溢出假象：seed 构建的 mother 编译 selfhost 需要大栈（脚本内 `ulimit -s 65536`）；手工直接跑 mother 不设 ulimit 会在 lexer 处 SIGSEGV（栈溢出），别误判为 bug。
+  - 测试：`tests/test_generic_struct.sh`(CTest generic_struct)、`tests/test_sizeof.sh`(CTest sizeof)；CTest 现 23 项。三内核 x86 asm 与 Batch-39 **逐字节一致**（无泛型→mono no-op），native opt0 计时不变。
