@@ -838,3 +838,13 @@ future interactions.
   - **alloc_huge(n)（db3ba21）**：native 用 `syscall`（mmap=9）：`rax=9,rdi=0,rsi=len,rdx=3,r10=flags,r8=-1,r9=0`；先 `MAP_HUGETLB=0x40022`，负 errno(`test rax; jns`)则 `0x22`，再失败 `xor eax,eax`→0。**`syscall` 只破坏 rcx/r11，rsi 等保留**；失败返回 -errno（高位为1，用 `jns` 判成功）。C 后端 prelude 里 `__vatr_alloc_huge`（mmap extern + MAP_* 字面量，`MAP_FAILED==(void*)-1`）。VM 直接报 "not supported"。
   - 本机 `/proc/meminfo HugePages_Total=0` → alloc_huge 走**回退普通 mmap**（数据正确，校验和==malloc 版）。若要真正 huge page 需 `echo N > /proc/sys/vm/nr_hugepages`（root）。
   - CTest 现 28 项（新增 u64_arith[含VM]、bench42、prefetch、alloc_huge）。三内核校验和不变（prefetch/alloc_huge 未用于内核）。
+
+[Project Knowledge Summary]
+- Date: 2026-12-18
+- Context: Batch 45 — CPUID/cpu_has (phase A) + aes_ni/sha_ni 前置评估
+- Category: Architecture / Troubleshooting
+- Instructions:
+  - **重大 gotcha：自举版 Vatric 词法器不支持 `\"` 转义**（只有 C 种子词法器支持）。在 std/ 的 Vatric 源码里**绝不能**出现含 `\"` 的字符串字面量（例如 `out_str(o,"\"aes\"")`）——C 种子能编过（所以能构建 mother），但 **mother（Vatric 词法器）解析 selfhost.vatr 会报 `expected ')' ... near 'aes'`**，C 自举直接失败。要输出带引号的文本，改用 `emit_c_expr(StrLit)`（它自带引号）或避免内嵌引号。已记录。
+  - **cpu_has(feat) 内建（提交 67ef29f，Batch45 阶段A）**：`feat` 为字符串字面量 "aes"/"sha"。native 发 `cpuid`：AES-NI=leaf1 **ECX bit25**，SHA-NI=leaf7 subleaf0 **EBX bit29**（注意 SHA 在 EBX 不是 ECX！）；`push rbx; mov eax,leaf; xor ecx,ecx; cpuid; bt <reg>,bit; setc al; movzx eax,al; pop rbx`。C 后端=`(__builtin_cpu_supports(feat) != 0)`（**该内建返回非1的位掩码**，必须归一化）。VM 返回 0（无 CPUID→走标量回退）。本机 Xeon 支持 aes+sha_ni。
+  - **aes_ni/sha_ni 前置评估结论**：native 后端已能发 xmm 指令（movdqu/pxor/paddq，见 v4 intrinsics）；`v4` 是**一等类型**（可 `v4 t;`、`v4*`），现有 v4 内建是**指针式**（`v4* dst` 就地写）。→ AES-NI/SHA-NI 建议沿用**指针式**（`aesenc(dst,a,key)`），避免 xmm 值 ABI；C 后端用 `__builtin_ia32_aesenc128`/`_mm_aesenc_si128`（需验证无需 header）；SHA-NI 组合复杂（sha256rnds2 隐式用 xmm0）。回退建议**方案 B**（用户写 `if(cpu_has("aes")){AES-NI}else{标量}`）。阶段 B/C/D 尚未落地（本次仅完成评估 + 阶段 A 基础）。
+  - CTest 现 29 项（新增 cpu_has）。
