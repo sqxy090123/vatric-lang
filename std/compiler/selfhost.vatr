@@ -9192,6 +9192,7 @@ void emit_c_stmt(CEmitCtx* cx, Out* o, Stmt* s, u64 ind) {
                     out_str(o, ": {\n");
                 }
                 
+                u64 saved_nvars = cx->nvars;
                 u64 b = 0;
                 while (b < arm->nbindings) {
                     
@@ -9215,12 +9216,20 @@ void emit_c_stmt(CEmitCtx* cx, Out* o, Stmt* s, u64 ind) {
                     out_str(o, "._");
                     out_u64(o, b);
                     out_str(o, ";\n");
+                    
+
+
+
+
+
+                    cectx_vars_add(cx, arm->bindings[b], vr->payload_tys[b]);
                     b = b + 1;
                 }
                 u64 s = 0;
                 while (s < arm->nbody) { emit_c_stmt(cx, o, arm->body[s], 2); s = s + 1; }
                 out_str(o, "        break;\n");
                 out_str(o, "    }\n");
+                cx->nvars = saved_nvars;
                 a = a + 1;
             }
             k = 0;

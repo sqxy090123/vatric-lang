@@ -602,7 +602,7 @@ Vatric 的自举不仅是里程碑，更是持续的**自我优化与自我检�
 
 数值 / 密码学等性能敏感内核推荐 `VATR_OPT=3`；三后端校验和在 opt0 / opt3 下一致。
 
-> **已知限制（Case B）：opt3 目前不能用于编译编译器自身，自举链必须 opt0。** 根因是一处 `cemit` + 内联的枚举-match 缺陷：内联某个 helper 后，其体内 `match(<枚举变量>)` 的推断类型丢失，C 后端误发 `(<x>).tag`（`<x>` 非结构体）→ 生成的 C 编译失败（实测在 `emit_x86_expr` 的 `match(op)` 处触发）。数值内核与 `enum_*` / `rand_struct_enum` 等 fixture 在 opt3 下均正确；该缺陷对「内联后 match 作用域绑定作为内层 match scrutinee」这类模式是潜在风险，故**默认仍 opt0**。修掉该缺陷后可再评估「编译器自身 opt3 自举」。
+> **opt3 自举已验证 INTACT（Batch 37 修复后）。** 此前 `VATR_OPT=3` 编 `selfhost.vatr` 会触发一处 `cemit` + 内联的枚举-match 缺陷：内联某个 helper 后，其体内 `match(<枚举绑定>)` 的推断类型丢失，C 后端误发 `(<x>).tag`（`<x>` 非结构体）→ 生成的 C 编译失败（实测在 `emit_x86_expr` 的 `match(op)` 处触发）。根因是 `cemit` 展开 match 臂时只**声明**了 payload 绑定、却没把其类型登记进「声明类型环境」；现修复为「登记绑定类型 + 按臂作用域保存/恢复」。验证：`VATR_OPT=3` 下 mother→boot1→boot2 的 **C 定点 `sh1.c==sh2.c`**、原生三阶段 **`stage1.s==stage2.s==stage3.s`** 均字节一致；三内核与 `enum_*`/`globals`/`consts`/`array_lit`/`memory_hard`/`rand_nest_loop` 等 fixture 在 opt0/opt3 下校验和一致。**opt3 仍为 opt-in，默认 opt0 不变**（非性能敏感场景无需膨胀）。
 
 ## v1.2.0：五路径语义一致性（native-consistency）
 

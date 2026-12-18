@@ -1000,6 +1000,7 @@ void emit_c_stmt(CEmitCtx* cx, Out* o, ast::Stmt* s, u64 ind) {
                     out_str(o, ": {\n");
                 }
                 /* extract payloads into the arm's bindings */
+                u64 saved_nvars = cx->nvars;
                 u64 b = 0;
                 while (b < arm->nbindings) {
                     /* Vatric's `&&` does not short-circuit, so guard `vr` with
@@ -1023,12 +1024,20 @@ void emit_c_stmt(CEmitCtx* cx, Out* o, ast::Stmt* s, u64 ind) {
                     out_str(o, "._");
                     out_u64(o, b);
                     out_str(o, ";\n");
+                    /* Batch 37: register the binding's declared payload type in
+                     * the declared-type environment, scoped to this arm. Without
+                     * this, a match-arm binding used as a match scrutinee (e.g.
+                     * an INLINED helper's `match(param)` after the binding is
+                     * substituted in) cannot be resolved, and emit_c_match_head
+                     * falls back to a bogus `.tag` on a payload-less enum. */
+                    cectx_vars_add(cx, arm->bindings[b], vr->payload_tys[b]);
                     b = b + 1;
                 }
                 u64 s = 0;
                 while (s < arm->nbody) { emit_c_stmt(cx, o, arm->body[s], 2); s = s + 1; }
                 out_str(o, "        break;\n");
                 out_str(o, "    }\n");
+                cx->nvars = saved_nvars;
                 a = a + 1;
             }
             k = 0;
