@@ -162,6 +162,12 @@ add_test(NAME generic_struct
     COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_generic_struct.sh
     $<TARGET_FILE:vatricc> $<TARGET_FILE:vatrvm>)
 
+# Batch 40 phase B: sizeof -- sizeof(type/struct-instance/variable) and generic
+# sizeof(T) folded per instantiation; 42 on the C, native x86 and VM backends.
+add_test(NAME sizeof
+    COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_sizeof.sh
+    $<TARGET_FILE:vatricc> $<TARGET_FILE:vatrvm>)
+
 # Batch 38: opt3 regression for the cemit inline/enum-match type-loss bug
 # (payload-less enum binding used as an inlined match scrutinee must lower to a
 # value switch, not a bogus `.tag`).

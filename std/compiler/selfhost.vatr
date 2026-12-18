@@ -739,6 +739,9 @@ struct Program {
 
     StructDef** gstructs;
     u64 ngstructs;
+    
+
+    u64 used_sizeof;
 }
 
 
@@ -3464,11 +3467,12 @@ struct Parser {
     i64* cvals;      
     u64 nc;          
     u64 ccap;
+    u64 used_sizeof; 
 }
 
 Parser* parser_new(Arena* a, VecToken* toks) {
     
-    Parser* p = arena_alloc(a, 104);
+    Parser* p = arena_alloc(a, 112);
     p->toks = toks;
     p->pos = 0;
     p->a = a;
@@ -3480,6 +3484,7 @@ Parser* parser_new(Arena* a, VecToken* toks) {
     p->cvals = arena_alloc(a, ccap0 * 8);
     p->nc = 0;
     p->ccap = ccap0;
+    p->used_sizeof = 0;
     p->err = "";
     p->err_line = 0;
     p->err_found = "";
@@ -3720,6 +3725,22 @@ Expr* parse_primary(Parser* p) {
 
 
     Expr* e = 0;
+    
+
+
+    if (t.kind == TokenKind::IDENT && ast_name_eq(t.value, "sizeof") != 0 &&
+        p_tok_at(p, 1).kind == TokenKind::LPAREN) {
+        p_advance(p); 
+        p_advance(p); 
+        byte* styp = p_tyref(p);
+        if (p->failed != 0) { return 0; }
+        p_expect(p, TokenKind::RPAREN, "expected ')' after sizeof argument");
+        if (p->failed != 0) { return 0; }
+        p->used_sizeof = 1;
+        Expr** sargs = new_expr_array(p->a, 2);
+        sargs[0] = new_str_lit(p->a, styp);
+        return new_call(p->a, "sizeof", sargs, 1);
+    }
     if (t.kind == TokenKind::AMP) {
         p_advance(p);
         Expr* operand = parse_primary(p);
@@ -4680,7 +4701,7 @@ u64 param_sz() { return 16; }
 u64 body_cap() { return 1024; }   
 u64 ptr_sz() { return 8; }      
 u64 funcdecl_sz() { return 72; }
-u64 program_sz() { return 96; } 
+u64 program_sz() { return 104; } 
 u64 gparam_cap() { return 16; } 
 
 
@@ -5426,6 +5447,7 @@ Program* parse_program(Parser* p) {
     prog->ngfuncs = ngf;
     prog->gstructs = gstructs;
     prog->ngstructs = ngs;
+    prog->used_sizeof = p->used_sizeof;
     return prog;
 }
 
@@ -5612,6 +5634,46 @@ byte* mono_type(Arena* a, Program* p, MonoInst* mi, byte* ty,
     byte* inst = mono_struct_instance(a, p, mi, base, args, n, depth);
     if (trailing[0] == 0) { return inst; }
     return mono_cat(a, inst, trailing);
+}
+
+
+
+i64 mono_sizeof(Arena* a, Program* p, byte* ty) {
+    u64 l = mono_strlen(ty);
+    if (l == 0) { return 0; }
+    if (ty[l - 1] == '*') { return 8; }
+    if (l == 3 && ty[0] == 'i' && ty[1] == '6' && ty[2] == '4') { return 8; }
+    if (l == 3 && ty[0] == 'u' && ty[1] == '6' && ty[2] == '4') { return 8; }
+    if (l == 3 && ty[0] == 'f' && ty[1] == '6' && ty[2] == '4') { return 8; }
+    if (l == 4 && ty[0] == 'b' && ty[1] == 'y' && ty[2] == 't' && ty[3] == 'e') { return 1; }
+    if (l == 2 && ty[0] == 'u' && ty[1] == '8') { return 1; }
+    if (l == 3 && ty[0] == 'i' && ty[1] == '3' && ty[2] == '2') { return 4; }
+    if (l == 3 && ty[0] == 'u' && ty[1] == '3' && ty[2] == '2') { return 4; }
+    if (l == 3 && ty[0] == 'f' && ty[1] == '3' && ty[2] == '2') { return 4; }
+    if (ty[0] == '[') {
+        u64 semi = 1;
+        while (ty[semi] != 0 && ty[semi] != ';') { semi = semi + 1; }
+        if (ty[semi] == ';') {
+            byte* elem = mono_substr(a, ty, 1, semi - 1);
+            u64 es = semi + 1;
+            while (ty[es] == ' ') { es = es + 1; }
+            i64 n = 0;
+            while (ty[es] >= '0' && ty[es] <= '9') { n = n * 10 + digit_val(ty[es]); es = es + 1; }
+            return mono_sizeof(a, p, elem) * n;
+        }
+        return 0;
+    }
+    u64 i = 0;
+    while (i < p->nstructs) {
+        if (ast_name_eq(p->structs[i]->name, ty) != 0) {
+            i64 nf = 0;
+            u64 f = 0;
+            while (f < p->structs[i]->nfields) { nf = nf + 1; f = f + 1; }
+            return nf * 8;
+        }
+        i = i + 1;
+    }
+    return 0;
 }
 
 
@@ -5964,6 +6026,24 @@ Expr* mono_expr(Arena* a, Program* p, MonoInst* mi, byte** gps, byte** tas, u64 
     if (e == 0) { return 0; }
     match (*e) {
         Expr::Call(name, args, n) => {
+            if (ast_name_eq(name, "sizeof") != 0 && n == 1) {
+                match (*args[0]) {
+                    Expr::StrLit(ts) => {
+                        byte* rt = mono_type(a, p, mi, ts, gps, tas, ngp, depth);
+                        i64 sz = mono_sizeof(a, p, rt);
+                        if (sz == 0) {
+                            byte* vt = mono_scope_get(sn, st, *nsp, rt);
+                            if (vt != 0) {
+                                byte* rt2 = mono_type(a, p, mi, vt, gps, tas, ngp, depth);
+                                sz = mono_sizeof(a, p, rt2);
+                            }
+                        }
+                        if (sz == 0) { mono_error("sizeof of unknown type or expression"); mi->err = 1; }
+                        return new_int_lit(a, sz);
+                    }
+                    _ => { }
+                }
+            }
             Expr** na = new_expr_array(a, n + 1);
             u64 i = 0;
             while (i < n) { na[i] = mono_expr(a, p, mi, gps, tas, ngp, sn, st, nsp, args[i], depth); i = i + 1; }
@@ -6124,7 +6204,7 @@ byte* mono_instance(Arena* a, Program* p, MonoInst* mi, FuncDecl* tmpl,
 
 
 u64 mono_program(Arena* a, Program* p) {
-    if (p->ngfuncs == 0 && p->ngstructs == 0) { return 0; }
+    if (p->ngfuncs == 0 && p->ngstructs == 0 && p->used_sizeof == 0) { return 0; }
     MonoInst mi;
     mi.cap = p->nfuncs + p->ngfuncs + 16;
     mi.names = new_name_array(a, mi.cap + 1);

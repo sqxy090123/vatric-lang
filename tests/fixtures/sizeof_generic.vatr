@@ -1,0 +1,26 @@
+// sizeof fixture (Batch 40 phase B). sizeof is folded to an IntLit at mono
+// time, so all backends emit the same constant.
+//   sizeof(i64)=8, sizeof(byte)=1, sizeof(Pair<i64,byte>)=16, sizeof(var)=8,
+//   generic sizeof(T): sz::<i64>=8, sz::<byte>=1.
+//   8+1+16+8+8+1 = 42 -> exit 42.
+// The alloc<T> instantiation also exercises sizeof(T) inside a generic body
+// (malloc(sizeof(T) * n)).
+
+extern public void* malloc(u64 n);
+
+struct Pair<T, U> { T first; U second; }
+
+i64 sz<T>(T x) { return sizeof(T); }
+T* alloc<T>(u64 n) { return malloc(sizeof(T) * n); }
+
+i64 main() {
+    i64 a = sizeof(i64);
+    i64 b = sizeof(byte);
+    i64 c = sizeof(Pair<i64, byte>);
+    i64 d = sizeof(a);
+    i64 e = sz::<i64>(42);
+    i64 f = sz::<byte>(1);
+    i64* p = alloc::<i64>(5);
+    p[0] = 0;
+    return a + b + c + d + e + f;
+}

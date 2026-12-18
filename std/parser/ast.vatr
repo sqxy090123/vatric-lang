@@ -138,6 +138,9 @@ struct Program {
      * `structs`; mono instantiates them into `structs`. */
     StructDef** gstructs;
     u64 ngstructs;
+    /* Batch 40 phase B: 1 if any `sizeof(...)` appeared (so mono runs to fold
+     * it even for a program with no generics). */
+    u64 used_sizeof;
 }
 
 /* An enum variant: `Name(payload_ty1, payload_ty2, ...)`. The payload is a
