@@ -814,3 +814,14 @@ future interactions.
   - **基准脚本 gotcha**：`set -e` 下 `t=$(median9 ...)` 若 median9 返回被测程序的校验和退出码（非 0，如 239），命令替换的非零会触发 errexit → 脚本静默中止。基准脚本不要用 `set -e`；退出码单独 `prog; rc=$?` 捕获。
   - Batch 41 基准（mother 由 C 种子构建，等价 boot2，与本机 Release；native/C 中位 9，VM 单次）：sha256 opt0/opt3 native 237/234ms、C-O2 79/79ms；blake2b 103/79、C 25/21；aes 341/306、C 100/99；rsa 189/186、C 58/57。校验和 sha=239 blake=182 aes=185 rsa=31（跨 opt0/opt3/native/C/VM 全一致；rsa=31=Python pow(m,65537,n)&0xFF）。与 Batch 38 无回归。
   - 新测试：`tests/test_generic_nested.sh`(CTest generic_nested，2/3 层嵌套+`>>`回归)；CTest 现 24 项。
+
+[Project Knowledge Summary]
+- Date: 2026-12-18
+- Context: Batch 42/43 — native backend 64-bit bug found + fixed
+- Category: Architecture / Troubleshooting
+- Instructions:
+  - **native x86 后端 `>>` 语义 bug（已修，提交 bc27943）**：`>>` 对**无符号**类型（u64/u32/u8/byte）必须是**逻辑右移 `shr`**，对有符号（i64/i32）是 `sar`。修前 native 一律发 `sar`（`emit_x86_binop`/`emit_x86_binop_imm` 的 OP_SHR），导致 u64 高位为 1 时高 32 位算错（低 32 位恒对——易被 8 位 exit 掩盖）。修法：给两个 emit 函数加 `u_shr` 标志，由 `x_expr_unsigned(t, lhs)`（基于 `x_type_of`，对 Binary 递归 lhs）判定；u64→shr，i64→sar。C 后端本就发 C `>>`（uint64_t→逻辑），故 native 修后与 C 一致。i64 内核(sha/blake/aes/rsa)不受影响。
+  - **VM 后端 u64 `>>` 仍是算术**：`src/vm/vatrvm.c:625` 用 `(int64_t)a >> (b&63)`；且 VM 不解析 `strtoul` extern。src/ 不可改，故 VM 与 C/native 在 u64 `>>` 上不一致属**已知、本轮不修**的独立问题。写跨后端测试时 VM 勿用于 u64 右移/含 strtoul 的程序。
+  - **类型敏感代码生成已有先例**：native 后端已用 `x_expr_is_u32` 做 u32 自动截断（`mov eax,eax`）；本次 `>>` 的 u/s 判定是同一思路（按 lhs 静态类型）。`x_type_of(t, expr)` 可解析 Var/Member/Index/Deref/AsCast/Call 的静态类型。
+  - 回归测试：`tests/test_u64_arith.sh`(CTest u64_arith，native==C 后端==C twin，全 64 位比较，含 all-ones 逻辑右移 + 乘法边界)；`tests/bench42/run.sh check`(CTest bench42，mem/cpu/mix 校验和一致，不计时)。CTest 现 26 项。
+  - 性能（修后，mother=C 种子构建，native/C 中位 9）：mem V 74.3/74.9 vs C-O2 76ms（略快）、cpu 175.1 vs 175、mix 31.2 vs 30.5；≈ gcc -O2，约 2x 于 C-O0。修前后无回归（shr/sar 同指令数）。
