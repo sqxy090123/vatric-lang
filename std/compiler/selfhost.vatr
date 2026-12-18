@@ -7854,6 +7854,13 @@ void emit_expr(VecU8* c, Ctx* ctx, Expr* e) {
             }
         }
         Expr::Call(name, args, nargs) => {
+            if (streq(name, "cpu_has") != 0) {
+                
+
+                emit_u8(c, op_push_u64());
+                emit_u64(c, 0);
+                return;
+            }
             if (streq(name, "alloc_huge") != 0) {
                 if (ctx->has_error == 0) {
                     ctx->has_error = 1;
@@ -9979,7 +9986,19 @@ void emit_c_expr(CEmitCtx* cx, Out* o, Expr* e) {
             }
         }
         Expr::Call(name, args, nargs) => {
-            if (streq_eq(name, "alloc_huge") != 0) {
+            if (streq_eq(name, "cpu_has") != 0) {
+                
+
+
+
+                if (nargs >= 1) {
+                    out_str(o, "(__builtin_cpu_supports(");
+                    emit_c_expr(cx, o, args[0]);
+                    out_str(o, ") != 0)");
+                } else {
+                    out_str(o, "(0)");
+                }
+            } else if (streq_eq(name, "alloc_huge") != 0) {
                 out_str(o, "__vatr_alloc_huge(");
                 if (nargs >= 1) { emit_c_expr(cx, o, args[0]); } else { out_str(o, "0"); }
                 out_str(o, ")");
@@ -12900,7 +12919,31 @@ void emit_x86_expr(Out* o, XLocals* t, Expr* e, u64 nparams) {
             }
         }
         Expr::Call(name, args, nargs) => {
-            if (streq(name, "alloc_huge") != 0) {
+            if (streq(name, "cpu_has") != 0) {
+                
+
+
+                i64 leaf = 1;
+                i64 bit = 25;
+                byte* reg = "ecx";
+                if (nargs >= 1) {
+                    match (*args[0]) {
+                        Expr::StrLit(s) => {
+                            
+                            if (streq(s, "sha") != 0 || streq(s, "sha_ni") != 0) { leaf = 7; bit = 29; reg = "ebx"; }
+                            else { leaf = 1; bit = 25; reg = "ecx"; }
+                        }
+                        _ => {}
+                    }
+                }
+                out_str(o, "    push rbx\n    mov eax, ");
+                out_i64(o, leaf);
+                out_str(o, "\n    xor ecx, ecx\n    cpuid\n    bt ");
+                out_str(o, reg);
+                out_str(o, ", ");
+                out_i64(o, bit);
+                out_str(o, "\n    setc al\n    movzx eax, al\n    pop rbx\n");
+            } else if (streq(name, "alloc_huge") != 0) {
                 
 
 

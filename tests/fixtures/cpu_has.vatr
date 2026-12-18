@@ -1,0 +1,5 @@
+i64 main() {
+    i64 a = cpu_has("aes");
+    i64 s = cpu_has("sha");
+    return a * 2 + s;
+}

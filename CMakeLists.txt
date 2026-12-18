@@ -197,6 +197,12 @@ add_test(NAME alloc_huge
     COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_alloc_huge.sh
     $<TARGET_FILE:vatricc> $<TARGET_FILE:vatrvm>)
 
+# Batch 45: cpu_has("aes"|"sha") feature detection (native CPUID vs C builtin
+# agree; VM returns 0).
+add_test(NAME cpu_has
+    COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_cpu_has.sh
+    $<TARGET_FILE:vatricc> $<TARGET_FILE:vatrvm>)
+
 # Batch 38: opt3 regression for the cemit inline/enum-match type-loss bug
 # (payload-less enum binding used as an inlined match scrutinee must lower to a
 # value switch, not a bogus `.tag`).

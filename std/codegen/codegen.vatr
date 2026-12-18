@@ -1574,6 +1574,13 @@ void emit_expr(VecU8* c, Ctx* ctx, ast::Expr* e) {
             }
         }
         ast::Expr::Call(name, args, nargs) => {
+            if (lx::streq(name, "cpu_has") != 0) {
+                /* Batch 45: CPU feature detection is not available on the VM ->
+                 * return 0 so a cpu_has-guarded scalar fallback is taken. */
+                emit_u8(c, op_push_u64());
+                emit_u64(c, 0);
+                return;
+            }
             if (lx::streq(name, "alloc_huge") != 0) {
                 if (ctx->has_error == 0) {
                     ctx->has_error = 1;

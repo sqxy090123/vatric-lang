@@ -603,7 +603,19 @@ void emit_c_expr(CEmitCtx* cx, Out* o, ast::Expr* e) {
             }
         }
         ast::Expr::Call(name, args, nargs) => {
-            if (streq_eq(name, "alloc_huge") != 0) {
+            if (streq_eq(name, "cpu_has") != 0) {
+                /* Batch 45: cpu_has(feat) -> (__builtin_cpu_supports(feat) != 0).
+                 * The feature arg is a string literal, already emitted quoted by
+                 * emit_c_expr. (No literal double-quotes in source: the Vatric
+                 * lexer has no \" escape.) */
+                if (nargs >= 1) {
+                    out_str(o, "(__builtin_cpu_supports(");
+                    emit_c_expr(cx, o, args[0]);
+                    out_str(o, ") != 0)");
+                } else {
+                    out_str(o, "(0)");
+                }
+            } else if (streq_eq(name, "alloc_huge") != 0) {
                 out_str(o, "__vatr_alloc_huge(");
                 if (nargs >= 1) { emit_c_expr(cx, o, args[0]); } else { out_str(o, "0"); }
                 out_str(o, ")");

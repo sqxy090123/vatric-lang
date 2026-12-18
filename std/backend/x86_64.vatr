@@ -2214,7 +2214,31 @@ void emit_x86_expr(ce::Out* o, XLocals* t, ast::Expr* e, u64 nparams) {
             }
         }
         ast::Expr::Call(name, args, nargs) => {
-            if (lx::streq(name, "alloc_huge") != 0) {
+            if (lx::streq(name, "cpu_has") != 0) {
+                /* Batch 45: cpu_has("aes"|"sha") -> 0/1 via CPUID. AES-NI is
+                 * leaf1 ECX bit25; SHA-NI is leaf7 subleaf0 ECX bit29. Save rbx
+                 * (cpuid clobbers it; the backend uses rbx as d0). */
+                i64 leaf = 1;
+                i64 bit = 25;
+                byte* reg = "ecx";
+                if (nargs >= 1) {
+                    match (*args[0]) {
+                        ast::Expr::StrLit(s) => {
+                            /* SHA-NI is CPUID.(7,0).EBX bit29; AES-NI is (1,0).ECX bit25. */
+                            if (lx::streq(s, "sha") != 0 || lx::streq(s, "sha_ni") != 0) { leaf = 7; bit = 29; reg = "ebx"; }
+                            else { leaf = 1; bit = 25; reg = "ecx"; }
+                        }
+                        _ => {}
+                    }
+                }
+                ce::out_str(o, "    push rbx\n    mov eax, ");
+                ce::out_i64(o, leaf);
+                ce::out_str(o, "\n    xor ecx, ecx\n    cpuid\n    bt ");
+                ce::out_str(o, reg);
+                ce::out_str(o, ", ");
+                ce::out_i64(o, bit);
+                ce::out_str(o, "\n    setc al\n    movzx eax, al\n    pop rbx\n");
+            } else if (lx::streq(name, "alloc_huge") != 0) {
                 /* Batch 44: alloc_huge(n) -> mmap with MAP_HUGETLB, fall back to
                  * a normal anonymous mapping, else return 0. Linux mmap is
                  * syscall 9: rax=9, rdi=addr(0), rsi=len, rdx=prot(3),
