@@ -1,0 +1,25 @@
+/* enum_inline_opt3.vatr -- Batch 37/38 regression fixture.
+ *
+ * Reproduces the cemit inline/enum-match type-loss bug: `show` (a single-call
+ * void helper) is inlined at VATR_OPT=3 into the outer match arm, and the outer
+ * arm's payload binding `op` (a payload-less enum BinOp) becomes the inner
+ * `match(op)` scrutinee. Before the Batch 37 fix cemit emitted `(op).tag` for a
+ * payload-less enum -> invalid C -> gcc "request for member 'tag' in something
+ * not a structure". With the fix (register the binding's declared type, scoped
+ * per arm) it lowers to a value `switch (op)` and compiles/runs.
+ *
+ * Runs on the C backend (this is a cemit bug). Exit code 7.
+ */
+enum BinOp { ADD, SUB }
+enum Expr { Num(i64), Bin(i64, BinOp) }
+
+void show(BinOp op) { match (op) { BinOp::ADD => { } BinOp::SUB => { } } }
+
+i64 main() {
+    Expr e = Expr::Bin(1, BinOp::SUB);
+    match (e) {
+        Expr::Num(n) => { }
+        Expr::Bin(l, op) => { show(op); }
+    }
+    return 7;
+}

@@ -146,6 +146,19 @@ add_test(NAME v4
     COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_v4.sh
     $<TARGET_FILE:vatricc> $<TARGET_FILE:vatrvm>)
 
+# Batch 38: opt3 regression for the cemit inline/enum-match type-loss bug
+# (payload-less enum binding used as an inlined match scrutinee must lower to a
+# value switch, not a bogus `.tag`).
+add_test(NAME opt3_enum_match
+    COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_opt3_enum_match.sh
+    $<TARGET_FILE:vatricc>)
+
+# Batch 38: opt3 (VATR_OPT=3) self-hosting fixed point -- C sh1==sh2 and native
+# stage1==stage2==stage3. Guards the Batch 37 cemit fix against regression.
+add_test(NAME opt3_bootstrap
+    COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/scripts/test_opt3_bootstrap.sh
+    $<TARGET_FILE:vatricc>)
+
 # >6-argument SysV stack passing: a recursive 8-parameter function (7th/8th
 # args on the stack) must yield 203 on native, C and VM.
 add_test(NAME params8
