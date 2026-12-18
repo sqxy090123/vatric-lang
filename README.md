@@ -635,6 +635,47 @@ i64 main() {
 
 `tests/test_generics.sh`（已挂入 CTest，`generics`）断言：`sumn<i64>`（推断）与 `sumn<u64>`（turbofish）两实例去重且 C / 原生 / VM 三后端一致；`id::<i64>(42)` → 42；以及上述拒绝规则均以错误中止。
 
+## 泛型结构体（Batch 40）
+
+在结构体名后写 `<T, U, ...>` 声明泛型结构体；实例化时显式给出类型实参（结构体类型实参**不做推断**）：
+
+```vatr
+struct Pair<T, U> { T first; U second; }   /* C 风格字段：type name; */
+
+i64 main() {
+    Pair<i64, byte> p;   /* 显式实例化：__vatr_g_Pair__i64_byte */
+    p.first = 40;
+    p.second = 2;
+    return p.first + p.second;   /* 42 */
+}
+```
+
+- 实例化由同一个 `mono` pass 完成：遍历变量声明、函数参数、返回类型、结构体字段、全局变量、数组元素类型中的 `Base<...>`，生成 `__vatr_g_<Name>__<后缀>`（`*`→`p`，多参数 `_` 连接）并注册为普通结构体——三后端零改动。
+- 字段按 8 字节均匀布局（`first@0, second@8`）；结构体按值返回遵循现有 sret 约定（>16 字节用隐藏指针），泛型实例化后即普通结构体，自动适用。
+- 实例化结构体会按字段依赖做拓扑排序（被引用者先于引用者定义），满足 C 后端的「incomplete type」规则与 VM 的布局扫描。
+- **限制**：仅支持单层 `A<B>`；嵌套 `A<B<C>>` 的 `>>` 被词法成右移（SHR），暂不支持（留阶段 2）。泛型函数与泛型结构体可组合（如 `fn f<T>(p: Pair<i64, T>)`）。
+
+## sizeof（Batch 40）
+
+`sizeof(T)` 或 `sizeof(expr)` 返回类型大小（字节，u64 常量），在单态化时折叠为整数字面量，因此三后端天然一致。
+
+```vatr
+extern public void* malloc(u64 n);
+T* alloc<T>(u64 n) { return malloc(sizeof(T) * n); }   /* sizeof(T) 按实例折叠 */
+
+i64 main() {
+    i64* p = alloc::<i64>(5);        /* malloc(8*5) */
+    i64 a = sizeof(i64);             /* 8 */
+    i64 b = sizeof(byte);            /* 1 */
+    i64 c = sizeof(Pair<i64, byte>); /* 16 */
+    return p[0];
+}
+```
+
+- 大小规则：`byte/u8`=1，`i32/u32/f32`=4，`i64/u64/f64`/任意指针=8，结构体=`字段数×8`，数组 `[T; N]`=`sizeof(T)×N`。
+- `sizeof(T)` 在泛型函数体内先做类型替换（`T`→具体类型）再折叠；`sizeof(变量)` 回退到该变量的声明类型。
+- 仅支持 `sizeof(类型名)` / `sizeof(简单变量)`；复杂表达式 `sizeof(a+b)` 暂不支持。
+
 ## v1.2.0：五路径语义一致性（native-consistency）
 
 Vatric 的三大后端在自举编译器下实现了 100% 语义一致。`tests/test_five_paths.sh`（已挂入 CTest，`five_paths`）对同一份源码断言 5 条路径退出码完全相同：
