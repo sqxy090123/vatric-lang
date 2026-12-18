@@ -210,6 +210,12 @@ add_test(NAME aes_ni
     COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_aes_ni.sh
     $<TARGET_FILE:vatricc>)
 
+# Batch 45 phase D: AES-NI runtime fallback via cpu_has (if(cpu_has("aes")){AES-NI}
+# else{software}); both ciphertexts agree, native + C return the FIPS-197 checksum.
+add_test(NAME aes_fallback
+    COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_aes_fallback.sh
+    $<TARGET_FILE:vatricc>)
+
 # Batch 38: opt3 regression for the cemit inline/enum-match type-loss bug
 # (payload-less enum binding used as an inlined match scrutinee must lower to a
 # value switch, not a bogus `.tag`).

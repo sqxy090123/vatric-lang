@@ -765,6 +765,56 @@ Vatric 的三大后端在自举编译器下实现了 100% 语义一致。`tests/
 - **VM 局部槽上限 255（未修复，本轮规避）**：VM 的 `LOAD/STORE/ADDR` 槽号是 u8（`emit_slot` = `low8`，运行时 `rd_u8`），一个函数内局部槽超过 255 会截断——例如 `[i64;256]` 局部数组会把其后的局部变量挤到 ≥256 槽并回绕、别名到数组元素。AES 的 S 盒原本用 256 元素局部数组字面量，在 VM 上被此限制破坏（校验和错、越界崩溃）。规避：改用 256 条直接 `SBOX[i]=v` 赋值（全局数组按下标指针寻址、不占局部槽）。最小修复：把槽号从 u8 扩到 u16（改 `emit_slot`、运行时 `rd_u16` 及对应 opcode 操作数宽度）。
 - **符号名 `ST` 与 GAS x87 寄存器冲突（踩坑记录）**：全局数组命名为 `ST` 时，原生后端发出的 `lea rax,[rip + ST]` 被 GAS 把 `ST` 当成 x87 `st` 寄存器而报 `not a valid base/index expression`。避免用 `ST`/`st` 等作全局名（已改为 `STATE`）。
 
+## 挖矿原语：CPUID 门控 + AES-NI/SHA-NI 内建（Batch 45）
+
+面向 RandomX/加密挖矿热路径的 CPU 特性检测与 AES-NI 内建。
+
+### CPU 特性检测 `cpu_has(feat)`
+
+`cpu_has("aes")` / `cpu_has("sha")` 返回 `0`/`1`（`feat` 为字符串字面量）。
+
+- **原生 x86-64**：发 `cpuid`——AES-NI 为 leaf1 ECX bit25，SHA-NI 为 leaf7 subleaf0 EBX bit29（`push/pop rbx` 保护）。
+- **C**：`(__builtin_cpu_supports(feat) != 0)`（该内建返回非 1 的位掩码，故归一化）。
+- **VM**：无 CPUID，返回 `0`，从而走标量回退。
+
+### AES-NI 内建（指针式 v4）
+
+| 内建 | 语义 |
+|---|---|
+| `aesenc(state, key)` | `state = AESRound(state) XOR key`（就地） |
+| `aesenclast(state, key)` | 末轮（无 MixColumns） |
+| `aeskeygenassist(dst, key, imm)` | `dst = AESKEYGENASSIST(key, imm8)` |
+
+原生发 SSE `aesenc/aesenclast/aeskeygenassist`；C 用 `target("aes")` 包装的 `__builtin_ia32_aesenc128` 等；VM 拒绝（编译期报错）。AES-128 密钥扩展做一次后，数据轮 `aesenc×9 + aesenclast×1` 即完成单块加密，与软件 AES 逐字节一致（FIPS-197 向量校验和 29）。
+
+### 运行时回退（`if/else`）
+
+```c
+if (cpu_has("aes") == 1) {
+    aesenc(&state, &rk);      /* AES-NI 路径 */
+} else {
+    aes_round_software(...);  /* 标量回退（VM / 无 AES 的 CPU） */
+}
+```
+
+注意：VM 在**编译期**拒绝 AES-NI 内建，因此带 AES-NI 分支的程序只能在 C/x86 上编译；面向 VM 的代码须为纯标量。
+
+### 性能（10 万次链式 AES-128，校验和一致）
+
+| 后端 | 软件 AES | AES-NI | 加速比 |
+|---|---:|---:|---:|
+| 原生 x86-64（opt3） | 345 ms | **5 ms** | **~69x** |
+| C `-O2` | 100 ms | **4 ms** | **~25x** |
+
+### SHA-NI 状态
+
+`sha256rnds2` / `sha256msg1` / `sha256msg2` 已在三后端实现（native/C 一致、VM 拒绝），但完整 SHA-256 组装尚未验证：实测 `sha256rnds2` 的硬件语义与 Intel SDM 记载的标准 2 轮函数不符（WK 预加进 A/E，输出打包非 `(A2,B2,E2,F2)`），需按权威参考实现（OpenSSL `sha256-x86_64.pl`）重做后启用。
+
+### 相关实现要点
+
+- C prelude 的 `target("aes")` 引号用 `out_ch('"')`（`c_tattr`）发出——自举词法器无 `\"` 转义。
+- 向量 typedef 加 `may_alias`，否则 `-O2` 严格别名会误优化 `i64↔vector` 重解释。
+
 ## 测试
 
 - `tests/test_lexer.c`、`tests/test_parser.c`、`tests/test_typecheck.c`：单元测试
@@ -781,5 +831,6 @@ Vatric 的三大后端在自举编译器下实现了 100% 语义一致。`tests/
 - `scripts/test_native_bootstrap.sh`（Batch 25，原生三阶段自举）：原生后端独立自举，`stage2.s == stage3.s` 字节一致，stage2 编译 `enum_match`(159) / `rand_nest_loop`(206) / `memory_hard`(96) 全部正确。
 - `tests/test_blake2b.sh`（Batch 26，纯 Vatric 密码学）：BLAKE2b-256 的 `"abc"` / `""` 摘要在原生 / C / VM 三后端与 Python 一致（`115 ^ 157 = 238`）。
 - `tests/test_aes.sh`（Batch 26，纯 Vatric 密码学）：AES-128 的 FIPS-197 向量密文在三后端一致（`29`）。
+- `tests/test_cpu_has.sh` / `test_aes_ni.sh` / `test_aes_fallback.sh`（Batch 45，挖矿原语）：`cpu_has("aes"|"sha")` 原生==C、VM=0；AES-NI 内建加密 FIPS-197 向量 == 软件 AES（校验和 29，native==C，VM 拒绝）；`cpu_has` 门控回退（if/else）两路径一致（29）。
 
 运行：`ctest --test-dir build`
