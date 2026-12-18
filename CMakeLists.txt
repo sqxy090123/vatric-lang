@@ -174,6 +174,17 @@ add_test(NAME sizeof
     COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_sizeof.sh
     $<TARGET_FILE:vatricc> $<TARGET_FILE:vatrvm>)
 
+# Batch 43: 64-bit arithmetic parity (u64 `>>` logical, multiply exact).
+# native vs C backend vs a C twin, full 64-bit compare.
+add_test(NAME u64_arith
+    COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_u64_arith.sh
+    $<TARGET_FILE:vatricc>)
+
+# Batch 42 kernels (mem/cpu/mix): checksum parity C vs Vatric native (no timing).
+add_test(NAME bench42
+    COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/bench42/run.sh check
+    $<TARGET_FILE:vatricc>)
+
 # Batch 38: opt3 regression for the cemit inline/enum-match type-loss bug
 # (payload-less enum binding used as an inlined match scrutinee must lower to a
 # value switch, not a bogus `.tag`).

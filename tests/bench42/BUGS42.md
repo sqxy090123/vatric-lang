@@ -1,59 +1,36 @@
-# Batch 42 findings: native x86 backend u64 multiply bug
+# Batch 42/43: native x86 backend 64-bit bug — FIXED (Batch 43)
 
-## Summary
-The **native x86 backend** computes the wrong **high 32 bits** of a 64-bit
-`multiply + add` result for certain runtime operand values. Low 32 bits are
-always correct; high 32 bits differ. The **C backend** (and a plain C
-reference) are correct. The bug is in shared native codegen, so it affects
-**both opt0 and opt3** identically.
+## Root cause (corrected)
+It was **not** a multiply bug. The native x86 backend emitted **`sar` (arithmetic
+shift)** for *every* `>>`, but Vatric's `>>` on an **unsigned** type (`u64`) must
+be **logical (`shr`)** — which is exactly what the C backend emits for
+`uint64_t`. For a `u64` value with the top bit set, `sar` fills with 1s and
+`shr` with 0s, so the two disagree. The Batch-42 kernels shift high-bit values
+(e.g. `v0 >> 17`, xorshift `x >> 7`) and feed the result into a multiply, which
+turned the wrong high bits into an apparent "multiply high-half" error
+(low 32 bits matched because the top bits only affect the high half).
 
-## Impact
-- `tests/bench42/{mem,cpu,mix}.vatr` compile fine but give a different checksum
-  on native than on the C backend / C. Observed (seeds `0x12345678 / 0x9abcdef0
-  / 0x0f1e2d3c`): mem C=34 vs native=147; cpu C=55 vs native=143; mix C=53 vs
-  native=1. Each side is internally consistent across its own opt levels.
-- Scope is native-only:
-  - Vatric -> C backend (`VATR_TARGET=c`) == C reference (correct).
-  - Vatric -> native x86 (`VATR_TARGET=x86`) is wrong, opt0 == opt3 (wrong).
-  - Vatric -> VM: unrelated failure (`call to unknown function 4294967295`; the
-    VM does not resolve the `strtoul` extern) — separate VM limitation.
+Direct proof (`tests/../` shift test): `u64 0x8000000000000000 >> 4` →
+C / Vatric-C-backend `0x0800…`, native (pre-fix) `0xF800…`. i64 `>>` stays
+arithmetic (correct), so the crypto kernels (i64) were unaffected.
 
-## Reproduction (Vatric-internal; no C needed)
-`tests/bench42/repro_native_mul.vatr` (N=4096, I=136). Same source, two
-backends disagree:
+## Fix
+`std/backend/x86_64.vatr`: `emit_x86_binop` / `emit_x86_binop_imm` take a
+`u_shr` flag and emit **`shr` for unsigned lhs (u64/u32/u8/byte), `sar` for
+signed**. The flag comes from `x_expr_unsigned(t, lhs)` (a small type oracle
+built on the existing `x_type_of`, recursing through Binary lhs). This matches
+the C backend's C semantics; i64 code (sha/blake/aes/rsa) still uses `sar`.
 
-```
-M=mother; export VATR_S1=0x12345678 VATR_S2=0x9abcdef0 VATR_S3=0x0f1e2d3c
-VATR_TARGET=x86 VATR_IN=repro_native_mul.vatr VATR_OUT=rn.s $M; as rn.s -o rn.o; gcc -no-pie -o rn rn.o
-VATR_TARGET=c   VATR_IN=repro_native_mul.vatr VATR_OUT=rc.c $M; gcc -O2 -o rc rc.c
-cmp <(./rn) <(./rc)   # => differ
-```
+## Verification
+- Repro (`repro_native_mul.vatr`, N=4096, I=136): native == C backend now.
+- Batch 42 mem/cpu/mix: checksums all equal (C-O0/-O2/-O3 == Vatric opt0/opt3).
+- 3 kernels (sha/blake/aes/rsa) unchanged; self-host C/native/opt3 fixed points
+  INTACT; CTest green.
 
-First divergence is at loop iteration 136, buffer index 1939:
-```
-sp (LCG state)  = 00f809c6cbe81793     (both sides equal)
-v0 = buf[1939]  = d1b654702f9e9b87     (both sides equal)
-q  = v0^(v0>>17)= d1b63cab05a68c48
-correct  q*M+sp = 9c53695c9d4023bb     (C backend / C)
-native   q*M+sp = 6e88e95c9d4023bb     (M = 2685821657736338717 = 0x2545F4914F6CDD1D)
-                                ^^^^ low 32 = 9d4023bb equal; high 32 wrong
-```
-
-## Analysis
-- Only the multiply+add (`(v0^(v0>>17)) * 2685821657736338717 + state`) is
-  affected; `sp`, `v0`, `q`, the shifts and the buffer fill are all correct.
-- The error is high-32-only, low-32 exact — the classic signature of a 64x64
-  multiply whose low half is right but whose high half / carry is wrong.
-- It is **value-specific**: the same expression with literal-initialized
-  operands is correct, and a loop-derived seed set that never hits the
-  triggering operand values does not reproduce. So it is a runtime-path /
-  register-allocation / carry-handling defect in the native multiply lowering,
-  not a simple constant truncation (a plain `imul r64,r64,imm32` truncation was
-  ruled out numerically).
-
-## Status
-Per Batch 42 protocol this is reported, not fixed here (no compiler changes
-made). Likely a 64-bit multiply high-half/carry or register-aliasing bug in
-`std/backend/x86_64.vatr`. Recommend fixing there before trusting native
-numeric parity on 64-bit multiply-heavy code; the existing benchmark kernels
-(sha/blake/aes/rsa) happen not to trigger it.
+## Remaining (out of scope)
+- **VM**: `src/vm/vatrvm.c:625` does `(int64_t)a >> (b&63)` — arithmetic — so
+  VM also diverges from C/native on u64 `>>`. It is in `src/` (unmodifiable) and
+  also lacks the `strtoul` extern, so the VM cannot run the bench42 programs.
+  This is a separate pre-existing inconsistency, not fixed here.
+- Regression tests added: `u64_arith` (native vs C backend vs C twin, full
+  64-bit) and `bench42` (mem/cpu/mix checksum parity, no timing).

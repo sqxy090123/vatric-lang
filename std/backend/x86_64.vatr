@@ -1198,7 +1198,27 @@ void emit_x86_load_imm(ce::Out* o, i64 v) {
  * Division/modulo sign-extend rax into rdx:rax with `cqo` then `idiv rcx`
  * (signed division, as Vatric's `/` and `%` are signed). Shifts take their
  * count in cl (low byte of rcx), which is where the rhs already sits. */
-void emit_x86_binop(ce::Out* o, ast::BinOp op) {
+/* 1 if `ty` is an unsigned integer type (u64/u32/u8/byte); `>>` on these must
+ * be logical (shr). Signed ints and pointers -> 0 (arithmetic sar). */
+u8 x_ty_is_unsigned(byte* ty) {
+    if (ty == 0) { return 0; }
+    if (ty[0] == 'u') { return 1; }
+    if (lx::streq(ty, "byte") != 0) { return 1; }
+    return 0;
+}
+
+/* Static unsigned-ness of an expression, used to choose shr vs sar for `>>`.
+ * A Binary's result type is its lhs type for the arithmetic ops, so recurse on
+ * the lhs (handles `(a ^ (a >> 7)) >> 3` etc.). */
+u8 x_expr_unsigned(XLocals* t, ast::Expr* e) {
+    if (e == 0) { return 0; }
+    match (*e) {
+        ast::Expr::Binary(bl, bop, br) => { return x_expr_unsigned(t, bl); }
+        _ => { return x_ty_is_unsigned(x_type_of(t, e)); }
+    }
+}
+
+void emit_x86_binop(ce::Out* o, ast::BinOp op, u8 u_shr) {
     match (op) {
         ast::BinOp::OP_ADD     => { ce::out_str(o, "    add rax, rcx\n"); }
         ast::BinOp::OP_SUB     => { ce::out_str(o, "    sub rax, rcx\n"); }
@@ -1216,7 +1236,13 @@ void emit_x86_binop(ce::Out* o, ast::BinOp op) {
         ast::BinOp::OP_BITOR   => { ce::out_str(o, "    or rax, rcx\n"); }
         ast::BinOp::OP_BITXOR  => { ce::out_str(o, "    xor rax, rcx\n"); }
         ast::BinOp::OP_SHL     => { ce::out_str(o, "    shl rax, cl\n"); }
-        ast::BinOp::OP_SHR     => { ce::out_str(o, "    sar rax, cl\n"); }
+        /* `>>` is logical for an unsigned lhs (u64/u32/u8/byte) and arithmetic
+         * for a signed one -- matching the C backend (uint64_t vs int64_t).
+         * `u_shr` is set from the lhs static type at the call site. */
+        ast::BinOp::OP_SHR     => {
+            if (u_shr != 0) { ce::out_str(o, "    shr rax, cl\n"); }
+            else { ce::out_str(o, "    sar rax, cl\n"); }
+        }
         /* Comparisons produce 0 or 1 in rax (signed, matching Vatric's i64
          * ordering). We compare rax (lhs) against rcx (rhs), materialize the
          * 0/1 in al, then zero-extend into rax so the result is a full i64. */
@@ -1260,7 +1286,7 @@ u8 x_binop_imm_ok(ast::BinOp op, i64 v) {
     if (op == ast::BinOp::OP_GE) { return x_intlit_fits32(v); }
     return 0;   /* DIV / MOD need a register operand */
 }
-void emit_x86_binop_imm(ce::Out* o, ast::BinOp op, i64 v) {
+void emit_x86_binop_imm(ce::Out* o, ast::BinOp op, i64 v, u8 u_shr) {
     if (op == ast::BinOp::OP_ADD) { ce::out_str(o, "    add rax, "); ce::out_i64(o, v); ce::out_str(o, "\n"); }
     else if (op == ast::BinOp::OP_SUB) { ce::out_str(o, "    sub rax, "); ce::out_i64(o, v); ce::out_str(o, "\n"); }
     else if (op == ast::BinOp::OP_MUL) { ce::out_str(o, "    imul rax, rax, "); ce::out_i64(o, v); ce::out_str(o, "\n"); }
@@ -1268,7 +1294,7 @@ void emit_x86_binop_imm(ce::Out* o, ast::BinOp op, i64 v) {
     else if (op == ast::BinOp::OP_BITOR) { ce::out_str(o, "    or rax, "); ce::out_i64(o, v); ce::out_str(o, "\n"); }
     else if (op == ast::BinOp::OP_BITXOR) { ce::out_str(o, "    xor rax, "); ce::out_i64(o, v); ce::out_str(o, "\n"); }
     else if (op == ast::BinOp::OP_SHL) { ce::out_str(o, "    shl rax, "); ce::out_i64(o, v); ce::out_str(o, "\n"); }
-    else if (op == ast::BinOp::OP_SHR) { ce::out_str(o, "    sar rax, "); ce::out_i64(o, v); ce::out_str(o, "\n"); }
+    else if (op == ast::BinOp::OP_SHR) { if (u_shr != 0) { ce::out_str(o, "    shr rax, "); } else { ce::out_str(o, "    sar rax, "); } ce::out_i64(o, v); ce::out_str(o, "\n"); }
     else {
         ce::out_str(o, "    cmp rax, ");
         ce::out_i64(o, v);
@@ -2327,7 +2353,7 @@ void emit_x86_expr(ce::Out* o, XLocals* t, ast::Expr* e, u64 nparams) {
                     }
                     if (imm != 0) {
                         emit_x86_expr(o, t, lhs, nparams);
-                        emit_x86_binop_imm(o, op, immv);
+                        emit_x86_binop_imm(o, op, immv, x_expr_unsigned(t, lhs));
                         if ((x_expr_is_u32(t, lhs) != 0 || x_expr_is_u32(t, rhs) != 0)
                             && x_u32_op_needs_mask(op) != 0) {
                             ce::out_str(o, "    mov eax, eax\n");
@@ -2357,7 +2383,7 @@ void emit_x86_expr(ce::Out* o, XLocals* t, ast::Expr* e, u64 nparams) {
                     emit_x86_expr(o, t, rhs, nparams);
                     ce::out_str(o, "    mov rcx, rax\n");
                     emit_op_restore_rax(o, t);
-                    emit_x86_binop(o, op);
+                    emit_x86_binop(o, op, x_expr_unsigned(t, lhs));
                     /* u32 auto-truncation: clear the high 32 bits after an op
                      * that can overflow (ADD/SUB/MUL/SHL) when an operand is
                      * u32, so the result wraps like the VM/C backends. */

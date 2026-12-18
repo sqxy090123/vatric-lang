@@ -1,0 +1,21 @@
+/* Batch 43 regression: u64 `>>` must be LOGICAL (matches the C backend /
+ * uint64_t), and 64-bit multiply must be exact. Native must agree with the C
+ * backend and the C twin (tests/u64_arith.c) bit-for-bit. (VM is excluded: its
+ * SHR opcode is arithmetic in src/vm, out of scope.) Writes the 64-bit
+ * checksum so high-bit differences are visible (an 8-bit exit would hide them).
+ */
+extern public i64 write(i64 fd, u64* b, u64 n);
+
+i64 main() {
+    /* runtime all-ones (loop-built so it is not constant-folded) */
+    u64 ones = 0;
+    u64 i = 0;
+    while (i < 64) { ones = (ones << 1) | 1; i = i + 1; }
+    u64 sh = ones >> 13;                   /* u64 logical shift, high bit set */
+    u64 m1 = ones * ones;                  /* 0xFFFF..FF * 0xFFFF..FF */
+    u64 m2 = ones * 2685821657736338717;   /* big const * runtime value */
+    u64 m3 = (ones >> 32) * 4294967296;    /* 2^32 * 2^32 */
+    u64 c = sh ^ m1 ^ m2 ^ m3 ^ (ones << 3);
+    write(1, &c, 8);
+    return 0;
+}

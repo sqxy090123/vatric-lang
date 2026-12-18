@@ -11831,7 +11831,27 @@ void emit_x86_load_imm(Out* o, i64 v) {
 
 
 
-void emit_x86_binop(Out* o, BinOp op) {
+
+
+u8 x_ty_is_unsigned(byte* ty) {
+    if (ty == 0) { return 0; }
+    if (ty[0] == 'u') { return 1; }
+    if (streq(ty, "byte") != 0) { return 1; }
+    return 0;
+}
+
+
+
+
+u8 x_expr_unsigned(XLocals* t, Expr* e) {
+    if (e == 0) { return 0; }
+    match (*e) {
+        Expr::Binary(bl, bop, br) => { return x_expr_unsigned(t, bl); }
+        _ => { return x_ty_is_unsigned(x_type_of(t, e)); }
+    }
+}
+
+void emit_x86_binop(Out* o, BinOp op, u8 u_shr) {
     match (op) {
         BinOp::OP_ADD     => { out_str(o, "    add rax, rcx\n"); }
         BinOp::OP_SUB     => { out_str(o, "    sub rax, rcx\n"); }
@@ -11849,7 +11869,13 @@ void emit_x86_binop(Out* o, BinOp op) {
         BinOp::OP_BITOR   => { out_str(o, "    or rax, rcx\n"); }
         BinOp::OP_BITXOR  => { out_str(o, "    xor rax, rcx\n"); }
         BinOp::OP_SHL     => { out_str(o, "    shl rax, cl\n"); }
-        BinOp::OP_SHR     => { out_str(o, "    sar rax, cl\n"); }
+        
+
+
+        BinOp::OP_SHR     => {
+            if (u_shr != 0) { out_str(o, "    shr rax, cl\n"); }
+            else { out_str(o, "    sar rax, cl\n"); }
+        }
         
 
 
@@ -11893,7 +11919,7 @@ u8 x_binop_imm_ok(BinOp op, i64 v) {
     if (op == BinOp::OP_GE) { return x_intlit_fits32(v); }
     return 0;   
 }
-void emit_x86_binop_imm(Out* o, BinOp op, i64 v) {
+void emit_x86_binop_imm(Out* o, BinOp op, i64 v, u8 u_shr) {
     if (op == BinOp::OP_ADD) { out_str(o, "    add rax, "); out_i64(o, v); out_str(o, "\n"); }
     else if (op == BinOp::OP_SUB) { out_str(o, "    sub rax, "); out_i64(o, v); out_str(o, "\n"); }
     else if (op == BinOp::OP_MUL) { out_str(o, "    imul rax, rax, "); out_i64(o, v); out_str(o, "\n"); }
@@ -11901,7 +11927,7 @@ void emit_x86_binop_imm(Out* o, BinOp op, i64 v) {
     else if (op == BinOp::OP_BITOR) { out_str(o, "    or rax, "); out_i64(o, v); out_str(o, "\n"); }
     else if (op == BinOp::OP_BITXOR) { out_str(o, "    xor rax, "); out_i64(o, v); out_str(o, "\n"); }
     else if (op == BinOp::OP_SHL) { out_str(o, "    shl rax, "); out_i64(o, v); out_str(o, "\n"); }
-    else if (op == BinOp::OP_SHR) { out_str(o, "    sar rax, "); out_i64(o, v); out_str(o, "\n"); }
+    else if (op == BinOp::OP_SHR) { if (u_shr != 0) { out_str(o, "    shr rax, "); } else { out_str(o, "    sar rax, "); } out_i64(o, v); out_str(o, "\n"); }
     else {
         out_str(o, "    cmp rax, ");
         out_i64(o, v);
@@ -12960,7 +12986,7 @@ void emit_x86_expr(Out* o, XLocals* t, Expr* e, u64 nparams) {
                     }
                     if (imm != 0) {
                         emit_x86_expr(o, t, lhs, nparams);
-                        emit_x86_binop_imm(o, op, immv);
+                        emit_x86_binop_imm(o, op, immv, x_expr_unsigned(t, lhs));
                         if ((x_expr_is_u32(t, lhs) != 0 || x_expr_is_u32(t, rhs) != 0)
                             && x_u32_op_needs_mask(op) != 0) {
                             out_str(o, "    mov eax, eax\n");
@@ -12990,7 +13016,7 @@ void emit_x86_expr(Out* o, XLocals* t, Expr* e, u64 nparams) {
                     emit_x86_expr(o, t, rhs, nparams);
                     out_str(o, "    mov rcx, rax\n");
                     emit_op_restore_rax(o, t);
-                    emit_x86_binop(o, op);
+                    emit_x86_binop(o, op, x_expr_unsigned(t, lhs));
                     
 
 
