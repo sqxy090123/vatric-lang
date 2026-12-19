@@ -799,12 +799,24 @@ if (cpu_has("aes") == 1) {
 
 注意：VM 在**编译期**拒绝 AES-NI 内建，因此带 AES-NI 分支的程序只能在 C/x86 上编译；面向 VM 的代码须为纯标量。
 
-### 性能（10 万次链式 AES-128，校验和一致）
+### 性能（10 万次链式 AES-128，校验和 185 一致）
 
-| 后端 | 软件 AES | AES-NI | 加速比 |
+**Vatric 内 vs 软件 AES（自家前后对比）**
+
+| 后端 | 软件 AES | Vatric AES-NI | 加速比 |
 |---|---:|---:|---:|
-| 原生 x86-64（opt3） | 345 ms | **5 ms** | **~69x** |
-| C `-O2` | 100 ms | **4 ms** | **~25x** |
+| 原生 x86-64（opt3） | 345 ms | **5 ms** | ~69x |
+| C `-O2` | 100 ms | **4 ms** | ~25x |
+
+**公平对照：AES-NI vs AES-NI（`tests/bench46/c_aes_ni.c`，GCC `<wmmintrin.h>`，`-O2 -maes`，同 workload）**
+
+| 版本 | 100k 耗时 |
+|---|---:|
+| C AES-NI（`-O2 -maes`，状态驻留 xmm 寄存器） | **2 ms** |
+| Vatric AES-NI（C 后端 `-O2`） | 4 ms |
+| Vatric AES-NI（原生 x86-64 opt3） | 5 ms |
+
+Vatric AES-NI 约为 C AES-NI 的 **2–2.5x**。原因：Vatric 的 v4 内建是**指针式**（`v4*` 就地读写），每轮 `aesenc` 都要 `movdqu` 从内存载入状态/轮密钥、算完再 `movdqu` 存回，10 轮即 10 次内存往返；C 参考把状态留在 xmm 寄存器跨 10 轮不重载。这是当前 v4 无寄存器分配/无 xmm 值类型的 ABI 代价。校验和 185 三方一致。
 
 ### SHA-NI 状态
 
