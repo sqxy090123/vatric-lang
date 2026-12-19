@@ -805,7 +805,7 @@ if (cpu_has("aes") == 1) {
 
 | 后端 | 软件 AES | Vatric AES-NI | 加速比 |
 |---|---:|---:|---:|
-| 原生 x86-64（opt3） | 345 ms | **5 ms** | ~69x |
+| 原生 x86-64（opt3，vs 驻留 xmm） | 345 ms | **2 ms** | ~170x |
 | C `-O2` | 100 ms | **4 ms** | ~25x |
 
 **公平对照：AES-NI vs AES-NI（`tests/bench46/c_aes_ni.c`，GCC `<wmmintrin.h>`，`-O2 -maes`，同 workload）**
@@ -814,9 +814,9 @@ if (cpu_has("aes") == 1) {
 |---|---:|
 | C AES-NI（`-O2 -maes`，状态驻留 xmm 寄存器） | **2 ms** |
 | Vatric AES-NI（C 后端 `-O2`） | 4 ms |
-| Vatric AES-NI（原生 x86-64 opt3） | 5 ms |
+| Vatric AES-NI（原生 x86-64 opt3，**vs 驻留 xmm**） | **2 ms** |
 
-Vatric AES-NI 约为 C AES-NI 的 **2–2.5x**。原因：Vatric 的 v4 内建是**指针式**（`v4*` 就地读写），每轮 `aesenc` 都要 `movdqu` 从内存载入状态/轮密钥、算完再 `movdqu` 存回，10 轮即 10 次内存往返；C 参考把状态留在 xmm 寄存器跨 10 轮不重载。这是当前 v4 无寄存器分配/无 xmm 值类型的 ABI 代价。校验和 185 三方一致。
+**AES vs 循环级 xmm 驻留（Batch 54）**：原生后端把循环携带的 v4 状态 `vs` 驻留到 xmm（循环前载入、循环后用 `movdqu` 写回），`aesenc/aesenclast` 直接发 `aesenc xmm<vs>, [key]`、`vxor4` 发 `pxor xmm<vs>, [b]`，消除了每轮状态 load/store（及 store-forwarding 延迟，它在串行 aesenc 关键路径上）。结果：原生 AES-NI **5 ms → 2 ms**（追平 C AES-NI 的 2 ms）；1M 迭代 38→14 ms。movdqu 21→11，校验和 185 不变、FIPS-197 KAT 29。驻留仅对"循环体无 call/return、候选 16B 局部（v4 或 `[i64;2]`）在体内只经 aesenc/aesenclast/vxor4/vstore16/vload16 的 `&slot` 访问、且不在循环条件中被读"的干净循环生效；含 call 的循环被保守禁用（`tests/test_aes_loop_boundary.sh` 验证）。`st` 的 store/load 往返保留（`acc` 读 `st[0]` 正确）。
 
 ### SHA-NI（已通过 KAT）
 

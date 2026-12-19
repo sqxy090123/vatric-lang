@@ -1,0 +1,20 @@
+/* aes_loop_boundary.vatr -- Batch 54 task 3: residency boundary test.
+ * The loop uses aesenc on a v4 state but ALSO contains a real function call
+ * (mix). The residency analysis must reject this loop (xmm caller-saved across
+ * the call), leaving vs in memory -> correct. If residency wrongly activated,
+ * vs would be read stale after the call and native != C. Also exercises a
+ * resident candidate read after the loop (vstore16 writeback). */
+i64 mix(i64 x) { return (x * 2654435761) & 0xFFFFFFFF; }
+i64 main() {
+    [i64; 2] st; st[0] = 0x1122334455667788; st[1] = 0x99aabbccddeeff00;
+    [i64; 2] rk; rk[0] = 0x0f0e0d0c0b0a0908; rk[1] = 0x1716151413121110;
+    v4 vs; vload16(&vs, &st[0]);
+    i64 i = 0; u64 acc = 0;
+    while (i < 50) {
+        aesenc(&vs, &rk);
+        acc = acc + mix(i);
+        i = i + 1;
+    }
+    vstore16(&st[0], &vs);
+    return ((st[0] ^ st[1] ^ acc) & 255);
+}
