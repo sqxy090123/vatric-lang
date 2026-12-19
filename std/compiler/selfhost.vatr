@@ -12971,6 +12971,44 @@ u8 x_pin_hit(XLocals* t, u64 off) {
     if (off == t->pin_off) { return 1; }
     return 0;
 }
+
+
+
+
+u8 x_loopcarried_stmt(Stmt* s, byte* name) {
+    if (s == 0) { return 0; }
+    match (*s) {
+        Stmt::WhileStmt(c, b, nb) => {
+            u64 e = 0; u8 cf = 0; u8 ad = 0;
+            x_ps_expr(c, name, 0, &e, &cf, &ad);
+            if (e > 0) { return 1; }
+            u64 i = 0; while (i < nb) { if (x_loopcarried_stmt(b[i], name) != 0) { return 1; } i = i + 1; }
+        }
+        Stmt::ForContinue(st) => {
+            u64 e = 0; u8 cf = 0; u8 ad = 0;
+            x_ps_stmt(st, name, 0, &e, &cf, &ad);
+            if (e > 0) { return 1; }
+        }
+        Stmt::IfStmt(c, tb, nt, eb, ne) => {
+            u64 i = 0; while (i < nt) { if (x_loopcarried_stmt(tb[i], name) != 0) { return 1; } i = i + 1; }
+            i = 0; while (i < ne) { if (x_loopcarried_stmt(eb[i], name) != 0) { return 1; } i = i + 1; }
+        }
+        Stmt::BlockStmt(b, nb) => {
+            u64 i = 0; while (i < nb) { if (x_loopcarried_stmt(b[i], name) != 0) { return 1; } i = i + 1; }
+        }
+        Stmt::MatchStmt(e, arms, na) => {
+            u64 i = 0;
+            while (i < na) { MatchArm* ar = arms[i]; u64 k = 0; while (k < ar->nbody) { if (x_loopcarried_stmt(ar->body[k], name) != 0) { return 1; } k = k + 1; } i = i + 1; }
+        }
+        _ => { }
+    }
+    return 0;
+}
+u8 x_body_loopcarried(Stmt** body, u64 n, byte* name) {
+    u64 i = 0;
+    while (i < n) { if (x_loopcarried_stmt(body[i], name) != 0) { return 1; } i = i + 1; }
+    return 0;
+}
 void x_pin_pick(XLocals* t, Stmt** body, u64 n) {
     t->pin_active = 0; t->pin_name = 0; t->pin_off = 0;
     u64 best = 0; byte* bestn = 0; u64 bestoff = 0;
@@ -12982,7 +13020,7 @@ void x_pin_pick(XLocals* t, Stmt** body, u64 n) {
             u64 elig = 0; u8 cf = 0; u8 ad = 0;
             u64 j = 0;
             while (j < n) { x_ps_stmt(body[j], nm, 0, &elig, &cf, &ad); j = j + 1; }
-            if (cf == 0 && ad == 0 && elig >= 2 && elig > best) {
+            if (cf == 0 && ad == 0 && elig >= 2 && elig > best && x_body_loopcarried(body, n, nm) == 0) {
                 best = elig; bestn = nm; bestoff = t->offsets[i];
             }
         }
