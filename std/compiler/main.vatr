@@ -259,6 +259,342 @@ i32 run_x86_target(ast::Program* prog, byte* out_path) {
     return 0;
 }
 
+/* =====================================================================
+ * Batch 65: `use "path" as name;` inclusion (AST-level merge).
+ *
+ * The parser silently skips `use` lines (p_synchronize recovers to the ';'),
+ * so previously a `use`d module's content was never included. The driver now
+ * loads each `use`d file, parses it on its own, and merges its top-level
+ * declarations into the program. Qualified references `alias::sym` already
+ * resolve to the flat global `sym` (the parser strips the `::` prefix), so a
+ * single shared namespace suffices. A duplicate top-level name across files
+ * is a compile error (no silent overwrite).
+ *
+ * Expansion runs ONLY when the file actually contains a `use` statement; a
+ * `use`-free program (e.g. selfhost.vatr) takes the exact pre-Batch-65 path,
+ * so self-hosting is unaffected.
+ * ===================================================================== */
+
+struct UseCtx {
+    mem::Arena* a;
+    byte** stack;          /* files currently loading (cycle detection) */
+    u64 nstack;
+    byte** done;           /* files fully loaded (dedup) */
+    u64 ndone;
+    ast::Program** progs;  /* parsed programs, deepest dependency first */
+    u64 nprogs;
+    u64 err;
+    byte* errmsg;
+}
+
+u64 u_len(byte* s) {
+    u64 n = 0;
+    while (s[n] != 0) { n = n + 1; }
+    return n;
+}
+
+byte* u_copy(mem::Arena* a, byte* s, u64 n) {
+    byte* d = mem::arena_alloc(a, n + 1);
+    u64 i = 0;
+    while (i < n) { d[i] = s[i]; i = i + 1; }
+    d[n] = 0;
+    return d;
+}
+
+byte* u_str(mem::Arena* a, byte* s) { return u_copy(a, s, u_len(s)); }
+
+byte* u_cat(mem::Arena* a, byte* s, byte* t) {
+    u64 sl = u_len(s);
+    u64 tl = u_len(t);
+    byte* d = mem::arena_alloc(a, sl + tl + 1);
+    u64 i = 0;
+    while (i < sl) { d[i] = s[i]; i = i + 1; }
+    u64 j = 0;
+    while (j < tl) { d[i] = t[j]; i = i + 1; j = j + 1; }
+    d[i] = 0;
+    return d;
+}
+
+byte* u_read_file(mem::Arena* a, byte* path) {
+    void* fi = fopen(path, "rb");
+    if (fi == 0) { return 0; }
+    u64 cap = 16777216;
+    byte* buf = malloc(cap);
+    u64 n = fread(buf, 1, cap, fi);
+    fclose(fi);
+    byte* d = u_copy(a, buf, n);
+    free(buf);
+    return d;
+}
+
+/* Directory part of `path` (before the last '/'), or "." if none. */
+byte* u_dirname(mem::Arena* a, byte* path) {
+    u64 n = u_len(path);
+    u8 has = 0;
+    u64 slash = 0;
+    u64 i = 0;
+    while (i < n) {
+        if (path[i] == '/') { slash = i; has = 1; }
+        i = i + 1;
+    }
+    if (has == 0) { return u_str(a, "."); }
+    return u_copy(a, path, slash);
+}
+
+/* dir + "/" + rel, unless rel is absolute (starts with '/'). */
+byte* u_join(mem::Arena* a, byte* dir, byte* rel) {
+    if (rel[0] == '/') { return u_str(a, rel); }
+    u64 dl = u_len(dir);
+    u64 rl = u_len(rel);
+    byte* d = mem::arena_alloc(a, dl + 1 + rl + 1);
+    u64 i = 0;
+    while (i < dl) { d[i] = dir[i]; i = i + 1; }
+    d[i] = '/'; i = i + 1;
+    u64 j = 0;
+    while (j < rl) { d[i] = rel[j]; i = i + 1; j = j + 1; }
+    d[i] = 0;
+    return d;
+}
+
+/* 1 if s is in arr[0..n), else 0. */
+u8 u_has(byte** arr, u64 n, byte* s) {
+    u64 i = 0;
+    while (i < n) {
+        if (streq_lit(arr[i], s) != 0) { return 1; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+u8 u_is_use(lx::Token t) {
+    if (t.kind != lx::TokenKind::KEYWORD) { return 0; }
+    if (streq_lit(t.value, "use") == 0) { return 0; }
+    return 1;
+}
+
+/* Recursively load `path`: load its dependencies first, then parse it, and
+ * append each parsed Program to c->progs (deepest dependency first). */
+void u_load(UseCtx* c, byte* path) {
+    if (c->err != 0) { return; }
+    mem::Arena* a = c->a;
+    if (u_has(c->stack, c->nstack, path) != 0) {
+        c->err = 1;
+        c->errmsg = u_cat(a, u_join(a, "cyclic use involving '", path), "'");
+        return;
+    }
+    byte* src = u_read_file(a, path);
+    if (src == 0) {
+        c->err = 1;
+        c->errmsg = u_cat(a, u_join(a, "use: cannot open '", path), "'");
+        return;
+    }
+    lx::VecToken toks;
+    toks.data = malloc(64 * lx::token_sz());
+    toks.length = 0;
+    toks.capacity = 64;
+    lx::lex(src, u_len(src), a, &toks);
+    byte* dir = u_dirname(a, path);
+    c->stack[c->nstack] = path;
+    c->nstack = c->nstack + 1;
+    u64 i = 0;
+    while (i < toks.length) {
+        if (u_is_use(toks.data[i]) != 0) {
+            if (i + 1 < toks.length) {
+                if (toks.data[i + 1].kind == lx::TokenKind::STRING) {
+                    byte* full = u_join(a, dir, toks.data[i + 1].value);
+                    if (u_has(c->done, c->ndone, full) == 0) { u_load(c, full); }
+                }
+            }
+        }
+        i = i + 1;
+    }
+    c->nstack = c->nstack - 1;
+    if (c->err != 0) { return; }
+    ps::Parser* parser = ps::parser_new(a, &toks);
+    ast::Program* prog = ps::parse_program(parser);
+    if (parser->failed != 0) {
+        c->err = 1;
+        c->errmsg = u_cat(a, u_join(a, "parse error in '", path), "'");
+        return;
+    }
+    if (parser->had_error != 0) {
+        c->err = 1;
+        c->errmsg = u_cat(a, u_join(a, "parse error in '", path), "'");
+        return;
+    }
+    c->progs[c->nprogs] = prog;
+    c->nprogs = c->nprogs + 1;
+    c->done[c->ndone] = path;
+    c->ndone = c->ndone + 1;
+}
+
+/* Merge all parsed programs in c->progs into one Program, rejecting duplicate
+ * top-level names (functions, globals, structs, enums). */
+ast::Program* u_merge_all(UseCtx* c) {
+    if (c->err != 0) { return 0; }
+    mem::Arena* a = c->a;
+    u64 nf = 0; u64 ns = 0; u64 ne = 0; u64 ng = 0; u64 ngf = 0; u64 ngs = 0;
+    u64 used = 0;
+    u64 p = 0;
+    while (p < c->nprogs) {
+        ast::Program* q = c->progs[p];
+        nf = nf + q->nfuncs;
+        ns = ns + q->nstructs;
+        ne = ne + q->nenums;
+        ng = ng + q->nglobals;
+        ngf = ngf + q->ngfuncs;
+        ngs = ngs + q->ngstructs;
+        if (q->used_sizeof != 0) { used = 1; }
+        p = p + 1;
+    }
+    ast::FuncDecl** funcs = mem::arena_alloc(a, (nf + 1) * 8);
+    ast::StructDef** structs = mem::arena_alloc(a, (ns + 1) * 8);
+    ast::EnumDef** enums = mem::arena_alloc(a, (ne + 1) * 8);
+    ast::GlobalVar** globals = mem::arena_alloc(a, (ng + 1) * 8);
+    ast::FuncDecl** gfuncs = mem::arena_alloc(a, (ngf + 1) * 8);
+    ast::StructDef** gstructs = mem::arena_alloc(a, (ngs + 1) * 8);
+    u64 fi = 0; u64 si = 0; u64 ei = 0; u64 gi = 0; u64 gfi = 0; u64 gsi = 0;
+    p = 0;
+    while (p < c->nprogs) {
+        ast::Program* q = c->progs[p];
+        u64 j = 0;
+        while (j < q->nfuncs) { funcs[fi] = q->funcs[j]; fi = fi + 1; j = j + 1; }
+        j = 0;
+        while (j < q->nstructs) { structs[si] = q->structs[j]; si = si + 1; j = j + 1; }
+        j = 0;
+        while (j < q->nenums) { enums[ei] = q->enums[j]; ei = ei + 1; j = j + 1; }
+        j = 0;
+        while (j < q->nglobals) { globals[gi] = q->globals[j]; gi = gi + 1; j = j + 1; }
+        j = 0;
+        while (j < q->ngfuncs) { gfuncs[gfi] = q->gfuncs[j]; gfi = gfi + 1; j = j + 1; }
+        j = 0;
+        while (j < q->ngstructs) { gstructs[gsi] = q->gstructs[j]; gsi = gsi + 1; j = j + 1; }
+        p = p + 1;
+    }
+    u64 x = 0;
+    while (x < nf) {
+        u64 y = x + 1;
+        while (y < nf) {
+            if (ast::ast_name_eq(funcs[x]->name, funcs[y]->name) != 0) {
+                c->err = 1;
+                c->errmsg = u_cat(a, u_join(a, "duplicate function '", funcs[x]->name), "'");
+                return 0;
+            }
+            y = y + 1;
+        }
+        x = x + 1;
+    }
+    x = 0;
+    while (x < ng) {
+        u64 y = x + 1;
+        while (y < ng) {
+            if (ast::ast_name_eq(globals[x]->name, globals[y]->name) != 0) {
+                c->err = 1;
+                c->errmsg = u_cat(a, u_join(a, "duplicate global '", globals[x]->name), "'");
+                return 0;
+            }
+            y = y + 1;
+        }
+        x = x + 1;
+    }
+    x = 0;
+    while (x < ns) {
+        u64 y = x + 1;
+        while (y < ns) {
+            if (ast::ast_name_eq(structs[x]->name, structs[y]->name) != 0) {
+                c->err = 1;
+                c->errmsg = u_cat(a, u_join(a, "duplicate struct '", structs[x]->name), "'");
+                return 0;
+            }
+            y = y + 1;
+        }
+        x = x + 1;
+    }
+    x = 0;
+    while (x < ne) {
+        u64 y = x + 1;
+        while (y < ne) {
+            if (ast::ast_name_eq(enums[x]->name, enums[y]->name) != 0) {
+                c->err = 1;
+                c->errmsg = u_cat(a, u_join(a, "duplicate enum '", enums[x]->name), "'");
+                return 0;
+            }
+            y = y + 1;
+        }
+        x = x + 1;
+    }
+    x = 0;
+    while (x < nf) {
+        u64 y = 0;
+        while (y < ng) {
+            if (ast::ast_name_eq(funcs[x]->name, globals[y]->name) != 0) {
+                c->err = 1;
+                c->errmsg = u_cat(a, u_join(a, "'", funcs[x]->name), "' is both a function and a global");
+                return 0;
+            }
+            y = y + 1;
+        }
+        x = x + 1;
+    }
+    ast::Program* prog = mem::arena_alloc(a, ps::program_sz());
+    prog->funcs = funcs;
+    prog->nfuncs = nf;
+    prog->structs = structs;
+    prog->nstructs = ns;
+    prog->enums = enums;
+    prog->nenums = ne;
+    prog->globals = globals;
+    prog->nglobals = ng;
+    prog->gfuncs = gfuncs;
+    prog->ngfuncs = ngf;
+    prog->gstructs = gstructs;
+    prog->ngstructs = ngs;
+    prog->used_sizeof = used;
+    return prog;
+}
+
+/* Load every module `use`d by `toks` (already parsed into `main_prog`), then
+ * merge them with main_prog. Returns main_prog unchanged if there is no `use`.
+ * Paths resolve relative to `dir` (the main file's directory). */
+ast::Program* u_include(mem::Arena* a, byte* dir, lx::VecToken* toks, ast::Program* main_prog, u64* err, byte** errmsg) {
+    u8 any = 0;
+    u64 i = 0;
+    while (i < toks->length) {
+        if (u_is_use(toks->data[i]) != 0) { any = 1; }
+        i = i + 1;
+    }
+    if (any == 0) { return main_prog; }
+    UseCtx c;
+    u64 ucap = 4096;
+    c.a = a;
+    c.stack = mem::arena_alloc(a, ucap);
+    c.nstack = 0;
+    c.done = mem::arena_alloc(a, ucap);
+    c.ndone = 0;
+    c.progs = mem::arena_alloc(a, ucap);
+    c.nprogs = 0;
+    c.err = 0;
+    c.errmsg = 0;
+    i = 0;
+    while (i < toks->length) {
+        if (u_is_use(toks->data[i]) != 0) {
+            if (i + 1 < toks->length) {
+                if (toks->data[i + 1].kind == lx::TokenKind::STRING) {
+                    byte* full = u_join(a, dir, toks->data[i + 1].value);
+                    if (u_has(c.done, c.ndone, full) == 0) { u_load(&c, full); }
+                }
+            }
+        }
+        i = i + 1;
+    }
+    if (c.err != 0) { *err = 1; *errmsg = c.errmsg; return 0; }
+    c.progs[c.nprogs] = main_prog;
+    c.nprogs = c.nprogs + 1;
+    ast::Program* merged = u_merge_all(&c);
+    if (c.err != 0) { *err = 1; *errmsg = c.errmsg; return 0; }
+    return merged;
+}
+
 i32 main() {
     byte* in_path = getenv("VATR_IN");
     byte* out_path = getenv("VATR_OUT");
@@ -300,6 +636,22 @@ i32 main() {
         __vatr_print(" (near '");
         __vatr_print(parser->err_found);
         __vatr_print("')");
+        __vatr_print("\n");
+        mem::arena_free(&a);
+        free(src);
+        free(toks.data);
+        return 1;
+    }
+
+    /* 2b) Batch 65: expand `use "path";` includes (AST-level merge). No-op when
+     * the file has no `use` (returns prog unchanged). */
+    u64 uerr = 0;
+    byte* umsg = 0;
+    byte* in_dir = u_dirname(&a, in_path);
+    prog = u_include(&a, in_dir, &toks, prog, &uerr, &umsg);
+    if (uerr != 0) {
+        __vatr_print("vatc: ");
+        __vatr_print(umsg);
         __vatr_print("\n");
         mem::arena_free(&a);
         free(src);

@@ -1,0 +1,2 @@
+use "does_not_exist.vatr";
+i64 main() { return 0; }

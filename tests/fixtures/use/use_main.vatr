@@ -1,0 +1,8 @@
+/* use a module (relative to this file) and call its function. Expect 3. */
+use "lib/slice.vatr";
+i64 main() {
+    SliceByte s;
+    s.data = "abc";
+    s.len = 3;
+    return slen(s);
+}

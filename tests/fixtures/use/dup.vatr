@@ -1,0 +1,3 @@
+use "lib/slice.vatr";
+use "lib/slice.vatr";
+i64 main() { SliceByte s; s.len = 7; return slen(s); }

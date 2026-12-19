@@ -1,0 +1,2 @@
+use "c.vatr";
+i64 mkbox() { Box x; x.v = 9; return boxget(x); }

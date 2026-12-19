@@ -1,0 +1,2 @@
+use "b.vatr";
+i64 main() { return mkbox(); }

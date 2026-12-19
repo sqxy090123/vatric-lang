@@ -1,0 +1,2 @@
+use "cyc_a.vatr";
+i64 f() { return 1; }

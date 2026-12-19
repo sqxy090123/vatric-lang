@@ -1,0 +1,3 @@
+/* Batch 65 use-inclusion fixture: a tiny module defining a struct + accessor. */
+struct SliceByte { byte* data; u64 len; }
+u64 slen(SliceByte s) { return s.len; }
