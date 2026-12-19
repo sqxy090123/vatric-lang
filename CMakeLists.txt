@@ -265,6 +265,11 @@ add_test(NAME slice
     COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_slice.sh
     $<TARGET_FILE:vatricc>)
 
+# Batch 67: string ops over SliceByte (stdlib/string.vatr, transitive `use`).
+add_test(NAME string
+    COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_string.sh
+    $<TARGET_FILE:vatricc>)
+
 # Batch 38: opt3 regression for the cemit inline/enum-match type-loss bug
 # (payload-less enum binding used as an inlined match scrutinee must lower to a
 # value switch, not a bogus `.tag`).

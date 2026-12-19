@@ -988,3 +988,14 @@ future interactions.
   - **指针 + 整数不按元素大小缩放（native/VM 既有 bug）**：`i64* p; p + 1` 得到 `p+1` 字节（不 ×8），`*(p+1)` 读错；C 后端 emit `p + 1` 由 gcc 正确缩放。`p[i]` 与 `&p[i]`（索引）缩放正确。**slice 等按元素偏移一律用 `&s.data[start]`，别用 `s.data + start`**。自包含最小复现（无 use）已确认是既有 bug，与 Batch 65 无关；未修（待 Batch 70+）。
   - **泛型/var 限制**：泛型函数**不能返回泛型结构体**（`Slice<T> f<T>()` → turbofish on non-generic / cannot infer type parameter）；`var x = f()` 当 f 返回结构体时**推成 i64**（须显式写类型 `SliceByte s = f()`）。故 stdlib 全用**具体类型**（SliceByte/SliceI64/VecInt），不用泛型。
   - **stdlib 起步**：`stdlib/slice.vatr`（SliceByte/SliceI64 + len/get/set/slice/from/cstr，`slice_*_slice` 用 `&s.data[start]`）。用法 `use "../../stdlib/slice.vatr";` + 显式类型。三后端 native/C/VM 一致。
+
+[Project Knowledge Summary]
+- Date: 2026-12-19
+- Context: Batch 67 字符串库（stdlib/string.vatr）+ 暴露的 native ABI 缺陷
+- Category: Backend / ABI / stdlib
+- Instructions:
+  - **native：结构体按值参数在“调用之后”读取会坏**（既有 ABI bug）。最小复现：`S dup(S a){ byte* buf=malloc(a.n+1); while(i<a.n){...a.d[i]...} }` → 段错误 139。根因：入参结构体字段直接从入参寄存器（rdi/rsi）读，而被调函数（malloc）会 clobber 这些 caller-saved 寄存器。**规避：进函数先把结构体字段拷到标量局部**（`u64 al=a.len; byte* ad=a.data;`）再用——标量局部能正确溢出到栈。C/VM 无此问题。
+  - **native：把“结构体返回值”作为另一次调用的实参会 clobber**（既有 bug）。`str_concat(f(), g())` → 139；`a=f(); b=g(); str_concat(a,b)` → 正常。求值/寄存器分配把第一个实参结构体覆盖了。**规避：结构体返回的调用结果先赋给变量再传**。C/VM 无此问题。
+  - 两处均为**既有 bug，与 Batch 65/66/67 改动无关**（自包含最小复现已确认）；暂未修（待 Batch 70+ 后端 ABI 修复）。
+  - **i64 负数/转换摩擦**：`-1` 字面量是 i32，i64 函数 `return -1;` 报错；用 `i64 z=0; return z-1;`。u64 索引转 i64 返回值用 `i64 r=0; r=r+i; return r;`（i64+u64→i64）。i64 与 u64 比较/相加可提升，但**不能直接赋值**（`i64 n = u64val;` 报错）。
+  - `stdlib/string.vatr`：str_len/eq/starts_with/cmp/find/concat（slice.vatr 经 `use "slice.vatr"` 传递依赖）。三后端 KAT==14。

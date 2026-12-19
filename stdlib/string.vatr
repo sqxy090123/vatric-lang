@@ -1,0 +1,89 @@
+/* stdlib/string.vatr -- basic string operations over SliceByte.
+ *
+ * Strings are byte slices (SliceByte from slice.vatr), so binary-safe and
+ * length-carrying (no reliance on a NUL terminator for length). str_concat
+ * allocates a new NUL-terminated buffer via malloc; the caller owns it (the
+ * library never frees).
+ *
+ *   use "../../stdlib/string.vatr";
+ */
+use "slice.vatr";
+
+u64 str_len(SliceByte s) { return s.len; }
+
+i64 str_eq(SliceByte a, SliceByte b) {
+    if (a.len != b.len) { return 0; }
+    u64 i = 0;
+    while (i < a.len) {
+        if (a.data[i] != b.data[i]) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+i64 str_starts_with(SliceByte s, SliceByte prefix) {
+    if (prefix.len > s.len) { return 0; }
+    u64 i = 0;
+    while (i < prefix.len) {
+        if (s.data[i] != prefix.data[i]) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+/* Lexicographic compare: 1 if a > b, 0 if equal, -1 if a < b. */
+i64 str_cmp(SliceByte a, SliceByte b) {
+    u64 n = a.len;
+    if (b.len < n) { n = b.len; }
+    u64 i = 0;
+    while (i < n) {
+        if (a.data[i] < b.data[i]) { i64 z = 0; return z - 1; }
+        if (a.data[i] > b.data[i]) { return 1; }
+        i = i + 1;
+    }
+    if (a.len < b.len) { i64 z = 0; return z - 1; }
+    if (a.len > b.len) { return 1; }
+    return 0;
+}
+
+/* First index of `needle` in `hay`, or -1 if not found. Empty needle -> 0. */
+i64 str_find(SliceByte hay, SliceByte needle) {
+    if (needle.len == 0) { return 0; }
+    if (needle.len > hay.len) { i64 z = 0; return z - 1; }
+    u64 limit = hay.len - needle.len;
+    u64 i = 0;
+    while (i <= limit) {
+        u8 ok = 1;
+        u64 j = 0;
+        while (j < needle.len) {
+            if (hay.data[i + j] != needle.data[j]) { ok = 0; }
+            j = j + 1;
+        }
+        if (ok != 0) { i64 r = 0; r = r + i; return r; }
+        i = i + 1;
+    }
+    i64 z = 0;
+    return z - 1;
+}
+
+/* Concatenate a + b into a freshly malloc'd NUL-terminated buffer.
+ * Struct-by-value params' fields must be copied to scalar locals BEFORE the
+ * malloc call: the native backend does not preserve incoming struct-param
+ * registers across a call (pre-existing ABI bug; see MEMORY). */
+SliceByte str_concat(SliceByte a, SliceByte b) {
+    u64 al = a.len;
+    byte* ad = a.data;
+    u64 bl = b.len;
+    byte* bd = b.data;
+    u64 n = al + bl;
+    byte* buf = malloc(n + 1);
+    u64 i = 0;
+    while (i < al) { buf[i] = ad[i]; i = i + 1; }
+    u64 j = 0;
+    while (j < bl) { buf[i] = bd[j]; i = i + 1; j = j + 1; }
+    buf[i] = 0;
+    SliceByte r;
+    r.data = buf;
+    r.len = n;
+    return r;
+}

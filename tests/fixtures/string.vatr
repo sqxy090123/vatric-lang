@@ -1,0 +1,29 @@
+/* Batch 67: string ops over SliceByte (stdlib/string.vatr).
+ * eq("abc","abc")=1; eq("abc","abd")=0; find("hello","ll")=2; find("hello","z")=-1;
+ * cmp("abc","abd")=-1; starts_with("hello","he")=1; concat("hello"," world")=="hello world"
+ * (eq=1,len=11). Sum=1+0+2-1-1+1+1+11=14, &0xFF=14.
+ * NOTE: str_concat's args are pre-assigned to vars -- passing a struct-returning
+ * call directly as an arg hits a native caller-side ABI bug (see MEMORY). */
+use "../../stdlib/string.vatr";
+i64 main() {
+    SliceByte a = slice_byte_cstr("abc");
+    SliceByte b = slice_byte_cstr("abd");
+    SliceByte h = slice_byte_cstr("hello");
+    SliceByte ll = slice_byte_cstr("ll");
+    SliceByte z = slice_byte_cstr("z");
+    SliceByte he = slice_byte_cstr("he");
+    i64 eq1 = str_eq(a, a);
+    i64 eq2 = str_eq(a, b);
+    i64 f = str_find(h, ll);
+    i64 nf = str_find(h, z);
+    i64 cc = str_cmp(a, b);
+    i64 sw = str_starts_with(h, he);
+    SliceByte p1 = slice_byte_cstr("hello");
+    SliceByte p2 = slice_byte_cstr(" world");
+    SliceByte c = str_concat(p1, p2);
+    SliceByte hw = slice_byte_cstr("hello world");
+    i64 ceq = str_eq(c, hw);
+    i64 clen = 0;
+    clen = clen + str_len(c);
+    return (eq1 + eq2 + f + nf + cc + sw + ceq + clen) & 0xFF;
+}
