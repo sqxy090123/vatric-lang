@@ -893,3 +893,11 @@ future interactions.
 - Instructions:
   - **native v4 赋值 bug 已修（提交 f4dce4c）**：根因=v4 未被归为 aggregate，`vb=va` 走标量路径只存 8 字节。修法：native AssignStmt 局部路径，目标类型为 v4 时用 movdqu 从源地址拷 16 字节（Var→lea 槽/全局、Deref→指针值、否则 expr 地址）。回归 `v4_assign.vatr`（直接/链式/解引用拷贝），CTest `v4_assign`。此 bug 修好后，方案 B（AST v4→xmm）的阻断项已消除。
   - **XMM slot-tracker 评估结论（未落地，待拍板）**：推荐**先做方案 A（基本块级）**+ slot id 用**方案 A 的元数据做法**（在 `emit_x86_expr` 的 AddrOf 路径把 "&Var 的槽偏移"作为 slot id 附到指针值上），而非方案 B（AST 逃逸分析，风险高）。flush 点：标签/条件跳转/循环边界/call/return/v4* 逃逸。预期：AES 5ms→3-3.5ms（部分），要接近 C 的 2ms 需方案 B（循环级 loop-carried 驻留）。最大风险=漏 flush 读到内存陈旧值（尤其指针经结构体字段逃逸）；须先建"slot id 抽象 + resident 映射 + 保守 flush"，opt0 自举定点守护。分阶段：①slot id 元数据 ②基本块 resident+flush（A，验证 AES/SHA 无回归）③循环级 loop-carried（B）。
+
+[Project Knowledge Summary]
+- Date: 2026-12-19
+- Context: Batch 50（XMM slot-tracker 方案 A）
+- Category: Backend / Intrinsics
+- Instructions:
+  - **阶段 1 已落地（提交 961e43e，no-op）**：XLocals 加 `res_off/res_xmm/res_n/res_cap` 驻留表；`x_v4_slot(t,e)`（e 为 AddrOf(Var) 且 Var 是 v4 局部→返回 rbp 槽偏移作 slot id）；`x_res_lookup/set/clear`（lookup 返回 xmm+1，0=不在表）。框架未启用→生成 .s 与改前**逐字节一致**（aes_ni/sha_ni/bench45 已验证），自举 INTACT，CTest 34/34。注意：Vatric 严格类型——`(i64)` 前缀强转不支持、`malloc(16*8)` 的 `16*8` 是 i32 需用返回 u64 的函数、`u8`↔`i64` 返回/赋值需一致宽度（故 res_xmm 用 u64*，lookup 用 u64 0=缺省而非 -1）。
+  - **阶段 2 瓶颈（按异常协议停报告，未强行实现）**：**基本块级（方案 A，循环边界 flush）对 AES/SHA 基准收益≈0**。证据：AES 基准 `vs` 是**循环携带**——每轮外层循环末尾 `vload16(&vs,&st)` 重载、轮内 10 次 aesenc 又在**内层 while 循环**里；在循环 back-edge flush 会导致每轮/每内迭代都 store+reload，等于现状。即 movdqu 往返是**跨迭代**的，需**方案 B（循环级 loop-carried 驻留：识别"循环体无 call、除驻留内建外不写该槽"的干净循环并跨 back-edge 保活）**。方案 B 超出本批纪律（不碰循环级），且风险高。结论：方案 A 无法达到 ≥30%，建议另开一批做方案 B（干净的、无 call/无别名循环的跨迭代 xmm 驻留），并配边界测试（标签/call/逃逸/循环）。
