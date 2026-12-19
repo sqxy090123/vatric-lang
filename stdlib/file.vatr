@@ -1,0 +1,63 @@
+/* stdlib/file.vatr -- basic file IO over libc (fopen/fread/fwrite/fclose,
+ * plus fseek/ftell for sizing). Paths are NUL-terminated C strings (byte*);
+ * file contents are SliceByte (binary-safe, length-carrying).
+ *
+ *   use "../../stdlib/file.vatr";
+ *   i64 rc = file_write_all("out.bin", data);   // 0 ok, -1 error
+ *   SliceByte s = file_read_all("out.bin");      // len 0 on failure
+ *
+ * fopen/fread/fwrite/fclose come from the C prelude (no declaration needed);
+ * fseek/ftell are declared here so their 64-bit returns are typed.
+ */
+use "slice.vatr";
+
+extern i64 fseek(void* fp, i64 offset, i64 whence);
+extern i64 ftell(void* fp);
+
+void* file_open(byte* path, byte* mode) { return fopen(path, mode); }
+i64 file_close(void* fp) { return fclose(fp); }
+
+/* Size in bytes, or -1 on error. */
+i64 file_size(byte* path) {
+    void* f = fopen(path, "rb");
+    if (f == 0) { return 0 - 1; }
+    fseek(f, 0, 2);
+    i64 sz = ftell(f);
+    fclose(f);
+    return sz;
+}
+
+/* Write data to path (binary). Returns 0 on success, -1 on error/short write. */
+i64 file_write_all(byte* path, SliceByte data) {
+    void* f = fopen(path, "wb");
+    if (f == 0) { return 0 - 1; }
+    u64 w = fwrite(data.data, 1, data.len, f);
+    fclose(f);
+    if (w == data.len) { return 0; }
+    return 0 - 1;
+}
+
+/* Read the whole file. Returns a malloc'd, NUL-terminated SliceByte; len 0 and
+ * a 1-byte empty buffer on failure (so callers can always index data safely). */
+SliceByte file_read_all(byte* path) {
+    void* f = fopen(path, "rb");
+    if (f == 0) {
+        byte* z = malloc(1);
+        z[0] = 0;
+        SliceByte e;
+        e.data = z;
+        e.len = 0;
+        return e;
+    }
+    fseek(f, 0, 2);
+    i64 sz = ftell(f);
+    fseek(f, 0, 0);
+    byte* buf = malloc(sz + 1);
+    u64 got = fread(buf, 1, sz, f);
+    fclose(f);
+    buf[got] = 0;
+    SliceByte s;
+    s.data = buf;
+    s.len = got;
+    return s;
+}

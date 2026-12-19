@@ -1,0 +1,25 @@
+/* Batch 69: file IO (stdlib/file.vatr). Write "hello world" (11B), size=11,
+ * read back == "hello world" (eq=1,len=11); empty file len=0; missing len=0.
+ * wrc=0. Sum=0+11+1+11+0+0=23, &0xFF=23. */
+use "../../stdlib/file.vatr";
+use "../../stdlib/string.vatr";
+i64 main() {
+    byte* path = "/tmp/vatric_b69_file.bin";
+    SliceByte data = slice_byte_cstr("hello world");
+    i64 wrc = file_write_all(path, data);
+    i64 sz = file_size(path);
+    SliceByte s = file_read_all(path);
+    SliceByte expect = slice_byte_cstr("hello world");
+    i64 req = str_eq(s, expect);
+    i64 rlen = 0;
+    rlen = rlen + slice_byte_len(s);
+    SliceByte empty = slice_byte_from(0, 0);
+    file_write_all("/tmp/vatric_b69_empty.bin", empty);
+    SliceByte e = file_read_all("/tmp/vatric_b69_empty.bin");
+    i64 elen = 0;
+    elen = elen + slice_byte_len(e);
+    SliceByte m = file_read_all("/tmp/vatric_b69_missing_xyz.bin");
+    i64 mlen = 0;
+    mlen = mlen + slice_byte_len(m);
+    return (wrc + sz + req + rlen + elen + mlen) & 0xFF;
+}

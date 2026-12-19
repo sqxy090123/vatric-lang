@@ -866,6 +866,34 @@ if (cpu_has("aes") == 1) {
 - 向量 typedef 加 `may_alias`，否则 `-O2` 严格别名会误优化 `i64↔vector` 重解释。
 - Vatric 无 C 风格前缀强转 `(u64)x`（用 `as` 或省略）；`prefetch`/`alloc_huge` 是内建（无需 `extern`）。
 
+## 标准库（stdlib，Batch 65-69）
+
+纯 Vatric 标准库，通过 `use "<path>";` 引入（Batch 65 实现的 AST 级模块包含）。
+路径相对**当前文件**目录解析；支持嵌套 `use`、循环检测（报 `cyclic use`）、
+重复 `use` 去重、跨模块同名符号冲突报错（编译期失败）。标准库一律用**具体类型**
+（不用泛型）：`var x = f()` 不会推断结构体返回类型，须显式写类型，如 `SliceByte s = ...`。
+
+- `stdlib/slice.vatr`：非拥有切片 `SliceByte{byte* data; u64 len}` / `SliceI64`。
+  `slice_byte_len/get/set/slice/from/cstr`，`slice_i64_len/get/set/slice/from`。子切片用 `&data[start]`；越界不检查（调用方负责）。
+- `stdlib/string.vatr`：基于 `SliceByte` 的字符串 `str_len/eq/starts_with/cmp/find/concat`。`str_concat` 用 malloc 新建 NUL 结尾缓冲（调用方拥有）。
+- `stdlib/vec.vatr`：动态数组 `VecInt{i64* data; u64 len; u64 cap}` / `VecByte`。`vec_int_new/push(容量翻倍扩容)/pop/len/get/free/as_slice`，按地址传（`&v`）。
+- `stdlib/file.vatr`：文件 IO（libc）`file_open/close/size/read_all/write_all`。路径为 NUL 结尾 `byte*`，内容为 `SliceByte`（二进制安全）。**仅 native/C**——VM 解释器无文件系统，file IO 不支持 VM。
+
+示例（写后读回）：
+
+```vatr
+use "stdlib/file.vatr";
+use "stdlib/string.vatr";
+i64 main() {
+    SliceByte msg = slice_byte_cstr("hello");
+    file_write_all("a.txt", msg);
+    SliceByte back = file_read_all("a.txt");
+    return str_eq(back, msg);
+}
+```
+
+自举链 INTACT；CTest 覆盖 `use`/`slice`/`string`/`vec`/`file`。
+
 ## 测试
 
 - `tests/test_lexer.c`、`tests/test_parser.c`、`tests/test_typecheck.c`：单元测试

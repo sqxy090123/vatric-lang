@@ -1008,3 +1008,12 @@ future interactions.
   - **inliner bug（Batch 68 修复）**：叶子内联把指针参数代入 `p->field` 时，若实参是 `&localstruct`，展开成 `(&x)->field`，三后端都错（C 打印成 `&x->field` 少括号 → gcc 报错；native/VM 算出错值）。**修复**：`std/parser/ast.vatr` `inl_expr` 的 Call 分支加 `inl_is_addrof(na[i])` 检查——任一实参是 `AddrOf` 就不内联该调用（退化为真实调用，正确性优先，仅个别 `f(&x)` 少内联）。标量实参的内联不受影响。修复后 vec 三后端一致。
   - **叶子内联在 opt<3 也发生**：`inline_program(&a,prog,opt)` 总运行，`opt>=3` 才加激进内联；所以 `&v` 传给小 getter 在默认/opt0 下也会被内联触发 bug。
   - **结构体返回值当实参** + **结构体按值参数跨调用** 的 native ABI bug 仍在（见上一条）；本条修的是「内联展开」路径，不是 ABI。规避二者仍需「先赋变量」。
+
+[Project Knowledge Summary]
+- Date: 2026-12-19
+- Context: Batch 69 文件 IO（stdlib/file.vatr）+ 标准库文档
+- Category: stdlib / Backend
+- Instructions:
+  - **文件 IO 只有 native/C**：VM（vatrvm 解释器）无文件系统、不能调 libc（fopen 等），`file_read_all` 在 VM 上返回错值。故 file 测试只断言 native==C；VM 跳过。
+  - **libc 文件函数可不声明直接用**（fopen/fread/fwrite/fclose 在 C prelude 已声明；native 直接链接 libc）。但 **fseek/ftell 未在 prelude**，不声明则 C 报 implicit-declaration 警告且返回值按 int 处理（可能截断）。在 file.vatr 里 `extern i64 fseek/ftell` 让 Vatric 类型检查按 i64 处理（C 后端不 emit 用户 extern，故仍有无害警告；不改 prelude 以免波及所有程序）。
+  - **`extern` 在 `use` 模块里**：合并后作为 FuncDecl 进入程序，Vatric 类型检查生效；但 C 后端不额外 emit（依赖 prelude）。重复 extern 与 prelude 同名同签名无冲突，**签名不一致会冲突**（fopen 的 byte* vs const char* 即冲突）——故只声明 prelude 没有的 fseek/ftell。
