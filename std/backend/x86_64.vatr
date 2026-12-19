@@ -2286,6 +2286,19 @@ void emit_x86_expr(ce::Out* o, XLocals* t, ast::Expr* e, u64 nparams) {
                 if (lv == 1) { ce::out_str(o, "    prefetcht1 [rax]\n"); }
                 else if (lv == 2) { ce::out_str(o, "    prefetcht2 [rax]\n"); }
                 else { ce::out_str(o, "    prefetcht0 [rax]\n"); }
+            } else if (lx::streq(name, "umulhi") != 0 || lx::streq(name, "umullo") != 0) {
+                /* Batch 56: full 64x64->128 unsigned multiply. a=rax, b=rcx.
+                 * umulhi -> high 64 via `mul rcx` (rdx:rax); umullo -> low 64
+                 * via `imul rax, rcx` (low bits are sign-independent). */
+                if (nargs >= 1) { emit_x86_expr(o, t, args[0], nparams); }
+                else { ce::out_str(o, "    xor rax, rax\n"); }
+                emit_op_save(o, t);
+                if (nargs >= 2) { emit_x86_expr(o, t, args[1], nparams); }
+                else { ce::out_str(o, "    xor rax, rax\n"); }
+                ce::out_str(o, "    mov rcx, rax\n");
+                emit_op_restore_rax(o, t);
+                if (lx::streq(name, "umulhi") != 0) { ce::out_str(o, "    mul rcx\n    mov rax, rdx\n"); }
+                else { ce::out_str(o, "    imul rax, rcx\n"); }
             } else if (x_is_vintrin(name) != 0) {
                 emit_x86_vintrin(o, t, name, args, nargs, nparams);
             } else {

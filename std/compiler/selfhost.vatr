@@ -7877,6 +7877,15 @@ void emit_expr(VecU8* c, Ctx* ctx, Expr* e) {
             }
             
 
+            if (streq(name, "umulhi") != 0 || streq(name, "umullo") != 0) {
+                if (ctx->has_error == 0) {
+                    ctx->has_error = 1;
+                    ctx->error_msg = "umulhi/umullo are not supported on the VM backend; compile with --target=c or x86";
+                }
+                return;
+            }
+            
+
 
             if (streq(name, "vload16") != 0 || streq(name, "vstore16") != 0
                 || streq(name, "vxor4") != 0 || streq(name, "vadd4") != 0
@@ -10076,6 +10085,18 @@ void emit_c_expr(CEmitCtx* cx, Out* o, Expr* e) {
                 out_str(o, "__builtin_prefetch(");
                 if (nargs >= 1) { emit_c_expr(cx, o, args[0]); } else { out_str(o, "0"); }
                 out_str(o, ", 0, 3)");
+            } else if (streq_eq(name, "umulhi") != 0 || streq_eq(name, "umullo") != 0) {
+                
+
+                if (streq_eq(name, "umulhi") != 0) { out_str(o, "(unsigned long long)(("); }
+                else { out_str(o, "(unsigned long long)("); }
+                out_str(o, "((unsigned __int128)(");
+                if (nargs >= 1) { emit_c_expr(cx, o, args[0]); } else { out_str(o, "0"); }
+                out_str(o, ")) * ((unsigned __int128)(");
+                if (nargs >= 2) { emit_c_expr(cx, o, args[1]); } else { out_str(o, "0"); }
+                out_str(o, "))");
+                if (streq_eq(name, "umulhi") != 0) { out_str(o, ") >> 64)"); }
+                else { out_str(o, ")"); }
             } else if (c_is_vintrin(name) != 0) {
                 emit_c_vintrin(cx, o, name, args, nargs);
             } else {
@@ -13118,6 +13139,19 @@ void emit_x86_expr(Out* o, XLocals* t, Expr* e, u64 nparams) {
                 if (lv == 1) { out_str(o, "    prefetcht1 [rax]\n"); }
                 else if (lv == 2) { out_str(o, "    prefetcht2 [rax]\n"); }
                 else { out_str(o, "    prefetcht0 [rax]\n"); }
+            } else if (streq(name, "umulhi") != 0 || streq(name, "umullo") != 0) {
+                
+
+
+                if (nargs >= 1) { emit_x86_expr(o, t, args[0], nparams); }
+                else { out_str(o, "    xor rax, rax\n"); }
+                emit_op_save(o, t);
+                if (nargs >= 2) { emit_x86_expr(o, t, args[1], nparams); }
+                else { out_str(o, "    xor rax, rax\n"); }
+                out_str(o, "    mov rcx, rax\n");
+                emit_op_restore_rax(o, t);
+                if (streq(name, "umulhi") != 0) { out_str(o, "    mul rcx\n    mov rax, rdx\n"); }
+                else { out_str(o, "    imul rax, rcx\n"); }
             } else if (x_is_vintrin(name) != 0) {
                 emit_x86_vintrin(o, t, name, args, nargs, nparams);
             } else {

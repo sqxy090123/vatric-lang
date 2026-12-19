@@ -1595,6 +1595,15 @@ void emit_expr(VecU8* c, Ctx* ctx, ast::Expr* e) {
                 emit_u64(c, 0);
                 return;
             }
+            /* Batch 56: 64x64->128 multiply halves need a 128-bit value the VM
+             * (8-byte scalar slots) does not model. Reject cleanly. */
+            if (lx::streq(name, "umulhi") != 0 || lx::streq(name, "umullo") != 0) {
+                if (ctx->has_error == 0) {
+                    ctx->has_error = 1;
+                    ctx->error_msg = "umulhi/umullo are not supported on the VM backend; compile with --target=c or x86";
+                }
+                return;
+            }
             /* Batch 34 S1: v4 SIMD intrinsics have no VM lowering (the VM is a
              * scalar 8-byte-slot interpreter). Reject cleanly; they are only
              * supported on the C and native x86 backends. */

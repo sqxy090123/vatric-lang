@@ -688,6 +688,18 @@ void emit_c_expr(CEmitCtx* cx, Out* o, ast::Expr* e) {
                 out_str(o, "__builtin_prefetch(");
                 if (nargs >= 1) { emit_c_expr(cx, o, args[0]); } else { out_str(o, "0"); }
                 out_str(o, ", 0, 3)");
+            } else if (streq_eq(name, "umulhi") != 0 || streq_eq(name, "umullo") != 0) {
+                /* Batch 56: full 64x64->128 unsigned multiply via __uint128_t.
+                 * umulhi = high 64; umullo = low 64 (truncated). */
+                if (streq_eq(name, "umulhi") != 0) { out_str(o, "(unsigned long long)(("); }
+                else { out_str(o, "(unsigned long long)("); }
+                out_str(o, "((unsigned __int128)(");
+                if (nargs >= 1) { emit_c_expr(cx, o, args[0]); } else { out_str(o, "0"); }
+                out_str(o, ")) * ((unsigned __int128)(");
+                if (nargs >= 2) { emit_c_expr(cx, o, args[1]); } else { out_str(o, "0"); }
+                out_str(o, "))");
+                if (streq_eq(name, "umulhi") != 0) { out_str(o, ") >> 64)"); }
+                else { out_str(o, ")"); }
             } else if (c_is_vintrin(name) != 0) {
                 emit_c_vintrin(cx, o, name, args, nargs);
             } else {

@@ -1,0 +1,29 @@
+/* umul.vatr -- Batch 56 KAT for umulhi/umullo (full 64x64->128 multiply).
+ * All operands and expected halves fit in i64 (top bit clear) so plain hex
+ * literals compile identically on the native and C backends. Reference values
+ * from a Python bigint. Returns 0 iff every high/low half matches. */
+i64 main() {
+    i64 fail = 0;
+
+    /* 0x0123456789ABCDEF * 0x0FEDCBA987654321 : hi=0x00121FA00AD77D74 lo=0x22236D88FE5618CF */
+    i64 a1 = 0x0123456789ABCDEF;
+    i64 b1 = 0x0FEDCBA987654321;
+    if (umulhi(a1, b1) != 0x00121FA00AD77D74) { fail = fail + 1; }
+    if (umullo(a1, b1) != 0x22236D88FE5618CF) { fail = fail + 1; }
+    if (umullo(a1, b1) != a1 * b1) { fail = fail + 1; }
+
+    /* (2^32+1)^2 : hi=1 lo=0x0000000200000001 (carry into the high half) */
+    i64 a2 = 0x0000000100000001;
+    if (umulhi(a2, a2) != 1) { fail = fail + 1; }
+    if (umullo(a2, a2) != 0x0000000200000001) { fail = fail + 1; }
+
+    /* 0x075BCD15 * 0x3ADE68B1 : hi=0 lo=0x01B13114FBFF5385 */
+    if (umulhi(0x075BCD15, 0x3ADE68B1) != 0) { fail = fail + 1; }
+    if (umullo(0x075BCD15, 0x3ADE68B1) != 0x01B13114FBFF5385) { fail = fail + 1; }
+
+    /* small: 7*9 -> hi=0 lo=63 */
+    if (umulhi(7, 9) != 0) { fail = fail + 1; }
+    if (umullo(7, 9) != 63) { fail = fail + 1; }
+
+    return fail & 0xFF;
+}
