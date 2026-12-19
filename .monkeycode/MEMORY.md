@@ -857,3 +857,13 @@ future interactions.
   - **AES-NI 内建（提交 6f6a6af）**：`aesenc/aesenclast(state,key)`、`aeskeygenassist(dst,key,imm)`，指针式 v4。native 发 SSE 指令；C 用 `target("aes")` 包装的 `__builtin_ia32_aesenc128/...`。FIPS-197 KAT 通过（软件==AES-NI==已知答案，checksum 29），native/C 一致。性能 100k：软件 345ms→AES-NI 5ms（native，69x），100→4ms（C -O2，25x）。
   - **两个关键坑（本阶段）**：① C prelude 里 `target("aes")` 的引号不能写成 `\"`（自举词法器无 `\"`）——用 `out_ch(o,'"')` 的 `c_tattr` 辅助函数发出。② 向量 typedef 必须加 `__attribute__((may_alias))`：否则 `-O2` 严格别名把 i64↔vector 重解释误优化（AES 密文仅在 -O2 出错，-O0/-O1 正确）。blake2b v4 之前没触发是运气。
   - **SHA-NI 阶段 C 卡点（未解决）**：`sha256rnds2/msg1/msg2` 已实现（native/C/VM-reject）且 native==C 一致，但**无法拼出正确 SHA-256**。实测硬件 `sha256rnds2` 语义与 Intel SDM 记载的"标准 2 轮函数"不符：`K0=1` 与 `A=1` 输出完全相同（说明把 WK0 预加进 A、WK1 预加进 E），且输出 dword 打包非 (A2,B2,E2,F2)（试过 8! 输入置换 + 预加模型 + 输出打包均无匹配）。Phase C 的 SHA-256 KAT 未落地；SHA-NI 内建属"已发指令但 SHA-256 组装未验证"。后续需查权威 SHA-NI 参考实现（OpenSSL sha256-x86_64.pl）重做。
+
+[Project Knowledge Summary]
+- Date: 2026-12-19
+- Context: Batch 46 (C AES-NI 公平对照 + SHA-NI 再尝试 + 组合内核)
+- Category: Backend / Perf
+- Instructions:
+  - **AES-NI 公平对照（tests/bench46/c_aes_ni.c）**：C AES-NI(-O2 -maes, wmmintrin) 2ms vs Vatric AES-NI native 5ms / C 4ms（同 workload，校验和 185 一致）。Vatric 慢 2–2.5x 的原因：**v4 内建是指针式**，每轮 aesenc 都 `movdqu` 载入/存回内存，10 轮 10 次往返；C 参考把状态留在 xmm 寄存器跨轮不重载。这是无 xmm 值类型/无寄存器分配的 ABI 代价。
+  - **SHA-NI 再确认卡点**：又试了 pre-add(WK→A/E) 模型 + 8! 输入置换 + 全输出打包搜索，仍无法复现 `sha256rnds2` 实测输出（探针：A=1→[1,04200080,1,44280480]，K0=1 与之相同，F=1→[0,1,0,0]，H=1→[0,0,40080400,10100040]）。结论：必须查 OpenSSL `sha256-x86_64.pl` 源码按权威实现重做，猜测无效。SHA-NI 维持"已发指令、SHA-256 KAT 未验证"。
+  - **组合内核（tests/bench46/randx_simple_{full,aesonly,software}.vatr）**：64MB scratchpad + 300k 随机块churn + AES-128 混合；full=alloc_huge+prefetch+AES-NI，aesonly=malloc+无prefetch+AES-NI，software=malloc+软件AES。**native==C 校验和 143 三变体一致**。计时（native / C -O2）：full 93/71ms，aesonly 102/84ms，software 1209/386ms → AES-NI 是主加速（~12x native），huge+prefetch 小幅收益（本机 HugePages=0 走普通 mmap 回退，prefetch 为 hint）。**VM 上 software 变体校验和与 native/C 不一致**（memonly 内核 VM 一致，软件 AES 单独 VM 一致 → 是该组合内核在 VM 后端的槽/数组交互限制），VM 侧 AES 正确性由 test_aes 覆盖。
+  - 生成器 `alloc_huge((u64)NP*8)` 报错：**Vatric 不支持 C 风格前缀强转 `(u64)`**（用 `as` 或省略），已改用 `NP*8`。

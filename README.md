@@ -822,10 +822,23 @@ Vatric AES-NI 约为 C AES-NI 的 **2–2.5x**。原因：Vatric 的 v4 内建�
 
 `sha256rnds2` / `sha256msg1` / `sha256msg2` 已在三后端实现（native/C 一致、VM 拒绝），但完整 SHA-256 组装尚未验证：实测 `sha256rnds2` 的硬件语义与 Intel SDM 记载的标准 2 轮函数不符（WK 预加进 A/E，输出打包非 `(A2,B2,E2,F2)`），需按权威参考实现（OpenSSL `sha256-x86_64.pl`）重做后启用。
 
+### 组合挖矿内核（RandomX 风格简化，`tests/bench46/randx_simple_*.vatr`）
+
+64MB scratchpad + 30 万次随机块 churn（`idx = (state[0]^state[1]) % BLOCKS`）+ 每步一次 AES-128 混合。三个变体：
+
+| 版本 | 原语 | native x86-64 | C `-O2` |
+|---|---|---:|---:|
+| `full` | alloc_huge + prefetch + AES-NI | 93 ms | 71 ms |
+| `aesonly` | malloc + 无 prefetch + AES-NI | 102 ms | 84 ms |
+| `software` | malloc + 无 prefetch + 软件 AES | 1209 ms | 386 ms |
+
+结论：**AES-NI 是主加速来源**（native 上 ~12x）；huge+prefetch 相对 aesonly 仅小幅收益（本机 `HugePages_Total=0`，`alloc_huge` 走普通 mmap 回退，prefetch 是 hint）。校验和 143 在 native==C 三变体一致。注意：`software` 变体在 VM 上校验和与 native/C 不一致（该组合内核触发了 VM 后端的槽/数组交互限制；纯内存 churn 内核与软件 AES 单独在 VM 上均正确），故该内核以 native/C 为准。
+
 ### 相关实现要点
 
 - C prelude 的 `target("aes")` 引号用 `out_ch('"')`（`c_tattr`）发出——自举词法器无 `\"` 转义。
 - 向量 typedef 加 `may_alias`，否则 `-O2` 严格别名会误优化 `i64↔vector` 重解释。
+- Vatric 无 C 风格前缀强转 `(u64)x`（用 `as` 或省略）；`prefetch`/`alloc_huge` 是内建（无需 `extern`）。
 
 ## 测试
 
