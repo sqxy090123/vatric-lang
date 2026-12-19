@@ -948,3 +948,12 @@ future interactions.
   - **SHA-NI 提速（提交见 Batch 55）**：真正瓶颈是指针式 v4 ABI 的内存往返（每次 sha256rnds2/msg1/msg2/palignr/paddd 都 movdqu 往返，约 428 movdqu + 540 标量/压缩），不是纯标量 MSG。修复两处：(1) 把 SHA-NI 内建纳入 Batch 54 的循环级 xmm 驻留（`x_vin_resident` 加 sha256rnds2/msg1/msg2/paddd/palignr；新增 `x_vin_ldslot/x_vin_stslot` 做 resident-aware 操作数 load/store；驻留槽上限 8→12，数组 [u64;16]）；(2) bench 把 W/K 存成打包 dword 的 v4 组（`[i64;32] Wp/Kp`），每组 `paddd(W0,Kv)` 直接得 WK，并把 MSG 调度**交错进轮循环**（OpenSSL 风格，调度延迟藏在串行 rnds2 链之后）。热循环 0 条 movdqu，prologue 一次性载入 ~10 个 xmm。native 49→22ms（2.2x），校验和 44、KAT 29、native==C，自举 INTACT、CTest 35。
   - **关键模式**：指针式 v4 内建 + 循环级驻留要生效，循环携带的值必须**只经 resident-vintrin 的 `&slot` 访问**（不能被 `=` 赋值或标量读打断）。所以 W 窗口的滑动用 `vstore16(&W0,&W1)`（resident→movdqa）而非 `W0=W1`；W/K 以打包 dword 存储，vload16 才得到正确 dword 序。
   - **交错的重要性**：把 schedule 拆成独立 pre-pass 只有 48→31ms；交错进轮循环后 31→22ms，因为乱序执行能把独立的 msg 运算藏在 rnds2 延迟后。
+
+[Project Knowledge Summary]
+- Date: 2026-12-19
+- Context: Batch 56（umulhi/umullo 内建 + RSA 瓶颈定位）
+- Category: Backend / Perf
+- Instructions:
+  - **umulhi/umullo 内建**：`umulhi(a,b)`/`umullo(a,b)` = 完整无符号 64×64→128 的高/低 64 位。native：`umulhi`→`mul rcx` 取 rdx，`umullo`→`imul rax,rcx`；C：`(unsigned long long)((unsigned __int128)a*(unsigned __int128)b)`（hi 再 `>>64`）；VM 拒绝（8 字节槽无 128 位）。操作数求值复用 `emit_op_save/restore` + `mov rcx,rax`（rax=a, rcx=b）。**注意：C 里 `(0xFFFFFFFF << 32)` 是 32 位移位（UB/清零）——64 位常量必须用 `(hi32<<32)|lo32` 之外的安全写法，测试用能放进 i64 的明文常量。**
+  - **RSA 瓶颈是 `ult()`，不是乘法**：`examples/rsa_bench.vatr` 的 64×64 乘法只占 ~1%（改 umulhi 仅 186→185ms）。真正瓶颈是 `ult()`（无符号 `<`）在 mul_full/mod_full 里每次比较一次非内联函数调用、约 9000 万次。把 `ult` 写成**无分支单表达式**（`((ah^1)&d)|((a<b)&(d^1))`）后内联（0 次 `call ult`），native **186→133ms（-28.5%）**。合并 mod_full 的 compare+subtract（先减再回加）反而更慢（460ms），别做。剩余 133 vs C 43ms 是 restoring 长除法代码生成 → 需 Montgomery 或完整 GPR RA。
+  - **验收差距（native opt3 vs Vatric-C gcc -O3，中位7，本机）**：mem/cpu/mix ≈ 1.0x（native 追平或略快）；AES-NI 2 vs 4、SHA-NI 12 vs 16（native 更快）；**Blake2b 77 vs 19（4.1x，且 opt0 更差 103ms——opt3 内联反而不够）**；RSA 133 vs 43（3.1x）；软件 SHA-256 113 vs 42（2.7x）。共性：软件内核（无 SIMD/无内建）落后，需 GPR RA / 旋转内建 / Montgomery。
