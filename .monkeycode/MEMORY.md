@@ -968,3 +968,12 @@ future interactions.
   - **pin 规则修正（Batch 61-T1，有效）**：`x_pin_pick` 会 pin 主循环计数器（Blake2b 的 k）→ 反变慢 −9%。新增 `x_loopcarried_stmt`：变量若出现在任何 while/for 条件或步进 → 是循环归纳变量 → 排除 pin；累加器（只在体内赋值、不在条件）保留。Blake2b 57→51，RSA 133→129。
   - **嵌套循环提升（回退）**：`x_prom` 用 r10,r11,r8,r9,rsi,rdi（6 个 caller-saved），`x_prom_stmt_bad` 对嵌套 While 返回 1（跳过），`x_prom_expr_bad` 对任何 Call/builtin 返回 1。实现 `prom_base`（嵌套用不相交寄存器、排除已提升）后可跑通，但 RSA 仅 −1.5%、Blake2b −6% 回归 → 回退。根因：mul_full 有 mullo/mulhi 调用不可提升、mod_full 瓶颈是运行期下标数组访存非计数器。**别再走这条路**。
   - **测量陷阱**：用 `as ... 2>/dev/null; gcc ... 2>/dev/null` 的批量脚本若 as/gcc 静默失败会留下 stale 二进制（得到假快数，如 RSA 假 36ms）。必须检查 as/gcc 返回码 + 每负载独立目录重建。真实值：Blake2b 51 / RSA 129 / sw-SHA 103（opt3，中位9）。
+
+[Project Knowledge Summary]
+- Date: 2026-12-19
+- Context: Batch 62（`pure` CTFE）+ Batch 63（-O4 迭代优化）
+- Category: Compiler / Language
+- Instructions:
+  - **CTFE（Batch 62）**：`pure` 是**上下文关键字**（不能进 is_keyword——编译器自身用 `pure` 当变量名，进关键字会破坏自举）。FuncDecl 加 `is_pure`（funcdecl_sz 72→80）。纯度检查：pure fn 只能用参数/局部/pure 调用/算术；读全局或调非 pure → 编译期报错（注意 opt3 内联可能先把非 pure 叶子调用内联掉，此时不再报错——语义上无害）。求值用**进程内 AST 解释器**（ctfe_eval/ctfe_run，复用 fold_consts），不用 vatbc+vatrvm（子进程 + 无模块全局 + 临时文件都麻烦）。**关键：CTFE 必须在 inline 之前跑**（否则 opt3 把纯调用内联成临时变量，外层 `+` 折叠不了，如 `add(fact(5),dbl(add(3,4)))` 只剩 `120+14`）。且**按 has_pure 门控**——无 pure 函数的程序（含自举编译器）完全不受影响（字节级 inert）。
+  - **-O4（Batch 63）**：VATR_OPT=4 把 opt3 整条管线循环到 AST hash 不动或 5 轮上限（bounds 不收敛 + 膨胀）。`ast_hash` 只哈希结构+IntLit 值（名字/计数跨轮稳定可省，全用 i64 避免 u8/u64 强转摩擦）。**坑：`[u64;N] R;` 无初值的局部数组 init 为 null，hash walker 必须 null guard**（否则 RSA 段错误）。opt<4 单轮不变，自举 inert。
+  - **自举编译器约束**：build/vatricc（LLVM seed）**不能解析模块级标量/数组全局**（`u8 x;` / `[i64;1] g;` 都当函数声明报错）——编译器源码里禁止加模块全局，只能靠参数传递或复用现有结构。函数**前向调用可用**（opt_block 调后面的 opt_stmt），但**前向声明（原型）不可用**。
