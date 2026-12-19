@@ -53,12 +53,41 @@ void schedule() {
     }
 }
 
+/* Batch 48: vectorized message schedule W[16..63] via sha256msg1/msg2 + palignr
+ * + paddd (validated formula): TMP=msg1(W0,W1); TMP+=palignr(W3,W2,4);
+ * Wnew=msg2(TMP,W3); rotate W0..W3. 12 groups of 4 words. */
+void schedule_v() {
+    [i64;2] b0; [i64;2] b1; [i64;2] b2; [i64;2] b3;
+    b0[0]=packd(W[0],W[1]); b0[1]=packd(W[2],W[3]);
+    b1[0]=packd(W[4],W[5]); b1[1]=packd(W[6],W[7]);
+    b2[0]=packd(W[8],W[9]); b2[1]=packd(W[10],W[11]);
+    b3[0]=packd(W[12],W[13]); b3[1]=packd(W[14],W[15]);
+    v4 m0; v4 m1; v4 m2; v4 m3; v4 tmp; v4 pal; [i64;2] wb;
+    i64 g = 0;
+    while (g < 12) {
+        vload16(&m0,&b0[0]); vload16(&m1,&b1[0]); vload16(&m2,&b2[0]); vload16(&m3,&b3[0]);
+        vload16(&tmp,&m0[0]);
+        sha256msg1(&tmp, &m1);
+        palignr(&pal, &m3, &m2, 4);
+        paddd(&tmp, &tmp, &pal);
+        sha256msg2(&tmp, &m3);
+        vstore16(&wb[0], &tmp);
+        W[16+g*4+0] = wb[0] & 0xFFFFFFFF;
+        W[16+g*4+1] = (wb[0] >> 32) & 0xFFFFFFFF;
+        W[16+g*4+2] = wb[1] & 0xFFFFFFFF;
+        W[16+g*4+3] = (wb[1] >> 32) & 0xFFFFFFFF;
+        b0[0]=b1[0]; b0[1]=b1[1]; b1[0]=b2[0]; b1[1]=b2[1]; b2[0]=b3[0]; b2[1]=b3[1];
+        b3[0]=wb[0]; b3[1]=wb[1];
+        g = g + 1;
+    }
+}
+
 i64 main() {
     init_k();
     i64 i = 0;
     while (i < 16) { W[i] = 0; i = i + 1; }
     W[0] = 0x61626380; W[15] = 0x18;
-    schedule();
+    schedule_v();
 
     /* ---- software compression ---- */
     i64 h0=0x6a09e667; i64 h1=0xbb67ae85; i64 h2=0x3c6ef372; i64 h3=0xa54ff53a;

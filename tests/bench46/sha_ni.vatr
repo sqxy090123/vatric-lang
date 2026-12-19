@@ -16,6 +16,28 @@ void init_k() {
     K[48]=0x19a4c116;K[49]=0x1e376c08;K[50]=0x2748774c;K[51]=0x34b0bcb5;K[52]=0x391c0cb3;K[53]=0x4ed8aa4a;K[54]=0x5b9cca4f;K[55]=0x682e6ff3;
     K[56]=0x748f82ee;K[57]=0x78a5636f;K[58]=0x84c87814;K[59]=0x8cc70208;K[60]=0x90befffa;K[61]=0xa4506ceb;K[62]=0xbef9a3f7;K[63]=0xc67178f2;
 }
+void schedule_v() {
+    [i64;2] b0; [i64;2] b1; [i64;2] b2; [i64;2] b3;
+    b0[0]=packd(W[0],W[1]); b0[1]=packd(W[2],W[3]);
+    b1[0]=packd(W[4],W[5]); b1[1]=packd(W[6],W[7]);
+    b2[0]=packd(W[8],W[9]); b2[1]=packd(W[10],W[11]);
+    b3[0]=packd(W[12],W[13]); b3[1]=packd(W[14],W[15]);
+    v4 m0; v4 m1; v4 m2; v4 m3; v4 tmp; v4 pal; [i64;2] wb;
+    i64 g = 0;
+    while (g < 12) {
+        vload16(&m0,&b0[0]); vload16(&m1,&b1[0]); vload16(&m2,&b2[0]); vload16(&m3,&b3[0]);
+        vload16(&tmp,&m0[0]);
+        sha256msg1(&tmp, &m1);
+        palignr(&pal, &m3, &m2, 4);
+        paddd(&tmp, &tmp, &pal);
+        sha256msg2(&tmp, &m3);
+        vstore16(&wb[0], &tmp);
+        W[16+g*4+0] = wb[0] & 0xFFFFFFFF; W[16+g*4+1] = (wb[0] >> 32) & 0xFFFFFFFF;
+        W[16+g*4+2] = wb[1] & 0xFFFFFFFF; W[16+g*4+3] = (wb[1] >> 32) & 0xFFFFFFFF;
+        b0[0]=b1[0]; b0[1]=b1[1]; b1[0]=b2[0]; b1[1]=b2[1]; b2[0]=b3[0]; b2[1]=b3[1]; b3[0]=wb[0]; b3[1]=wb[1];
+        g = g + 1;
+    }
+}
 void compress() {
     [i64;2] S0; [i64;2] S1; [i64;2] A0; [i64;2] C0; [i64;2] MSG; [i64;2] MSG2;
     S0[0]=packd(h[5],h[4]); S0[1]=packd(h[1],h[0]);
@@ -47,8 +69,7 @@ i64 main() {
         W[0]=h[0];W[1]=h[1];W[2]=h[2];W[3]=h[3];W[4]=h[4];W[5]=h[5];W[6]=h[6];W[7]=h[7];
         W[8]=(h[0]^h[4])&0xFFFFFFFF;W[9]=(h[1]^h[5])&0xFFFFFFFF;W[10]=(h[2]^h[6])&0xFFFFFFFF;W[11]=(h[3]^h[7])&0xFFFFFFFF;
         W[12]=seed;W[13]=0;W[14]=iter&0xFFFFFFFF;W[15]=(iter^0x5a5a5a5a)&0xFFFFFFFF;
-        i64 t=16;
-        while (t<64) { i64 w15=W[t-15]; i64 w2=W[t-2]; i64 s0=rotr(w15,7)^rotr(w15,18)^(w15>>3); i64 s1=rotr(w2,17)^rotr(w2,19)^(w2>>10); W[t]=(W[t-16]+s0+W[t-7]+s1)&0xFFFFFFFF; t=t+1; }
+        schedule_v();
         compress();
         iter = iter + 1;
     }

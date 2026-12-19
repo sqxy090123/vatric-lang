@@ -827,7 +827,9 @@ Vatric AES-NI 约为 C AES-NI 的 **2–2.5x**。原因：Vatric 的 v4 内建�
 - 寄存器 dword 布局是**逆序**的：STATE0(`ABEF` 参数) dwords=`[F,E,B,A]`、STATE1(`CDGH` 参数) dwords=`[H,G,D,C]`。
 - 每组 4 轮：`STATE1=rnds2(STATE1,STATE0,WK0..3)`；再 `STATE0=rnds2(STATE0,STATE1, WK2,WK3)`（即 `shuffle(WK,0x0E)`）。
 
-性能（10 万次链式 SHA-256，校验和一致）：软件 native 106ms → SHA-NI native **69ms**（1.54x）；C 40ms → 33ms（1.21x）。加速有限的原因：本实现**消息调度 W[16..63] 仍用标量**（每字 σ0/σ1 旋转），只有 64 轮用了 `sha256rnds2`，标量调度占了大头。要拿到 ≥5x 需用 `sha256msg1/msg2` 向量化调度，但它还依赖 `palignr`/`paddd` 内建，Vatric 目前没有。
+性能（10 万次链式 SHA-256，校验和 44 一致）：软件 native 105ms / C 40ms；SHA-NI（标量 W 调度）native 69ms / C 33ms；**SHA-NI（向量化 W 调度，用 `sha256msg1/msg2` + `palignr` + `paddd`）native 70ms / C 29ms**。向量化调度对 C 有 ~12% 提升，对 native 基本持平。
+
+加速仅 ~1.5x（远低于 5x）的根因：**指针式 v4 ABI**——每个 `sha256rnds2/msg1/msg2/palignr/paddd` 都 `movdqu` 从内存载入操作数、算完再存回，调度与 64 轮各自的内存往返抵消了向量化收益；C 后端因 GCC 内联后能把 v4 留在寄存器而略快。要真正达到 5x 需把 v4 提升到 xmm 寄存器驻留（见「挖矿原语」的 XMM 提升评估）。
 
 ### 组合挖矿内核（RandomX 风格简化，`tests/bench46/randx_simple_*.vatr`）
 
