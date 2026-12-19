@@ -867,3 +867,12 @@ future interactions.
   - **SHA-NI 再确认卡点**：又试了 pre-add(WK→A/E) 模型 + 8! 输入置换 + 全输出打包搜索，仍无法复现 `sha256rnds2` 实测输出（探针：A=1→[1,04200080,1,44280480]，K0=1 与之相同，F=1→[0,1,0,0]，H=1→[0,0,40080400,10100040]）。结论：必须查 OpenSSL `sha256-x86_64.pl` 源码按权威实现重做，猜测无效。SHA-NI 维持"已发指令、SHA-256 KAT 未验证"。
   - **组合内核（tests/bench46/randx_simple_{full,aesonly,software}.vatr）**：64MB scratchpad + 300k 随机块churn + AES-128 混合；full=alloc_huge+prefetch+AES-NI，aesonly=malloc+无prefetch+AES-NI，software=malloc+软件AES。**native==C 校验和 143 三变体一致**。计时（native / C -O2）：full 93/71ms，aesonly 102/84ms，software 1209/386ms → AES-NI 是主加速（~12x native），huge+prefetch 小幅收益（本机 HugePages=0 走普通 mmap 回退，prefetch 为 hint）。**VM 上 software 变体校验和与 native/C 不一致**（memonly 内核 VM 一致，软件 AES 单独 VM 一致 → 是该组合内核在 VM 后端的槽/数组交互限制），VM 侧 AES 正确性由 test_aes 覆盖。
   - 生成器 `alloc_huge((u64)NP*8)` 报错：**Vatric 不支持 C 风格前缀强转 `(u64)`**（用 `as` 或省略），已改用 `NP*8`。
+
+[Project Knowledge Summary]
+- Date: 2026-12-19
+- Context: Batch 47 (SHA-NI 语义修复完成 + AES-NI XMM 提升评估)
+- Category: Backend / Intrinsics
+- Instructions:
+  - **SHA-NI 语义已破解（提交 86b688e，取代 Batch45 的"卡住"记录）**：两个坑——① 内建 `_mm_sha256rnds2_epu32(a,b,wk)` 参数顺序是 **a=(C,D,G,H)、b=(A,B,E,F)**（与直觉相反），返回更新后的 (A,B,E,F) 写回 a；② 寄存器 dword 布局**逆序**：ABEF 参数寄存器 dwords=`[F,E,B,A]`（lane0=F|E<<32, lane1=B|A<<32），CDGH=`[H,G,D,C]`。每组 4 轮：`STATE1=rnds2(STATE1,STATE0,WK0..3)` 再 `STATE0=rnds2(STATE0,STATE1, WK2,WK3)`。末尾 feed-forward 按 dword 32 位加，解包 h[0]=A,h[1]=B,h[2]=C,h[3]=D,h[4]=E,h[5]=F,h[6]=G,h[7]=H（A=STATE0.d3,B=.d2,E=.d1,F=.d0；C=STATE1.d3,D=.d2,G=.d1,H=.d0）。验证：SHA-256("abc") 软件==SHA-NI==已知摘要。Vatric 内建 `sha256rnds2(dst,msg,k)` 发 `sha256rnds2 xmm1(dst),xmm2(msg)`，xmm0=k，与 `_mm_sha256rnds2_epu32(dst,msg,k)` 等价。
+  - SHA-NI 性能仅 1.2–1.5x（100k：native 106→69ms，C 40→33ms）：消息调度 W[16..63] 仍标量、占大头；≥5x 需 `sha256msg1/msg2` 向量化调度，还依赖 `palignr`/`paddd` 内建（Vatric 无）。
+  - **AES-NI XMM 提升（Task 2）判为设计级、未落地**：x86 后端是**逐表达式**发射（仅 `pending_stack` 记账，无基本块寄存器状态/活跃性）。实测热循环每轮 `movdqu xmm0,[rdi]; movdqu xmm1,[rsi]; aesenc; movdqu [rdi],xmm0`（状态每轮 load+store），且每轮之间还夹着 `vload16(&vrk,&RKF[..])`（占用 xmm0）。因此"连续同 dst 的 aesenc 窥孔"在实际基准里**不会触发**；真正的提升需**基本块/循环级 xmm 驻留**（tracker + 在各边界/调用/标签处 flush，或 AST 层把热点不逃逸 v4 局部钉到 xmm 寄存器）——属于后端寄存器分配特性，风险高、会波及自举链，按异常协议停报告。公平对照：C AES-NI 2ms vs Vatric 5ms 的差距即此指针式 ABI 代价。
