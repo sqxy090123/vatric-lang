@@ -637,6 +637,13 @@ struct XLocals {
     u64 pin_off;
     byte* vbase_name; /* hot global 8-byte array whose base lives in r15, 0=none */
     u64 vbase_active;
+    /* Batch 50: resident v4-slot table (xmm residency, basic-block scope).
+     * slot rbp-offset -> xmm register (2..15). Framework only; the table stays
+     * empty until the basic-block tracker (stage 2) populates it. */
+    u64* res_off;
+    u64* res_xmm;
+    u64 res_n;
+    u64 res_cap;
 }
 
 u64 xloc_cap() { return 256; }   /* max locals per function (step 2 subset) */
@@ -659,6 +666,7 @@ u64 x_loop_max() { return 64; }     /* loop/match nesting cap */
 u64 x_match_depth_max() { return 8; }
 u64 x_prom_max() { return 6; }        /* loop-promotion register pool size */
 u64 x_prom_cand_cap() { return 64; }  /* max distinct candidate vars per loop */
+u64 x_res_cap() { return 16; }
 void xloc_init(XLocals* t) {
     t->names = malloc(xloc_cap() * 8);    /* one byte* slot = 8 bytes */
     t->types = malloc(xloc_cap() * 8);
@@ -696,6 +704,10 @@ void xloc_init(XLocals* t) {
     t->pin_off = 0;
     t->vbase_name = 0;
     t->vbase_active = 0;
+    t->res_n = 0;
+    t->res_cap = x_res_cap();
+    t->res_off = malloc(x_res_cap() * 8);
+    t->res_xmm = malloc(x_res_cap() * 8);
     xtbl_init(&t->tb);
 }
 
@@ -2849,6 +2861,38 @@ u8 x_is_v4_ty(byte* ty) {
     if (ty[0] == 'v' && ty[1] == '4' && ty[2] == 0) { return 1; }
     return 0;
 }
+
+/* Batch 50 stage 1: resident v4-slot table helpers (no-op until stage 2).
+ * x_v4_slot: if `e` is AddrOf(Var) of a v4 local, return its rbp-offset (a
+ * stable slot id), else 0. x_res_*: the slot->xmm residency map. */
+u64 x_v4_slot(XLocals* t, ast::Expr* e) {
+    if (e == 0) { return 0; }
+    match (*e) {
+        ast::Expr::AddrOf(inner) => {
+            match (*inner) {
+                ast::Expr::Var(vn) => {
+                    u64 off = xloc_find(t, vn);
+                    if (off != 0 && x_is_v4_ty(xloc_type(t, vn)) != 0) { return off; }
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+    return 0;
+}
+/* returns 0 if the slot is not resident, else (xmm_register + 1). */
+u64 x_res_lookup(XLocals* t, u64 off) {
+    u64 i = 0;
+    while (i < t->res_n) { if (t->res_off[i] == off) { return t->res_xmm[i] + 1; } i = i + 1; }
+    return 0;
+}
+void x_res_set(XLocals* t, u64 off, u64 xmm) {
+    if (x_res_lookup(t, off) == 0) {
+        if (t->res_n < t->res_cap) { t->res_off[t->res_n] = off; t->res_xmm[t->res_n] = xmm; t->res_n = t->res_n + 1; }
+    }
+}
+void x_res_clear(XLocals* t) { t->res_n = 0; }
 
 /* Emit one statement of a function body. VarDecl slots were pre-assigned in
  * pass 1, so here we only resolve the offset and store the value. */
