@@ -2602,6 +2602,23 @@ void x_vin_pop(ce::Out* o, XLocals* t, byte* reg) {
 }
 void emit_x86_vintrin(ce::Out* o, XLocals* t, byte* name, ast::Expr** args, u64 nargs, u64 nparams) {
     if (lx::streq(name, "vxor4") != 0) {
+        u64 sd = x_v4_slot(t, args[0]); u64 sa = x_v4_slot(t, args[1]); u64 sb = x_v4_slot(t, args[2]);
+        u8 rd = 0; u64 xd = 0; if (sd != 0) { u64 r = x_res_lookup(t, sd); if (r != 0) { xd = r - 1; rd = 1; } }
+        u8 ra = 0; u64 xa = 0; if (sa != 0) { u64 r = x_res_lookup(t, sa); if (r != 0) { xa = r - 1; ra = 1; } }
+        u8 rb = 0; u64 xb = 0; if (sb != 0) { u64 r = x_res_lookup(t, sb); if (r != 0) { xb = r - 1; rb = 1; } }
+        if (rd != 0) {
+            if (ra != 0 && xa == xd && rb == 0) {
+                x_vin_push(o, t, args[2], nparams); x_vin_pop(o, t, "rsi");
+                ce::out_str(o, "    pxor xmm"); ce::out_u64(o, xd); ce::out_str(o, ", [rsi]\n    xor eax, eax\n");
+                return;
+            }
+            if (ra != 0) { ce::out_str(o, "    movdqa xmm0, xmm"); ce::out_u64(o, xa); ce::out_str(o, "\n"); }
+            else { x_vin_push(o, t, args[1], nparams); x_vin_pop(o, t, "rsi"); ce::out_str(o, "    movdqu xmm0, [rsi]\n"); }
+            if (rb != 0) { ce::out_str(o, "    movdqa xmm1, xmm"); ce::out_u64(o, xb); ce::out_str(o, "\n"); }
+            else { x_vin_push(o, t, args[2], nparams); x_vin_pop(o, t, "rdx"); ce::out_str(o, "    movdqu xmm1, [rdx]\n"); }
+            ce::out_str(o, "    pxor xmm0, xmm1\n    movdqa xmm"); ce::out_u64(o, xd); ce::out_str(o, ", xmm0\n    xor eax, eax\n");
+            return;
+        }
         x_vin_push(o, t, args[0], nparams);
         x_vin_push(o, t, args[1], nparams);
         x_vin_push(o, t, args[2], nparams);
@@ -2641,14 +2658,32 @@ void emit_x86_vintrin(ce::Out* o, XLocals* t, byte* name, ast::Expr** args, u64 
      * key (in place). xmm0=state, xmm1=key. aesenc does the round; aesenclast
      * skips MixColumns. dst pointer is args[0], key pointer args[1]. */
     if (lx::streq(name, "aesenc") != 0 || lx::streq(name, "aesenclast") != 0) {
+        u64 sd = x_v4_slot(t, args[0]); u64 sk = x_v4_slot(t, args[1]);
+        u8 rd = 0; u64 xd = 0; if (sd != 0) { u64 r = x_res_lookup(t, sd); if (r != 0) { xd = r - 1; rd = 1; } }
+        u8 rk = 0; u64 xk = 0; if (sk != 0) { u64 r = x_res_lookup(t, sk); if (r != 0) { xk = r - 1; rk = 1; } }
+        byte* opn = "aesenc";
+        if (lx::streq(name, "aesenclast") != 0) { opn = "aesenclast"; }
+        if (rd != 0) {
+            if (rk != 0) {
+                ce::out_str(o, "    "); ce::out_str(o, opn); ce::out_str(o, " xmm"); ce::out_u64(o, xd); ce::out_str(o, ", xmm"); ce::out_u64(o, xk); ce::out_str(o, "\n");
+            } else {
+                x_vin_push(o, t, args[1], nparams); x_vin_pop(o, t, "rsi");
+                ce::out_str(o, "    "); ce::out_str(o, opn); ce::out_str(o, " xmm"); ce::out_u64(o, xd); ce::out_str(o, ", [rsi]\n");
+            }
+            ce::out_str(o, "    xor eax, eax\n");
+            return;
+        }
         x_vin_push(o, t, args[0], nparams);
+        x_vin_pop(o, t, "rdi");
+        if (rk != 0) {
+            ce::out_str(o, "    movdqu xmm0, [rdi]\n    ");
+            ce::out_str(o, opn); ce::out_str(o, " xmm0, xmm"); ce::out_u64(o, xk); ce::out_str(o, "\n    movdqu [rdi], xmm0\n    xor eax, eax\n");
+            return;
+        }
         x_vin_push(o, t, args[1], nparams);
         x_vin_pop(o, t, "rsi");
-        x_vin_pop(o, t, "rdi");
         ce::out_str(o, "    movdqu xmm0, [rdi]\n    movdqu xmm1, [rsi]\n    ");
-        if (lx::streq(name, "aesenc") != 0) { ce::out_str(o, "aesenc"); }
-        else { ce::out_str(o, "aesenclast"); }
-        ce::out_str(o, " xmm0, xmm1\n    movdqu [rdi], xmm0\n    xor eax, eax\n");
+        ce::out_str(o, opn); ce::out_str(o, " xmm0, xmm1\n    movdqu [rdi], xmm0\n    xor eax, eax\n");
         return;
     }
     /* aeskeygenassist(dst,key,imm): dst = keygenassist(key, imm8). */
@@ -2713,7 +2748,21 @@ void emit_x86_vintrin(ce::Out* o, XLocals* t, byte* name, ast::Expr** args, u64 
         ce::out_str(o, "\n    movdqu [rdi], xmm0\n    xor eax, eax\n");
         return;
     }
-    /* vload16 / vstore16: 16-byte copy dst <- src. */
+    /* vload16 / vstore16: 16-byte copy dst <- src (resident-aware). */
+    u64 sd = x_v4_slot(t, args[0]); u64 ss = x_v4_slot(t, args[1]);
+    u8 rd = 0; u64 xd = 0; if (sd != 0) { u64 r = x_res_lookup(t, sd); if (r != 0) { xd = r - 1; rd = 1; } }
+    u8 rs = 0; u64 xs = 0; if (ss != 0) { u64 r = x_res_lookup(t, ss); if (r != 0) { xs = r - 1; rs = 1; } }
+    if (rd != 0) {
+        if (rs != 0) { ce::out_str(o, "    movdqa xmm"); ce::out_u64(o, xd); ce::out_str(o, ", xmm"); ce::out_u64(o, xs); ce::out_str(o, "\n"); }
+        else { x_vin_push(o, t, args[1], nparams); x_vin_pop(o, t, "rsi"); ce::out_str(o, "    movdqu xmm"); ce::out_u64(o, xd); ce::out_str(o, ", [rsi]\n"); }
+        ce::out_str(o, "    xor eax, eax\n");
+        return;
+    }
+    if (rs != 0) {
+        x_vin_push(o, t, args[0], nparams); x_vin_pop(o, t, "rdi");
+        ce::out_str(o, "    movdqu [rdi], xmm"); ce::out_u64(o, xs); ce::out_str(o, "\n    xor eax, eax\n");
+        return;
+    }
     x_vin_push(o, t, args[0], nparams);
     x_vin_push(o, t, args[1], nparams);
     x_vin_pop(o, t, "rsi");
@@ -2865,6 +2914,12 @@ u8 x_is_v4_ty(byte* ty) {
 /* Batch 50 stage 1: resident v4-slot table helpers (no-op until stage 2).
  * x_v4_slot: if `e` is AddrOf(Var) of a v4 local, return its rbp-offset (a
  * stable slot id), else 0. x_res_*: the slot->xmm residency map. */
+u8 x_is_pair16_ty(XLocals* t, byte* ty) {
+    if (ty == 0) { return 0; }
+    if (x_is_v4_ty(ty) != 0) { return 1; }
+    if (ty[0] == '[' && x_sizeof(&t->tb, ty) == 16) { return 1; }
+    return 0;
+}
 u64 x_v4_slot(XLocals* t, ast::Expr* e) {
     if (e == 0) { return 0; }
     match (*e) {
@@ -2872,7 +2927,23 @@ u64 x_v4_slot(XLocals* t, ast::Expr* e) {
             match (*inner) {
                 ast::Expr::Var(vn) => {
                     u64 off = xloc_find(t, vn);
-                    if (off != 0 && x_is_v4_ty(xloc_type(t, vn)) != 0) { return off; }
+                    if (off != 0 && x_is_pair16_ty(t, xloc_type(t, vn)) != 0) { return off; }
+                }
+                ast::Expr::Index(base, idx) => {
+                    match (*base) {
+                        ast::Expr::Var(vn) => {
+                            match (*idx) {
+                                ast::Expr::IntLit(k) => {
+                                    if (k == 0) {
+                                        u64 off = xloc_find(t, vn);
+                                        if (off != 0 && x_is_pair16_ty(t, xloc_type(t, vn)) != 0) { return off; }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        _ => {}
+                    }
                 }
                 _ => {}
             }
@@ -2893,6 +2964,132 @@ void x_res_set(XLocals* t, u64 off, u64 xmm) {
     }
 }
 void x_res_clear(XLocals* t) { t->res_n = 0; }
+
+/* ---- Batch 54: loop-level xmm residency (AES vs) ---- */
+u8 x_vin_resident(byte* nm) {
+    if (lx::streq(nm, "aesenc") != 0) { return 1; }
+    if (lx::streq(nm, "aesenclast") != 0) { return 1; }
+    if (lx::streq(nm, "vxor4") != 0) { return 1; }
+    if (lx::streq(nm, "vstore16") != 0) { return 1; }
+    if (lx::streq(nm, "vload16") != 0) { return 1; }
+    return 0;
+}
+u8 x_arg_slot_named(ast::Expr* arg, byte* name) {
+    if (arg == 0) { return 0; }
+    match (*arg) {
+        ast::Expr::AddrOf(inner) => {
+            match (*inner) {
+                ast::Expr::Var(vn) => { if (lx::streq(vn, name) != 0) { return 1; } }
+                ast::Expr::Index(base, idx) => {
+                    match (*base) {
+                        ast::Expr::Var(vn) => { match (*idx) { ast::Expr::IntLit(k) => { if (k == 0 && lx::streq(vn, name) != 0) { return 1; } } _ => {} } }
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+    return 0;
+}
+u8 x_expr_safe(ast::Expr* e) {
+    if (e == 0) { return 1; }
+    match (*e) {
+        ast::Expr::IntLit(v) => { return 1; }
+        ast::Expr::FloatLit(t) => { return 1; }
+        ast::Expr::StrLit(t) => { return 1; }
+        ast::Expr::Var(nm) => { return 1; }
+        ast::Expr::Neg(a) => { return x_expr_safe(a); }
+        ast::Expr::BitNot(a) => { return x_expr_safe(a); }
+        ast::Expr::LogNot(a) => { return x_expr_safe(a); }
+        ast::Expr::AsCast(a, ty) => { return x_expr_safe(a); }
+        ast::Expr::Deref(a) => { return x_expr_safe(a); }
+        ast::Expr::AddrOf(a) => { return x_expr_safe(a); }
+        ast::Expr::EnumAsInt(a) => { return x_expr_safe(a); }
+        ast::Expr::Binary(l, op, r) => { u8 x = x_expr_safe(l); u8 y = x_expr_safe(r); if (x == 0) { return 0; } return y; }
+        ast::Expr::Member(b, f, d) => { return x_expr_safe(b); }
+        ast::Expr::Index(b, ix) => { u8 x = x_expr_safe(b); u8 y = x_expr_safe(ix); if (x == 0) { return 0; } return y; }
+        ast::Expr::Call(nm, args, n) => {
+            if (x_is_vintrin(nm) == 0) { return 0; }
+            u64 i = 0;
+            while (i < n) { if (x_expr_safe(args[i]) == 0) { return 0; } i = i + 1; }
+            return 1;
+        }
+        _ => {}
+    }
+    return 0;
+}
+u8 x_stmt_safe(ast::Stmt* s) {
+    match (*s) {
+        ast::Stmt::VarDecl(nm, ty, init) => { return x_expr_safe(init); }
+        ast::Stmt::AssignStmt(nm, v) => { return x_expr_safe(v); }
+        ast::Stmt::ReturnStmt(v) => { return 0; }
+        ast::Stmt::ExprStmt(e) => { return x_expr_safe(e); }
+        ast::Stmt::IndexStore(b, ix, v) => { u8 x = x_expr_safe(b); u8 y = x_expr_safe(ix); u8 z = x_expr_safe(v); if (x == 0) { return 0; } if (y == 0) { return 0; } return z; }
+        ast::Stmt::DerefAssign(tg, v) => { u8 x = x_expr_safe(tg); u8 y = x_expr_safe(v); if (x == 0) { return 0; } return y; }
+        ast::Stmt::MemberAssign(b, f, d, v) => { u8 x = x_expr_safe(b); u8 y = x_expr_safe(v); if (x == 0) { return 0; } return y; }
+        ast::Stmt::BlockStmt(bb, nn) => { u64 i = 0; while (i < nn) { if (x_stmt_safe(bb[i]) == 0) { return 0; } i = i + 1; } return 1; }
+        ast::Stmt::IfStmt(cond, tb, ntb, eb, neb) => { if (x_expr_safe(cond) == 0) { return 0; } u64 i=0; while(i<ntb){ if(x_stmt_safe(tb[i])==0){return 0;} i=i+1; } i=0; while(i<neb){ if(x_stmt_safe(eb[i])==0){return 0;} i=i+1; } return 1; }
+        ast::Stmt::WhileStmt(cond, body, nb) => { if (x_expr_safe(cond) == 0) { return 0; } u64 i=0; while(i<nb){ if(x_stmt_safe(body[i])==0){return 0;} i=i+1; } return 1; }
+        ast::Stmt::MatchStmt(e, arms, na) => { return 0; }
+        ast::Stmt::BreakStmt => { return 0; }
+        ast::Stmt::ContinueStmt => { return 0; }
+        ast::Stmt::ForContinue(step) => { return 0; }
+        _ => {}
+    }
+    return 0;
+}
+u8 x_body_safe(ast::Stmt** body, u64 n) {
+    u64 i = 0;
+    while (i < n) { if (x_stmt_safe(body[i]) == 0) { return 0; } i = i + 1; }
+    return 1;
+}
+void x_rscan_expr(ast::Expr* e, byte* name, u64* tot, u64* good) {
+    if (e == 0) { return; }
+    match (*e) {
+        ast::Expr::Var(vn) => { if (lx::streq(vn, name) != 0) { *tot = *tot + 1; } }
+        ast::Expr::Neg(a) => { x_rscan_expr(a, name, tot, good); }
+        ast::Expr::BitNot(a) => { x_rscan_expr(a, name, tot, good); }
+        ast::Expr::LogNot(a) => { x_rscan_expr(a, name, tot, good); }
+        ast::Expr::AsCast(a, ty) => { x_rscan_expr(a, name, tot, good); }
+        ast::Expr::Deref(a) => { x_rscan_expr(a, name, tot, good); }
+        ast::Expr::AddrOf(a) => { x_rscan_expr(a, name, tot, good); }
+        ast::Expr::EnumAsInt(a) => { x_rscan_expr(a, name, tot, good); }
+        ast::Expr::Binary(l, op, r) => { x_rscan_expr(l, name, tot, good); x_rscan_expr(r, name, tot, good); }
+        ast::Expr::Member(b, f, d) => { x_rscan_expr(b, name, tot, good); }
+        ast::Expr::Index(b, ix) => { x_rscan_expr(b, name, tot, good); x_rscan_expr(ix, name, tot, good); }
+        ast::Expr::Call(nm, args, n) => {
+            u8 vin = x_vin_resident(nm);
+            u64 i = 0;
+            while (i < n) {
+                if (vin != 0 && x_arg_slot_named(args[i], name) != 0) { *good = *good + 1; *tot = *tot + 1; }
+                else { x_rscan_expr(args[i], name, tot, good); }
+                i = i + 1;
+            }
+        }
+        _ => {}
+    }
+}
+void x_rscan_stmt(ast::Stmt* s, byte* name, u64* tot, u64* good) {
+    match (*s) {
+        ast::Stmt::VarDecl(nm, ty, init) => { x_rscan_expr(init, name, tot, good); }
+        ast::Stmt::AssignStmt(nm, v) => { x_rscan_expr(v, name, tot, good); }
+        ast::Stmt::ReturnStmt(v) => { x_rscan_expr(v, name, tot, good); }
+        ast::Stmt::ExprStmt(e) => { x_rscan_expr(e, name, tot, good); }
+        ast::Stmt::IndexStore(b, ix, v) => { x_rscan_expr(b, name, tot, good); x_rscan_expr(ix, name, tot, good); x_rscan_expr(v, name, tot, good); }
+        ast::Stmt::DerefAssign(tg, v) => { x_rscan_expr(tg, name, tot, good); x_rscan_expr(v, name, tot, good); }
+        ast::Stmt::MemberAssign(b, f, d, v) => { x_rscan_expr(b, name, tot, good); x_rscan_expr(v, name, tot, good); }
+        ast::Stmt::BlockStmt(bb, nn) => { u64 i = 0; while (i < nn) { x_rscan_stmt(bb[i], name, tot, good); i = i + 1; } }
+        ast::Stmt::IfStmt(cond, tb, ntb, eb, neb) => { x_rscan_expr(cond, name, tot, good); u64 i=0; while(i<ntb){x_rscan_stmt(tb[i],name,tot,good);i=i+1;} i=0; while(i<neb){x_rscan_stmt(eb[i],name,tot,good);i=i+1;} }
+        ast::Stmt::WhileStmt(cond, body, nb) => { x_rscan_expr(cond, name, tot, good); u64 i=0; while(i<nb){x_rscan_stmt(body[i],name,tot,good);i=i+1;} }
+        _ => {}
+    }
+}
+void x_body_uses(ast::Stmt** body, u64 n, byte* name, u64* tot, u64* good) {
+    u64 i = 0;
+    while (i < n) { x_rscan_stmt(body[i], name, tot, good); i = i + 1; }
+}
 
 /* Emit one statement of a function body. VarDecl slots were pre-assigned in
  * pass 1, so here we only resolve the offset and store the value. */
@@ -3200,6 +3397,43 @@ void emit_x86_stmt(ce::Out* o, XLocals* t, ast::Stmt* s, u64 nparams) {
                 }
                 pi = pi + 1;
             }
+            /* Batch 54: loop-level xmm residency (AES vs). Candidates: 16-byte
+             * locals not already resident, all uses are resident-vintrin &slot
+             * args, body safe (no real call/return/match), not read in cond. */
+            u64 saved_res = t->res_n;
+            [u64; 8] roff; [u64; 8] rxmm;
+            u64 nres = 0;
+            if (x_body_safe(body, nbody) != 0) {
+                u64 ci = 0;
+                while (ci < t->count) {
+                    byte* cname = t->names[ci];
+                    byte* cty = t->types[ci];
+                    u8 isparam = 0;
+                    if (ci < t->nparams) { isparam = 1; }
+                    if (isparam == 0 && nres < 8 && x_is_pair16_ty(t, cty) != 0 && x_res_lookup(t, t->offsets[ci]) == 0) {
+                        u64 tot = 0; u64 good = 0;
+                        x_body_uses(body, nbody, cname, &tot, &good);
+                        u64 ct = 0; u64 cg = 0;
+                        x_rscan_expr(cond, cname, &ct, &cg);
+                        if (tot > 0 && tot == good && ct == 0 && 3 + saved_res + nres <= 15) {
+                            roff[nres] = t->offsets[ci];
+                            rxmm[nres] = 3 + saved_res + nres;
+                            nres = nres + 1;
+                        }
+                    }
+                    ci = ci + 1;
+                }
+            }
+            u64 rj = 0;
+            while (rj < nres) {
+                ce::out_str(o, "    movdqu xmm");
+                ce::out_u64(o, rxmm[rj]);
+                ce::out_str(o, ", [rbp - ");
+                ce::out_u64(o, roff[rj]);
+                ce::out_str(o, "]\n");
+                x_res_set(t, roff[rj], rxmm[rj]);
+                rj = rj + 1;
+            }
             ce::out_str(o, ".L");
             ce::out_u64(o, cond_lab);
             ce::out_str(o, ":\n");
@@ -3221,6 +3455,16 @@ void emit_x86_stmt(ce::Out* o, XLocals* t, ast::Stmt* s, u64 nparams) {
             ce::out_str(o, ".L");
             ce::out_u64(o, end_lab);
             ce::out_str(o, ":\n");
+            rj = 0;
+            while (rj < nres) {
+                ce::out_str(o, "    movdqu [rbp - ");
+                ce::out_u64(o, roff[rj]);
+                ce::out_str(o, "], xmm");
+                ce::out_u64(o, rxmm[rj]);
+                ce::out_str(o, "\n");
+                rj = rj + 1;
+            }
+            t->res_n = saved_res;
             pi = 0;
             while (pi < t->prom_n) {
                 u64 pidx = xloc_idx(t, t->prom_names[pi]);
