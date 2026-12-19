@@ -885,3 +885,11 @@ future interactions.
   - **新增内建（提交 a7a2f16）**：`paddd(dst,a,b)`（4×u32 加）、`palignr(dst,a,b,imm)`（SSSE3 字节对齐；C 后端用 64 位移位通用实现避免 imm 立即数约束与 <tmmintrin.h>）、`cpu_has("ssse3")`（native CPUID leaf1 ECX bit9）。加上已有的 `sha256msg1/msg2`。KAT `vec48.vatr`（paddd/palignr 对拍标量），CTest `vec48`。
   - **向量化 SHA-256 调度（提交 97f9c37）**：公式 `TMP=msg1(W0,W1); TMP+=palignr(W3,W2,4); Wnew=msg2(TMP,W3); 旋转 W0←W1←W2←W3←Wnew`，12 组得 W[16..63]。C 探针 + sha_ni.vatr KAT（仍 191）验证。性能：软件 105/40ms（native/C），标量W SHA-NI 69/33ms，向量W SHA-NI 70/29ms → 向量化对 C 有 ~12%、native 持平；仍 ~1.5x（<3x）。瓶颈=指针式 v4 ABI（每个 msg/rnds 内建都 movdqu load+store），非标量残留。
   - **重大 bug 记录：native 后端 `v4 = v4` 赋值只拷贝 <16 字节（C 正确）**。实测 `v4 a; v4 b; b=a;` native 结果错（只对了一部分字节），C 正确。当前 sha_ni 的 schedule_v **规避**了 v4 赋值（改用 [i64;2] 缓冲逐 i64 拷贝）。任何 v4 作值类型赋值/传参在 native 上不可靠。方案 B（AST 级 v4→xmm 分配）落地前**必须先修此 bug**（v4 值内存拷贝需完整 16 字节）。可能影响用户代码中所有 v4 值赋值——属正确性问题，值得单独一批修。
+
+[Project Knowledge Summary]
+- Date: 2026-12-19
+- Context: Batch 49（修 native v4 赋值 bug + XMM slot-tracker 评估）
+- Category: Backend / Intrinsics
+- Instructions:
+  - **native v4 赋值 bug 已修（提交 f4dce4c）**：根因=v4 未被归为 aggregate，`vb=va` 走标量路径只存 8 字节。修法：native AssignStmt 局部路径，目标类型为 v4 时用 movdqu 从源地址拷 16 字节（Var→lea 槽/全局、Deref→指针值、否则 expr 地址）。回归 `v4_assign.vatr`（直接/链式/解引用拷贝），CTest `v4_assign`。此 bug 修好后，方案 B（AST v4→xmm）的阻断项已消除。
+  - **XMM slot-tracker 评估结论（未落地，待拍板）**：推荐**先做方案 A（基本块级）**+ slot id 用**方案 A 的元数据做法**（在 `emit_x86_expr` 的 AddrOf 路径把 "&Var 的槽偏移"作为 slot id 附到指针值上），而非方案 B（AST 逃逸分析，风险高）。flush 点：标签/条件跳转/循环边界/call/return/v4* 逃逸。预期：AES 5ms→3-3.5ms（部分），要接近 C 的 2ms 需方案 B（循环级 loop-carried 驻留）。最大风险=漏 flush 读到内存陈旧值（尤其指针经结构体字段逃逸）；须先建"slot id 抽象 + resident 映射 + 保守 flush"，opt0 自举定点守护。分阶段：①slot id 元数据 ②基本块 resident+flush（A，验证 AES/SHA 无回归）③循环级 loop-carried（B）。
