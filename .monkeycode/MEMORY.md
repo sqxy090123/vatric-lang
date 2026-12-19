@@ -912,3 +912,12 @@ future interactions.
     - **AES 是 v4 但非"干净"**：`tests/bench45/aes_ni.vatr` 的 `v4 vs` 确实循环携带（外层 100k 循环 + 内层 `while(rnd<10)` 9 次 aesenc），但外层有 `vstore16(&st,&vs); acc+=(st[0]&0xFF); vload16(&vs,&st)`——`acc` 读的是 vs 存进 st 的字节 0（**store→read 别名依赖**），vs 驻留 xmm 会跳过写 st 导致 acc 读到陈旧 st[0]；且驻留活范围跨内层循环延伸到 aesenclast+vstore16。需别名感知的 flush。
     - 结论：这不是"循环边界 flush"能解决的——需要 **v4 活跃性分析 + xmm 寄存器按活范围分配 + 基本别名感知**（真正的 v4 寄存器分配），改动大、自举风险高。建议专门一批做：①把驻留抽象扩到 `[i64;2]`（SHA）；②AES 用活范围驻留 + 在 `vstore16(&st,&vs)` 处 flush（保 acc 正确）+ 跨内层/back-edge 保活。两者都须配完整边界测试（call/逃逸/嵌套循环/循环出口）。
     - 附带可做的低风险小赢：AES 内层 `vload16(&vrk,&RKF); aesenc(&vs,&vrk)` 的 vrk 拷贝是冗余的，可直接 `aesenc(&vs,&RKF[rnd*2])`（源级或跨语句窥孔），省每轮 1 load+1 store。
+
+[Project Knowledge Summary]
+- Date: 2026-12-19
+- Context: Batch 52（AES vrk 窥孔实测 + [i64;2] 驻留评估）
+- Category: Backend / Intrinsics
+- Instructions:
+  - **AES vrk 窥孔：正确但 0% 收益（关键发现）**。手工把内层 `vload16(&vrk,&RKF[k]); aesenc(&vs,&vrk)` 改成 `aesenc(&vs,&RKF[k])`（去掉 vrk 中转）：校验和 185 不变，反汇编确认少 2 条 movdqu、少 9 条指令，但 100k 与 1M（39ms==39ms）计时**完全不变**。原因：AES 是**串行 aesenc 依赖链**（每轮 aesenc 依赖上一轮 vs），瓶颈是延迟不是指令数；vrk（轮密钥）拷贝**不在关键路径**上（与 aesenc 延迟重叠），删了没用。真正在关键路径上的是**状态 vs 的每轮 load/store**——C 后端把 vs 留在 xmm 寄存器（每轮省 2 条 mem），这才是 native 5ms vs C 2ms 的差距来源。→ vrk 窥孔不值得落地（<15%，且只增复杂度）。
+  - **[i64;2] 驻留（Task 2）评估**：Batch 50 只加了**框架**（x_v4_slot / x_res_lookup/set/clear），**从未实现真正的驻留逻辑**（vintrin 改用驻留 xmm + flush）。所以只"扩 x_v4_slot 识别 [i64;2]"没有任何效果。SHA 的 S0/S1 确实是干净的驻留目标（compress() 的 grp 循环里只被 sha256rnds2 读写、循环后解包读、循环内无 call/逃逸；MSG 因每轮被标量 `MSG[0]=packd(...)` 写，排除）。但要落地需：①循环前 load 到 xmm、循环内 sha256rnds2 用驻留 xmm、循环后 store 回内存（循环级寄存器分配）；②**驻留感知的 vintrin 发射**（当前 sha256rnds2 用 xmm1(dst)/xmm2(src)/xmm0(k)，若 S0/S1 驻留在 xmm2/xmm3 会与 scratch 冲突，需重排）；③flush（循环出口/call/逃逸/标量解包前）。这是真正的 v4/xmm 寄存器分配，风险高、波及自举。
+  - 结论：本批两项都达不到 ≥15% 安全门槛（vrk 0%；[i64;2] 驻留需未实现的高风险驻留逻辑）。下一批应专门实现"驻留感知 vintrin 发射 + 循环级 load/store 提升 + flush"，先只对 SHA compress grp 循环做（最干净），充分 gate；AES 的 acc/st 别名依赖仍需别名感知，属 ②。
