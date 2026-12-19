@@ -921,3 +921,13 @@ future interactions.
   - **AES vrk 窥孔：正确但 0% 收益（关键发现）**。手工把内层 `vload16(&vrk,&RKF[k]); aesenc(&vs,&vrk)` 改成 `aesenc(&vs,&RKF[k])`（去掉 vrk 中转）：校验和 185 不变，反汇编确认少 2 条 movdqu、少 9 条指令，但 100k 与 1M（39ms==39ms）计时**完全不变**。原因：AES 是**串行 aesenc 依赖链**（每轮 aesenc 依赖上一轮 vs），瓶颈是延迟不是指令数；vrk（轮密钥）拷贝**不在关键路径**上（与 aesenc 延迟重叠），删了没用。真正在关键路径上的是**状态 vs 的每轮 load/store**——C 后端把 vs 留在 xmm 寄存器（每轮省 2 条 mem），这才是 native 5ms vs C 2ms 的差距来源。→ vrk 窥孔不值得落地（<15%，且只增复杂度）。
   - **[i64;2] 驻留（Task 2）评估**：Batch 50 只加了**框架**（x_v4_slot / x_res_lookup/set/clear），**从未实现真正的驻留逻辑**（vintrin 改用驻留 xmm + flush）。所以只"扩 x_v4_slot 识别 [i64;2]"没有任何效果。SHA 的 S0/S1 确实是干净的驻留目标（compress() 的 grp 循环里只被 sha256rnds2 读写、循环后解包读、循环内无 call/逃逸；MSG 因每轮被标量 `MSG[0]=packd(...)` 写，排除）。但要落地需：①循环前 load 到 xmm、循环内 sha256rnds2 用驻留 xmm、循环后 store 回内存（循环级寄存器分配）；②**驻留感知的 vintrin 发射**（当前 sha256rnds2 用 xmm1(dst)/xmm2(src)/xmm0(k)，若 S0/S1 驻留在 xmm2/xmm3 会与 scratch 冲突，需重排）；③flush（循环出口/call/逃逸/标量解包前）。这是真正的 v4/xmm 寄存器分配，风险高、波及自举。
   - 结论：本批两项都达不到 ≥15% 安全门槛（vrk 0%；[i64;2] 驻留需未实现的高风险驻留逻辑）。下一批应专门实现"驻留感知 vintrin 发射 + 循环级 load/store 提升 + flush"，先只对 SHA compress grp 循环做（最干净），充分 gate；AES 的 acc/st 别名依赖仍需别名感知，属 ②。
+
+[Project Knowledge Summary]
+- Date: 2026-12-19
+- Context: Batch 53（循环级 xmm 驻留实现尝试 + 瓶颈定性）
+- Category: Backend / Perf
+- Instructions:
+  - **实现了 SHA grp 循环的 xmm 驻留（方案 C），正确但仅 ~4%，已回退**。做法：WhileStmt 发射前分析候选（16B 局部，循环体内所有使用都是 resident-vintrin 的 &slot 参数、循环体无 call/控制/return、cond 不读它），xmm3+ 分配，循环前 `movdqu xmm_r,[rbp-off]`、循环后写回；sha256rnds2 用**方案 C**（驻留槽的 xmm 直接作指令 dst/src 操作数，无 movdqa 舞步，且跳过驻留参数的地址求值）。结果：SHA bench 校验和 44 正确，`sha256rnds2 xmm4,xmm3`/`xmm3,xmm4` 直接用驻留寄存器，S0/S1 的 load/store 提出循环。但 **72→69ms（仅 4%）**，远低于 25%，按纪律回退。
+  - **瓶颈定性（多批结论汇总）**：指针式 v4 ABI 的**内存操作不是瓶颈**。①AES（Batch52 vrk 0% + 本轮）：瓶颈是**串行 aesenc 延迟链 + 每个内建调用的参数地址求值/lea/push/pop 编排开销**；②SHA（本轮）：压缩耗时被**标量 MSG 计算**主导（`W[4grp]+K[..]` 索引 + packd，约 50 条/组），不是 sha256rnds2 的内存读写。所以"消除 movdqu"的驻留只省下非瓶颈部分 → ~0-4%。
+  - **真正的修法**：把 v4/内建改成**值 ABI**（按寄存器传 `__m128i`，不传指针、不在每次调用重算地址/压栈），并**向量化 MSG 调度**——这才是逼近 C（AES 2ms）的路径。指针式驻留（方案 A/B/C）方向收益上限很低。
+  - 附带：`x_v4_slot` 的 `AddrOf(Var)` 分支必须用 pair16（v4 **或** `[i64;2]`），因为 SHA bench 用 `&S1`（`[i64;2]` 的 AddrOf(Var)）；且 `packd` 在 bench 里被内联（grp 体内无真实 call，故驻留合法）。
