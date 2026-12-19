@@ -150,6 +150,14 @@ u8 lex_tok_is_as(Token t) {
     return 0;
 }
 
+/* Contextual `pure` modifier for function declarations (Batch 62 CTFE). Not in
+ * is_keyword, so `pure` stays usable as an ordinary identifier. */
+u8 lex_tok_is_pure(Token t) {
+    if (t.kind != TokenKind::IDENT && t.kind != TokenKind::KEYWORD) { return 0; }
+    if (streq(t.value, "pure") != 0) { return 1; }
+    return 0;
+}
+
 /* Is `w` a Vatric keyword? */
 i64 is_keyword(byte* w) {
     if (streq(w, "public") != 0) { return 1; }

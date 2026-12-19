@@ -341,6 +341,21 @@ i32 main() {
     /* 2d) Phase A2: inline small leaf functions (e.g. rotr). Runs before the
      * fold so inlined constants such as `32 - 6` are simplified afterwards.
      * opt>=3 additionally enables aggressive inlining (void straight-line, etc). */
+    /* Batch 62: `pure` function CTFE + purity check. Runs BEFORE inlining (so
+     * pure calls are still real Call nodes to fold, not inliner temporaries).
+     * Gated on the program actually having a pure function, so programs without
+     * one (incl. the self-hosting compiler) are byte-for-byte unaffected. */
+    if (opt >= 3 && ast::ctfe_has_pure(prog) != 0) {
+        if (ast::ctfe_program(&a, prog) != 0) {
+            __vatr_print("error: pure function violates purity (non-pure call or global access)");
+            __vatr_print("\n");
+            mem::arena_free(&a);
+            free(src);
+            free(toks.data);
+            return 1;
+        }
+    }
+
     ast::inline_program(&a, prog, opt);
 
     /* 2d.1) opt>=3: hoist small BRANCH-leaf functions (e.g. AES xtime) into the

@@ -245,6 +245,11 @@ add_test(NAME umul
     COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_umul.sh
     $<TARGET_FILE:vatricc>)
 
+# Batch 62: `pure` function CTFE -- pure+const calls folded at compile time.
+add_test(NAME ctfe
+    COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_ctfe.sh
+    $<TARGET_FILE:vatricc>)
+
 # Batch 38: opt3 regression for the cemit inline/enum-match type-loss bug
 # (payload-less enum binding used as an inlined match scrutinee must lower to a
 # value switch, not a bogus `.tag`).

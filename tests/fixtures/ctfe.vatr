@@ -1,0 +1,12 @@
+/* ctfe.vatr -- Batch 62: `pure` function compile-time evaluation.
+ * fact(5)=120 and dbl(add(3,4))=dbl(7)=14 must be folded to constants at
+ * compile time (opt3), giving s = 134 -> main returns 134 & 0xFF = 134.
+ * The native and C backends must both return 134 (CTFE is backend-independent
+ * because it runs on the shared AST). */
+pure i64 add(i64 a, i64 b) { return a + b; }
+pure i64 dbl(i64 x) { return x * 2; }
+pure i64 fact(i64 n) { i64 r = 1; i64 i = 2; while (i <= n) { r = r * i; i = i + 1; } return r; }
+i64 main() {
+    i64 s = add(fact(5), dbl(add(3, 4)));
+    return s & 0xFF;
+}

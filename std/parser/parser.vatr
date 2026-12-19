@@ -43,15 +43,17 @@ struct Parser {
     u64 used_sizeof; /* 1 once a `sizeof(...)` is parsed (Batch 40 phase B) */
     i64 pending_gt;  /* Batch 41: a SHR (`>>`) inside generic args supplies one
                       * '>' for the current close and leaves one owed upward. */
+    u64 pending_pure; /* Batch 62: next function decl is `pure` */
 }
 
 Parser* parser_new(mem::Arena* a, lx::VecToken* toks) {
     /* Parser carries `depth` plus the const table: 13 words = 104 bytes. */
-    Parser* p = mem::arena_alloc(a, 120);
+    Parser* p = mem::arena_alloc(a, 128);
     p->toks = toks;
     p->pos = 0;
     p->a = a;
     p->failed = 0;
+    p->pending_pure = 0;
     p->had_error = 0;
     p->depth = 0;
     u64 ccap0 = 256;
@@ -1277,7 +1279,7 @@ u64 field_cap() { return 128; }   /* max fields per struct / variants per enum (
 u64 param_sz() { return 16; }   /* ast::Param = byte* + byte* */
 u64 body_cap() { return 1024; }   /* max statements per function body (must fit low8/low8_i's ~256 if-branches) */
 u64 ptr_sz() { return 8; }      /* one ast::Stmt* slot */
-u64 funcdecl_sz() { return 72; }/* ast::FuncDecl = 9 words (Batch 39: +gparams,ngparams,no_inline) */
+u64 funcdecl_sz() { return 80; }/* ast::FuncDecl = 10 words (Batch 62: +is_pure) */
 u64 program_sz() { return 104; } /* ast::Program = 13 words (Batch 40 B: +used_sizeof) */
 u64 gparam_cap() { return 16; } /* max generic type parameters per function */
 
@@ -1385,6 +1387,8 @@ ast::FuncDecl* parse_func_tail(Parser* p, byte* name, byte* ret, byte** gp, u64 
     fd->gparams = gp;
     fd->ngparams = ngp;
     fd->no_inline = 0;
+    fd->is_pure = p->pending_pure;
+    p->pending_pure = 0;
     return fd;
 }
 
@@ -1828,6 +1832,7 @@ ast::Program* parse_program(Parser* p) {
          * `had_error` is deliberately NOT cleared -- it is sticky, so any
          * recovered error still fails the whole compile (main.vatr checks it). */
         p->failed = 0;
+        if (lx::lex_tok_is_pure(p_peek(p)) != 0) { p->pending_pure = 1; p_advance(p); continue; }
         if (p_kw(p, "const") != 0) {
             if (parse_const(p) != 0) { continue; }
         }
@@ -2803,6 +2808,7 @@ byte* mono_instance(mem::Arena* a, ast::Program* p, MonoInst* mi, ast::FuncDecl*
     fd->gparams = 0;
     fd->ngparams = 0;
     fd->no_inline = 1;
+    fd->is_pure = tmpl->is_pure;
     p->funcs[p->nfuncs] = fd;
     p->nfuncs = p->nfuncs + 1;
     return mn;

@@ -110,6 +110,7 @@ struct FuncDecl {
     byte** gparams;
     u64 ngparams;
     u64 no_inline;
+    u64 is_pure;     /* Batch 62: declared `pure` -> eligible for CTFE */
 }
 
 /* A parsed compilation unit: a list of function declarations and struct
@@ -752,6 +753,282 @@ Expr* fold_binary(mem::Arena* a, Expr* l, BinOp op, Expr* r) {
             }
         }
         _ => { }
+    }
+    return 0;
+}
+
+/* ===== Batch 62: CTFE pass for `pure` functions (self-contained; threads prog,
+ * no module globals so the LLVM bootstrap seed can still parse this file). ===== */
+u64 ctfe_cap() { return 512; }
+u64 ctfe_iter_cap() { return 5000000; }
+u8 ctfe_islit(Expr* e, i64* out) { match (*e) { Expr::IntLit(v) => { *out = v; return 1; } _ => { } } return 0; }
+FuncDecl* ctfe_pure(Program* p, byte* name) {
+    u64 i = 0;
+    while (i < p->nfuncs) { FuncDecl* fd = p->funcs[i]; if (ast_streq(fd->name, name) != 0) { if (fd->is_pure != 0) { return fd; } } i = i + 1; }
+    return 0;
+}
+i64 ctfe_get(byte** nm, i64* va, u64 n, byte* name, u8* ok) {
+    u64 i = 0;
+    while (i < n) { if (ast_streq(nm[i], name) != 0) { return va[i]; } i = i + 1; }
+    *ok = 0; return 0;
+}
+void ctfe_put(byte** nm, i64* va, u64* n, byte* name, i64 v) {
+    u64 i = 0;
+    while (i < *n) { if (ast_streq(nm[i], name) != 0) { va[i] = v; return; } i = i + 1; }
+    if (*n < ctfe_cap()) { nm[*n] = name; va[*n] = v; *n = *n + 1; }
+}
+i64 ctfe_eval(mem::Arena* a, byte** nm, i64* va, u64 n, Expr* e, u8* ok) {
+    match (*e) {
+        Expr::IntLit(v) => { return v; }
+        Expr::Var(name) => { return ctfe_get(nm, va, n, name, ok); }
+        Expr::Neg(x) => { i64 v = ctfe_eval(a, nm, va, n, x, ok); if (*ok == 0) { return 0; } return 0 - v; }
+        Expr::BitNot(x) => { i64 v = ctfe_eval(a, nm, va, n, x, ok); if (*ok == 0) { return 0; } return ~v; }
+        Expr::LogNot(x) => { i64 v = ctfe_eval(a, nm, va, n, x, ok); if (*ok == 0) { return 0; } if (v == 0) { return 1; } return 0; }
+        Expr::Binary(l, op, r) => {
+            i64 lv = ctfe_eval(a, nm, va, n, l, ok); if (*ok == 0) { return 0; }
+            i64 rv = ctfe_eval(a, nm, va, n, r, ok); if (*ok == 0) { return 0; }
+            Expr* f = fold_consts(a, lv, op, rv);
+            if (f == 0) { *ok = 0; return 0; }
+            i64 out = 0; match (*f) { Expr::IntLit(v) => { out = v; } _ => { *ok = 0; } }
+            return out;
+        }
+        _ => { *ok = 0; return 0; }
+    }
+}
+void ctfe_run(mem::Arena* a, byte** nm, i64* va, u64* n, Stmt** body, u64 nb, i64* ret, u8* hasret, u8* ok) {
+    u64 i = 0;
+    while (i < nb) {
+        match (*body[i]) {
+            Stmt::VarDecl(name, ty, init) => { i64 v = ctfe_eval(a, nm, va, *n, init, ok); if (*ok == 0) { return; } ctfe_put(nm, va, n, name, v); }
+            Stmt::AssignStmt(name, v) => { i64 x = ctfe_eval(a, nm, va, *n, v, ok); if (*ok == 0) { return; } ctfe_put(nm, va, n, name, x); }
+            Stmt::ReturnStmt(v) => { *ret = ctfe_eval(a, nm, va, *n, v, ok); *hasret = 1; return; }
+            Stmt::ExprStmt(e2) => { ctfe_eval(a, nm, va, *n, e2, ok); if (*ok == 0) { return; } }
+            Stmt::IfStmt(c, tb, nt, eb, ne) => {
+                i64 cv = ctfe_eval(a, nm, va, *n, c, ok); if (*ok == 0) { return; }
+                if (cv != 0) { ctfe_run(a, nm, va, n, tb, nt, ret, hasret, ok); }
+                else { ctfe_run(a, nm, va, n, eb, ne, ret, hasret, ok); }
+                if (*hasret != 0) { return; } if (*ok == 0) { return; }
+            }
+            Stmt::BlockStmt(b2, n2) => { ctfe_run(a, nm, va, n, b2, n2, ret, hasret, ok); if (*hasret != 0) { return; } if (*ok == 0) { return; } }
+            Stmt::WhileStmt(c, b2, n2) => {
+                u64 it = 0;
+                while (true) {
+                    i64 cv = ctfe_eval(a, nm, va, *n, c, ok); if (*ok == 0) { return; }
+                    if (cv == 0) { break; }
+                    ctfe_run(a, nm, va, n, b2, n2, ret, hasret, ok);
+                    if (*hasret != 0) { return; } if (*ok == 0) { return; }
+                    it = it + 1;
+                    if (it > ctfe_iter_cap()) { *ok = 0; return; }
+                }
+            }
+            _ => { *ok = 0; return; }
+        }
+        i = i + 1;
+    }
+}
+i64 ctfe_fold_call(mem::Arena* a, FuncDecl* fd, Expr** args, u64 na, u8* ok) {
+    if (na != fd->nparams) { *ok = 0; return 0; }
+    byte** nm = mem::arena_alloc(a, ctfe_cap() * 8);
+    i64* va = mem::arena_alloc(a, ctfe_cap() * 8);
+    u64 n = 0;
+    u64 i = 0;
+    while (i < fd->nparams) {
+        i64 av = 0;
+        if (ctfe_islit(args[i], &av) == 0) { *ok = 0; return 0; }
+        nm[n] = fd->params[i].name; va[n] = av; n = n + 1; i = i + 1;
+    }
+    i64 ret = 0; u8 hasret = 0;
+    ctfe_run(a, nm, va, &n, fd->body, fd->nbody, &ret, &hasret, ok);
+    if (*ok == 0) { return 0; }
+    if (hasret == 0) { *ok = 0; return 0; }
+    return ret;
+}
+Expr* ctfe_expr(mem::Arena* a, Program* p, Expr* e) {
+    if (e == 0) { return 0; }
+    match (*e) {
+        Expr::Var(name) => {
+            if (ast_streq(name, "true") != 0) { return new_int_lit(a, 1); }
+            if (ast_streq(name, "false") != 0) { return new_int_lit(a, 0); }
+            return e;
+        }
+        Expr::Binary(l, op, r) => {
+            Expr* nl = ctfe_expr(a, p, l);
+            Expr* nr = ctfe_expr(a, p, r);
+            Expr* folded = fold_binary(a, nl, op, nr);
+            if (folded != 0) { return folded; }
+            return new_binary(a, nl, op, nr);
+        }
+        Expr::Neg(x) => { return new_neg(a, ctfe_expr(a, p, x)); }
+        Expr::BitNot(x) => { return new_bitnot(a, ctfe_expr(a, p, x)); }
+        Expr::LogNot(x) => { return new_lognot(a, ctfe_expr(a, p, x)); }
+        Expr::Call(name, args, n) => {
+            u64 i = 0;
+            while (i < n) { args[i] = ctfe_expr(a, p, args[i]); i = i + 1; }
+            FuncDecl* fd = ctfe_pure(p, name);
+            if (fd != 0) {
+                u8 ok = 1; i64 v = ctfe_fold_call(a, fd, args, n, &ok);
+                if (ok != 0) { return new_int_lit(a, v); }
+            }
+            return new_call(a, name, args, n);
+        }
+        Expr::AddrOf(x) => { return new_addr_of(a, ctfe_expr(a, p, x)); }
+        Expr::Deref(x) => { return new_deref(a, ctfe_expr(a, p, x)); }
+        Expr::Member(b, f, d) => { return new_member(a, ctfe_expr(a, p, b), f, d); }
+        Expr::Index(b, ix) => { return new_index(a, ctfe_expr(a, p, b), ctfe_expr(a, p, ix)); }
+        Expr::EnumConstruct(en, vn, args, n) => {
+            u64 i = 0; while (i < n) { args[i] = ctfe_expr(a, p, args[i]); i = i + 1; }
+            return new_enum_construct(a, en, vn, args, n);
+        }
+        Expr::EnumAsInt(x) => { return new_enum_as_int(a, ctfe_expr(a, p, x)); }
+        Expr::AsCast(x, ty) => { return new_as_cast(a, ctfe_expr(a, p, x), ty); }
+        Expr::ArrayLit(elems, n) => {
+            u64 i = 0; while (i < n) { elems[i] = ctfe_expr(a, p, elems[i]); i = i + 1; }
+            return new_array_lit(a, elems, n);
+        }
+        _ => { return e; }
+    }
+}
+Stmt** ctfe_block(mem::Arena* a, Program* p, Stmt** body, u64 n, u64* outn) {
+    u64 keep = 0;
+    while (keep < n) { if (is_terminator(body[keep]) != 0) { keep = keep + 1; break; } keep = keep + 1; }
+    u64 alloc_n = keep; if (alloc_n == 0) { alloc_n = 1; }
+    Stmt** nb = new_stmt_array(a, alloc_n);
+    u64 i = 0;
+    while (i < keep) { nb[i] = ctfe_stmt(a, p, body[i]); i = i + 1; }
+    *outn = keep;
+    return nb;
+}
+Stmt* ctfe_stmt(mem::Arena* a, Program* p, Stmt* s) {
+    if (s == 0) { return 0; }
+    match (*s) {
+        Stmt::VarDecl(name, ty, init) => { return new_var_decl(a, name, ty, ctfe_expr(a, p, init)); }
+        Stmt::AssignStmt(name, value) => { return new_assign(a, name, ctfe_expr(a, p, value)); }
+        Stmt::ReturnStmt(value) => { return new_return(a, ctfe_expr(a, p, value)); }
+        Stmt::ExprStmt(expr) => { return new_expr_stmt(a, ctfe_expr(a, p, expr)); }
+        Stmt::IfStmt(cond, tb, ntb, eb, neb) => {
+            u64 nt2 = 0; Stmt** ntb2 = ctfe_block(a, p, tb, ntb, &nt2);
+            u64 ne2 = 0; Stmt** neb2 = ctfe_block(a, p, eb, neb, &ne2);
+            return new_if(a, ctfe_expr(a, p, cond), ntb2, nt2, neb2, ne2);
+        }
+        Stmt::WhileStmt(cond, body, nbody) => {
+            u64 nb2 = 0; Stmt** body2 = ctfe_block(a, p, body, nbody, &nb2);
+            return new_while(a, ctfe_expr(a, p, cond), body2, nb2);
+        }
+        Stmt::ForContinue(step) => { return new_for_continue(a, ctfe_stmt(a, p, step)); }
+        Stmt::DerefAssign(target, value) => { return new_deref_assign(a, ctfe_expr(a, p, target), ctfe_expr(a, p, value)); }
+        Stmt::MemberAssign(base, field, is_dot, value) => { return new_member_assign(a, ctfe_expr(a, p, base), field, is_dot, ctfe_expr(a, p, value)); }
+        Stmt::IndexStore(base, idx, value) => { return new_index_store(a, ctfe_expr(a, p, base), ctfe_expr(a, p, idx), ctfe_expr(a, p, value)); }
+        Stmt::MatchStmt(expr, arms, nargs) => {
+            MatchArm** na = new_match_arm_array(a, nargs);
+            u64 i = 0;
+            while (i < nargs) {
+                MatchArm* arm = arms[i];
+                u64 nb2 = 0; Stmt** ab = ctfe_block(a, p, arm->body, arm->nbody, &nb2);
+                na[i] = new_match_arm(a, arm->variant_name, arm->bindings, arm->nbindings, ab, nb2);
+                i = i + 1;
+            }
+            return new_match(a, ctfe_expr(a, p, expr), na, nargs);
+        }
+        Stmt::BlockStmt(body, n) => {
+            u64 nn = 0; Stmt** nb = ctfe_block(a, p, body, n, &nn);
+            return new_block(a, nb, nn);
+        }
+        _ => { return s; }
+    }
+}
+/* Batch 62 purity check: a `pure` function may only use its params/locals, call
+ * other pure functions, and do arithmetic. Referencing a global or calling a
+ * non-pure user function is a compile-time error. */
+void ctfe_addlocal(byte** L, u64* nl, byte* nm) {
+    u64 i = 0; while (i < *nl) { if (ast_streq(L[i], nm) != 0) { return; } i = i + 1; }
+    if (*nl < ctfe_cap()) { L[*nl] = nm; *nl = *nl + 1; }
+}
+u8 ctfe_is_local(byte** L, u64 nl, byte* nm) {
+    u64 i = 0; while (i < nl) { if (ast_streq(L[i], nm) != 0) { return 1; } i = i + 1; } return 0;
+}
+u8 ctfe_is_global(Program* p, byte* nm) {
+    u64 i = 0; while (i < p->nglobals) { if (ast_streq(p->globals[i]->name, nm) != 0) { return 1; } i = i + 1; } return 0;
+}
+u8 ctfe_is_nonpure_fn(Program* p, byte* nm) {
+    u64 i = 0;
+    while (i < p->nfuncs) { FuncDecl* fd = p->funcs[i]; if (ast_streq(fd->name, nm) != 0) { if (fd->is_pure == 0) { return 1; } return 0; } i = i + 1; }
+    return 0;
+}
+void ctfe_coll_stmt(Program* p, byte** L, u64* nl, Stmt* s) {
+    match (*s) {
+        Stmt::VarDecl(nm, ty, init) => { ctfe_addlocal(L, nl, nm); }
+        Stmt::IfStmt(c, tb, nt, eb, ne) => { ctfe_coll_stmts(p, L, nl, tb, nt); ctfe_coll_stmts(p, L, nl, eb, ne); }
+        Stmt::WhileStmt(c, b2, n2) => { ctfe_coll_stmts(p, L, nl, b2, n2); }
+        Stmt::BlockStmt(b2, n2) => { ctfe_coll_stmts(p, L, nl, b2, n2); }
+        Stmt::ForContinue(st) => { ctfe_coll_stmt(p, L, nl, st); }
+        Stmt::MatchStmt(e, arms, na) => { u64 i=0; while(i<na){ MatchArm* ar=arms[i]; ctfe_coll_stmts(p,L,nl,ar->body,ar->nbody); i=i+1; } }
+        _ => { }
+    }
+}
+void ctfe_coll_stmts(Program* p, byte** L, u64* nl, Stmt** b, u64 nb) { u64 i=0; while(i<nb){ ctfe_coll_stmt(p,L,nl,b[i]); i=i+1; } }
+u8 ctfe_chk_stmts(Program* p, byte** L, u64 nl, Stmt** b, u64 nb) { u64 i=0; while(i<nb){ if(ctfe_chk_stmt(p,L,nl,b[i])==0){return 0;} i=i+1; } return 1; }
+u8 ctfe_chk_stmt(Program* p, byte** L, u64 nl, Stmt* s) {
+    match (*s) {
+        Stmt::VarDecl(nm, ty, init) => { return ctfe_chk_expr(p, L, nl, init); }
+        Stmt::AssignStmt(nm, v) => { return ctfe_chk_expr(p, L, nl, v); }
+        Stmt::ReturnStmt(v) => { return ctfe_chk_expr(p, L, nl, v); }
+        Stmt::ExprStmt(e2) => { return ctfe_chk_expr(p, L, nl, e2); }
+        Stmt::IndexStore(base, idx, v) => { if(ctfe_chk_expr(p,L,nl,base)==0){return 0;} if(ctfe_chk_expr(p,L,nl,idx)==0){return 0;} return ctfe_chk_expr(p,L,nl,v); }
+        Stmt::MemberAssign(base, f, d, v) => { if(ctfe_chk_expr(p,L,nl,base)==0){return 0;} return ctfe_chk_expr(p,L,nl,v); }
+        Stmt::DerefAssign(t, v) => { if(ctfe_chk_expr(p,L,nl,t)==0){return 0;} return ctfe_chk_expr(p,L,nl,v); }
+        Stmt::IfStmt(c, tb, nt, eb, ne) => { if(ctfe_chk_expr(p,L,nl,c)==0){return 0;} if(ctfe_chk_stmts(p,L,nl,tb,nt)==0){return 0;} return ctfe_chk_stmts(p,L,nl,eb,ne); }
+        Stmt::WhileStmt(c, b2, n2) => { if(ctfe_chk_expr(p,L,nl,c)==0){return 0;} return ctfe_chk_stmts(p,L,nl,b2,n2); }
+        Stmt::ForContinue(st) => { return ctfe_chk_stmt(p, L, nl, st); }
+        Stmt::BlockStmt(b2, n2) => { return ctfe_chk_stmts(p, L, nl, b2, n2); }
+        Stmt::MatchStmt(e, arms, na) => { if(ctfe_chk_expr(p,L,nl,e)==0){return 0;} u64 i=0; while(i<na){ MatchArm* ar=arms[i]; if(ctfe_chk_stmts(p,L,nl,ar->body,ar->nbody)==0){return 0;} i=i+1; } return 1; }
+        _ => { return 1; }
+    }
+}
+u8 ctfe_chk_expr(Program* p, byte** L, u64 nl, Expr* e) {
+    match (*e) {
+        Expr::IntLit(v) => { return 1; }
+        Expr::Var(nm) => { if (ctfe_is_local(L, nl, nm) != 0) { return 1; } if (ctfe_is_global(p, nm) != 0) { return 0; } return 1; }
+        Expr::Call(nm, args, n) => { if (ctfe_is_nonpure_fn(p, nm) != 0) { return 0; } u64 i=0; while(i<n){ if(ctfe_chk_expr(p,L,nl,args[i])==0){return 0;} i=i+1; } return 1; }
+        Expr::Binary(l, op, r) => { if(ctfe_chk_expr(p,L,nl,l)==0){return 0;} return ctfe_chk_expr(p,L,nl,r); }
+        Expr::Neg(x) => { return ctfe_chk_expr(p,L,nl,x); }
+        Expr::BitNot(x) => { return ctfe_chk_expr(p,L,nl,x); }
+        Expr::LogNot(x) => { return ctfe_chk_expr(p,L,nl,x); }
+        Expr::Index(b, ix) => { if(ctfe_chk_expr(p,L,nl,b)==0){return 0;} return ctfe_chk_expr(p,L,nl,ix); }
+        Expr::Member(b, f, d) => { return ctfe_chk_expr(p,L,nl,b); }
+        Expr::Deref(x) => { return ctfe_chk_expr(p,L,nl,x); }
+        Expr::AddrOf(x) => { return 0; }
+        Expr::AsCast(x, ty) => { return ctfe_chk_expr(p,L,nl,x); }
+        Expr::EnumAsInt(x) => { return ctfe_chk_expr(p,L,nl,x); }
+        _ => { return 1; }
+    }
+}
+u8 ctfe_pure_ok(mem::Arena* a, Program* p, FuncDecl* fd) {
+    byte** L = mem::arena_alloc(a, ctfe_cap() * 8);
+    u64 nl = 0;
+    u64 i = 0; while (i < fd->nparams) { ctfe_addlocal(L, &nl, fd->params[i].name); i = i + 1; }
+    ctfe_coll_stmts(p, L, &nl, fd->body, fd->nbody);
+    return ctfe_chk_stmts(p, L, nl, fd->body, fd->nbody);
+}
+
+u8 ctfe_has_pure(Program* p) {
+    u64 i = 0;
+    while (i < p->nfuncs) { if (p->funcs[i]->is_pure != 0) { return 1; } i = i + 1; }
+    return 0;
+}
+u64 ctfe_program(mem::Arena* a, Program* p) {
+    u64 i = 0;
+    while (i < p->nfuncs) {
+        FuncDecl* fd = p->funcs[i];
+        if (fd->is_pure != 0) { if (ctfe_pure_ok(a, p, fd) == 0) { return i + 1; } }
+        i = i + 1;
+    }
+    i = 0;
+    while (i < p->nfuncs) {
+        FuncDecl* fd = p->funcs[i];
+        u64 nn = 0;
+        Stmt** nb = ctfe_block(a, p, fd->body, fd->nbody, &nn);
+        fd->body = nb; fd->nbody = nn;
+        i = i + 1;
     }
     return 0;
 }
