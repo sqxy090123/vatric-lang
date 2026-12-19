@@ -901,3 +901,14 @@ future interactions.
 - Instructions:
   - **阶段 1 已落地（提交 961e43e，no-op）**：XLocals 加 `res_off/res_xmm/res_n/res_cap` 驻留表；`x_v4_slot(t,e)`（e 为 AddrOf(Var) 且 Var 是 v4 局部→返回 rbp 槽偏移作 slot id）；`x_res_lookup/set/clear`（lookup 返回 xmm+1，0=不在表）。框架未启用→生成 .s 与改前**逐字节一致**（aes_ni/sha_ni/bench45 已验证），自举 INTACT，CTest 34/34。注意：Vatric 严格类型——`(i64)` 前缀强转不支持、`malloc(16*8)` 的 `16*8` 是 i32 需用返回 u64 的函数、`u8`↔`i64` 返回/赋值需一致宽度（故 res_xmm 用 u64*，lookup 用 u64 0=缺省而非 -1）。
   - **阶段 2 瓶颈（按异常协议停报告，未强行实现）**：**基本块级（方案 A，循环边界 flush）对 AES/SHA 基准收益≈0**。证据：AES 基准 `vs` 是**循环携带**——每轮外层循环末尾 `vload16(&vs,&st)` 重载、轮内 10 次 aesenc 又在**内层 while 循环**里；在循环 back-edge flush 会导致每轮/每内迭代都 store+reload，等于现状。即 movdqu 往返是**跨迭代**的，需**方案 B（循环级 loop-carried 驻留：识别"循环体无 call、除驻留内建外不写该槽"的干净循环并跨 back-edge 保活）**。方案 B 超出本批纪律（不碰循环级），且风险高。结论：方案 A 无法达到 ≥30%，建议另开一批做方案 B（干净的、无 call/无别名循环的跨迭代 xmm 驻留），并配边界测试（标签/call/逃逸/循环）。
+
+[Project Knowledge Summary]
+- Date: 2026-12-19
+- Context: Batch 51（方案 B 循环级驻留，阶段 1 前置分析）
+- Category: Backend / Intrinsics
+- Instructions:
+  - **阶段 1 结论：AES/SHA 热点循环均不满足"干净循环 + v4 槽驻留"条件**（按异常协议停报告，未强行实现）：
+    - **SHA 不匹配 v4-slot 框架**：`tests/bench46/sha_ni.vatr` 的 `compress()` 里循环携带状态 `S0/S1/MSG` 是 `[i64;2]` 数组（第42行），经 `&S0[0]` 传给内建；`schedule_v()` 的 `m0..m3` 虽是 v4 但每轮从 `b0..b3`(`[i64;2]`) vload16 重建、结果 vstore16 回 `wb`，真正循环携带的是 `b0..b3`(`[i64;2]`)。而 `x_v4_slot` 只匹配 `AddrOf(Var)` 且 Var 类型为 "v4"——SHA 的携带数据是 `[i64;2]`，**框架根本不匹配**。SHA 要受益需把驻留抽象扩展到 `[i64;2]` 数组（`AddrOf(Index(Var,0))`）槽。
+    - **AES 是 v4 但非"干净"**：`tests/bench45/aes_ni.vatr` 的 `v4 vs` 确实循环携带（外层 100k 循环 + 内层 `while(rnd<10)` 9 次 aesenc），但外层有 `vstore16(&st,&vs); acc+=(st[0]&0xFF); vload16(&vs,&st)`——`acc` 读的是 vs 存进 st 的字节 0（**store→read 别名依赖**），vs 驻留 xmm 会跳过写 st 导致 acc 读到陈旧 st[0]；且驻留活范围跨内层循环延伸到 aesenclast+vstore16。需别名感知的 flush。
+    - 结论：这不是"循环边界 flush"能解决的——需要 **v4 活跃性分析 + xmm 寄存器按活范围分配 + 基本别名感知**（真正的 v4 寄存器分配），改动大、自举风险高。建议专门一批做：①把驻留抽象扩到 `[i64;2]`（SHA）；②AES 用活范围驻留 + 在 `vstore16(&st,&vs)` 处 flush（保 acc 正确）+ 跨内层/back-edge 保活。两者都须配完整边界测试（call/逃逸/嵌套循环/循环出口）。
+    - 附带可做的低风险小赢：AES 内层 `vload16(&vrk,&RKF); aesenc(&vs,&vrk)` 的 vrk 拷贝是冗余的，可直接 `aesenc(&vs,&RKF[rnd*2])`（源级或跨语句窥孔），省每轮 1 load+1 store。
