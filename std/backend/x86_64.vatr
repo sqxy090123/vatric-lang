@@ -2224,8 +2224,10 @@ void emit_x86_expr(ce::Out* o, XLocals* t, ast::Expr* e, u64 nparams) {
                 if (nargs >= 1) {
                     match (*args[0]) {
                         ast::Expr::StrLit(s) => {
-                            /* SHA-NI is CPUID.(7,0).EBX bit29; AES-NI is (1,0).ECX bit25. */
+                            /* SHA-NI is CPUID.(7,0).EBX bit29; AES-NI is (1,0).ECX bit25;
+                             * SSSE3 is (1,0).ECX bit9. */
                             if (lx::streq(s, "sha") != 0 || lx::streq(s, "sha_ni") != 0) { leaf = 7; bit = 29; reg = "ebx"; }
+                            else if (lx::streq(s, "ssse3") != 0) { leaf = 1; bit = 9; reg = "ecx"; }
                             else { leaf = 1; bit = 25; reg = "ecx"; }
                         }
                         _ => {}
@@ -2569,6 +2571,10 @@ u8 x_is_vintrin(byte* name) {
     if (lx::streq(name, "sha256rnds2") != 0) { return 1; }
     if (lx::streq(name, "sha256msg1") != 0) { return 1; }
     if (lx::streq(name, "sha256msg2") != 0) { return 1; }
+    /* Batch 48: SHA-NI schedule vector helpers. paddd = 4x u32 add; palignr =
+     * byte-align (SSSE3). */
+    if (lx::streq(name, "paddd") != 0) { return 1; }
+    if (lx::streq(name, "palignr") != 0) { return 1; }
     return 0;
 }
 void x_vin_push(ce::Out* o, XLocals* t, ast::Expr* e, u64 nparams) {
@@ -2667,6 +2673,32 @@ void emit_x86_vintrin(ce::Out* o, XLocals* t, byte* name, ast::Expr** args, u64 
         if (lx::streq(name, "sha256msg1") != 0) { ce::out_str(o, "sha256msg1"); }
         else { ce::out_str(o, "sha256msg2"); }
         ce::out_str(o, " xmm0, xmm1\n    movdqu [rdi], xmm0\n    xor eax, eax\n");
+        return;
+    }
+    /* Batch 48: paddd(dst,a,b): dst = a + b (4x u32 packed add). */
+    if (lx::streq(name, "paddd") != 0) {
+        x_vin_push(o, t, args[0], nparams);
+        x_vin_push(o, t, args[1], nparams);
+        x_vin_push(o, t, args[2], nparams);
+        x_vin_pop(o, t, "rdx");
+        x_vin_pop(o, t, "rsi");
+        x_vin_pop(o, t, "rdi");
+        ce::out_str(o, "    movdqu xmm0, [rsi]\n    movdqu xmm1, [rdx]\n    paddd xmm0, xmm1\n    movdqu [rdi], xmm0\n    xor eax, eax\n");
+        return;
+    }
+    /* Batch 48: palignr(dst,a,b,imm): dst = alignr(a,b,imm) (SSSE3). Concatenate
+     * a(high):b(low), shift right imm*8 bytes, keep low 128 bits. */
+    if (lx::streq(name, "palignr") != 0) {
+        i64 imm = x_intlit_val(args[3]);
+        x_vin_push(o, t, args[0], nparams);
+        x_vin_push(o, t, args[1], nparams);
+        x_vin_push(o, t, args[2], nparams);
+        x_vin_pop(o, t, "rdx");
+        x_vin_pop(o, t, "rsi");
+        x_vin_pop(o, t, "rdi");
+        ce::out_str(o, "    movdqu xmm0, [rsi]\n    movdqu xmm1, [rdx]\n    palignr xmm0, xmm1, ");
+        ce::out_i64(o, imm & 255);
+        ce::out_str(o, "\n    movdqu [rdi], xmm0\n    xor eax, eax\n");
         return;
     }
     /* vload16 / vstore16: 16-byte copy dst <- src. */

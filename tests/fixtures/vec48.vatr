@@ -1,0 +1,42 @@
+/* vec48.vatr -- Batch 48 task 1: paddd / palignr / sha256msg1 / sha256msg2.
+ * Verifies paddd (4x u32 add) and palignr (byte-align) against a scalar
+ * reference, exercises sha256msg1/msg2, and returns 0 on success (native == C
+ * is checked by the test script). */
+
+[i64; 2] A; [i64; 2] B; [i64; 2] O; [i64; 2] P; [i64; 2] M; [i64; 2] N;
+[i64; 2] RA; [i64; 2] RP;   /* scalar references */
+
+i64 d0(i64 v) { return v & 0xFFFFFFFF; }
+i64 d1(i64 v) { return (v >> 32) & 0xFFFFFFFF; }
+
+i64 main() {
+    /* A dwords [1,2,3,4], B dwords [6,5,8,7] (little-endian lanes) */
+    A[0] = 0x0000000200000001; A[1] = 0x0000000400000003;
+    B[0] = 0x0000000500000006; B[1] = 0x0000000700000008;
+    v4 va; v4 vb; v4 vo; v4 vp; v4 vm; v4 vn;
+    vload16(&va, &A[0]); vload16(&vb, &B[0]);
+    paddd(&vo, &va, &vb);
+    palignr(&vp, &va, &vb, 4);
+    sha256msg1(&vm, &va, &vb);
+    sha256msg2(&vn, &va, &vb);
+    vstore16(&O[0], &vo); vstore16(&P[0], &vp); vstore16(&M[0], &vm); vstore16(&N[0], &vn);
+
+    /* scalar reference for paddd: per-u32 add */
+    RA[0] = ((d1(A[0]) + d1(B[0])) & 0xFFFFFFFF) << 32 | ((d0(A[0]) + d0(B[0])) & 0xFFFFFFFF);
+    RA[1] = ((d1(A[1]) + d1(B[1])) & 0xFFFFFFFF) << 32 | ((d0(A[1]) + d0(B[1])) & 0xFFFFFFFF);
+    if (O[0] != RA[0]) { return 1; }
+    if (O[1] != RA[1]) { return 2; }
+
+    /* scalar reference for palignr(a,b,4): concat a(high):b(low), shift right 4
+     * bytes, keep low 128 -> dwords [b.d1, b.d2, b.d3, a.d0].
+     * lane0 = b.d1 | b.d2<<32 ; lane1 = b.d3 | a.d0<<32 */
+    RP[0] = (d1(B[0])) | (d0(B[1]) << 32);
+    RP[1] = (d1(B[1])) | (d0(A[0]) << 32);
+    if (P[0] != RP[0]) { return 3; }
+    if (P[1] != RP[1]) { return 4; }
+
+    /* sha256msg1/msg2: exercised; result must be nonzero (rules out no-op) */
+    if ((M[0] | M[1]) == 0) { return 5; }
+    if ((N[0] | N[1]) == 0) { return 6; }
+    return 0;
+}

@@ -494,6 +494,8 @@ u8 c_is_vintrin(byte* name) {
     if (streq_eq(name, "sha256rnds2") != 0) { return 1; }
     if (streq_eq(name, "sha256msg1") != 0) { return 1; }
     if (streq_eq(name, "sha256msg2") != 0) { return 1; }
+    if (streq_eq(name, "paddd") != 0) { return 1; }
+    if (streq_eq(name, "palignr") != 0) { return 1; }
     return 0;
 }
 void emit_c_vintrin(CEmitCtx* cx, Out* o, byte* name, ast::Expr** args, u64 nargs) {
@@ -528,6 +530,28 @@ void emit_c_vintrin(CEmitCtx* cx, Out* o, byte* name, ast::Expr** args, u64 narg
         out_str(o, "), (void*)(");
         emit_c_expr(cx, o, args[2]);
         out_str(o, "))");
+        return;
+    }
+    if (streq_eq(name, "paddd") != 0) {
+        out_str(o, "__vatr_paddd((void*)(");
+        emit_c_expr(cx, o, args[0]);
+        out_str(o, "), (void*)(");
+        emit_c_expr(cx, o, args[1]);
+        out_str(o, "), (void*)(");
+        emit_c_expr(cx, o, args[2]);
+        out_str(o, "))");
+        return;
+    }
+    if (streq_eq(name, "palignr") != 0) {
+        out_str(o, "__vatr_palignr((void*)(");
+        emit_c_expr(cx, o, args[0]);
+        out_str(o, "), (void*)(");
+        emit_c_expr(cx, o, args[1]);
+        out_str(o, "), (void*)(");
+        emit_c_expr(cx, o, args[2]);
+        out_str(o, "), ");
+        emit_c_expr(cx, o, args[3]);
+        out_str(o, ")");
         return;
     }
     out_str(o, "*(__vatr_v4*)(");
@@ -1223,6 +1247,19 @@ void emit_c_program(Out* o, ast::Program* prog) {
     c_tattr(o, "sha"); out_str(o, "static void __vatr_sha256rnds2(void* s, void* m, void* k) { *(__vatr_v4i*)s = __builtin_ia32_sha256rnds2(*(__vatr_v4i*)s, *(__vatr_v4i*)m, *(__vatr_v4i*)k); }\n");
     c_tattr(o, "sha"); out_str(o, "static void __vatr_sha256msg1(void* d, void* w) { *(__vatr_v4i*)d = __builtin_ia32_sha256msg1(*(__vatr_v4i*)d, *(__vatr_v4i*)w); }\n");
     c_tattr(o, "sha"); out_str(o, "static void __vatr_sha256msg2(void* d, void* w) { *(__vatr_v4i*)d = __builtin_ia32_sha256msg2(*(__vatr_v4i*)d, *(__vatr_v4i*)w); }\n\n");
+    /* Batch 48: paddd (4x u32 add) + palignr (byte-align). paddd uses the sse2
+     * builtin; palignr is implemented with 64-bit shifts so it needs no
+     * immediate/header and is fully general over a runtime imm. */
+    c_tattr(o, "sse2"); out_str(o, "static void __vatr_paddd(void* d, void* a, void* b) { *(__vatr_v4i*)d = __builtin_ia32_paddd128(*(__vatr_v4i*)a, *(__vatr_v4i*)b); }\n");
+    out_str(o, "static void __vatr_palignr(void* d, void* a, void* b, unsigned long long imm) {\n");
+    out_str(o, "    uint64_t A0=((uint64_t*)a)[0], A1=((uint64_t*)a)[1], B0=((uint64_t*)b)[0], B1=((uint64_t*)b)[1], r0, r1;\n");
+    out_str(o, "    unsigned long long s = (imm & 255) * 8;\n");
+    out_str(o, "    if (s==0) { r0=B0; r1=B1; } else if (s>=128) { r0=A0; r1=A1; }\n");
+    out_str(o, "    else if (s<64) { r0=(B0>>s)|(B1<<(64-s)); r1=(B1>>s)|(A0<<(64-s)); }\n");
+    out_str(o, "    else if (s==64) { r0=B1; r1=A0; }\n");
+    out_str(o, "    else { unsigned long long t=s-64; r0=(B1>>t)|(A0<<(64-t)); r1=(A0>>t)|(A1<<(64-t)); }\n");
+    out_str(o, "    ((uint64_t*)d)[0]=r0; ((uint64_t*)d)[1]=r1;\n");
+    out_str(o, "}\n\n");
     /* Bit-cast an f64 to its 64-bit IEEE 754 pattern (union, no memcpy/string.h
      * needed). Used by `f64 as u64` to reveal the exact bit representation. */
     out_str(o, "static uint64_t __vatr_f64bits(double d) {\n");

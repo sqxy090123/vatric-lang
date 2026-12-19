@@ -222,6 +222,12 @@ add_test(NAME sha_ni
     COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_sha_ni.sh
     $<TARGET_FILE:vatricc>)
 
+# Batch 48 task 1: paddd / palignr / sha256msg1 / sha256msg2 intrinsics
+# (paddd + palignr checked vs scalar references; msg1/msg2 exercised).
+add_test(NAME vec48
+    COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_vec48.sh
+    $<TARGET_FILE:vatricc>)
+
 # Batch 38: opt3 regression for the cemit inline/enum-match type-loss bug
 # (payload-less enum binding used as an inlined match scrutinee must lower to a
 # value switch, not a bogus `.tag`).
