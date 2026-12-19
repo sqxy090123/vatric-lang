@@ -12625,6 +12625,49 @@ void emit_x86_store_to(Out* o, XLocals* t, Expr* target,
 
 
 
+
+
+
+
+
+
+
+u8 x_const_arr_off(XLocals* t, Expr* base, Expr* idx, u64 stride, u64* kind, i64* disp, byte** sym) {
+    if (stride != 8) { return 0; }
+    match (*base) {
+        Expr::Var(bn) => {
+            match (*idx) {
+                Expr::IntLit(c) => {
+                    if (c < 0) { return 0; }
+                    if (xloc_find(t, bn) != 0) { return 0; }
+                    i64 d = c * 8;
+                    if (d > 0x7FFFFFFF) { return 0; }
+                    if (t->vbase_active != 0 && t->vbase_name != 0) {
+                        if (streq(bn, t->vbase_name) != 0) { *kind = 0; *disp = d; *sym = bn; return 1; }
+                    }
+                    if (x_is_global(&t->tb, bn) != 0) {
+                        byte* gt = x_global_type(&t->tb, bn);
+                        if (gt[0] == '[') { *kind = 1; *disp = d; *sym = bn; return 1; }
+                    }
+                }
+                _ => { }
+            }
+        }
+        _ => { }
+    }
+    return 0;
+}
+
+void x_const_arr_emit(Out* o, u64 kind, i64 disp, byte* sym) {
+    if (kind == 0) {
+        out_str(o, "[r15 + "); out_i64(o, disp); out_str(o, "]");
+    } else {
+        out_str(o, "[rip + "); out_str(o, sym);
+        if (disp != 0) { out_str(o, " + "); out_i64(o, disp); }
+        out_str(o, "]");
+    }
+}
+
 u8 x_try_fused_index_load(Out* o, XLocals* t, Expr* e, u64 nparams) {
     match (*e) {
         Expr::Index(base, idx) => {
@@ -12638,6 +12681,13 @@ u8 x_try_fused_index_load(Out* o, XLocals* t, Expr* e, u64 nparams) {
             while (ety[n] != 0) { n = n + 1; }
             if (n == 4 && ety[0] == 'b' && ety[1] == 'y' && ety[2] == 't' && ety[3] == 'e') { is_byte = 1; }
             if (n == 2 && ety[0] == 'u' && ety[1] == '8') { is_byte = 1; }
+            if (is_byte == 0) {
+                u64 fk = 0; i64 fd = 0; byte* fsym = 0;
+                if (x_const_arr_off(t, base, idx, stride, &fk, &fd, &fsym) != 0) {
+                    out_str(o, "    mov rax, "); x_const_arr_emit(o, fk, fd, fsym); out_str(o, "\n");
+                    return 1;
+                }
+            }
             if (x_vbase_base(t, base) != 0) {
                 emit_x86_expr(o, t, idx, nparams);           
                 if (is_byte != 0) {
@@ -14166,6 +14216,14 @@ void emit_x86_stmt(Out* o, XLocals* t, Stmt* s, u64 nparams) {
         Stmt::IndexStore(base, idx, value) => {
             byte* bty = x_type_of(t, base);
             u64 stride = x_stride(&t->tb, bty);
+            if (x_type_has_u32(bty) == 0) {
+                u64 fk = 0; i64 fd = 0; byte* fsym = 0;
+                if (x_const_arr_off(t, base, idx, stride, &fk, &fd, &fsym) != 0) {
+                    emit_x86_expr(o, t, value, nparams);
+                    out_str(o, "    mov "); x_const_arr_emit(o, fk, fd, fsym); out_str(o, ", rax\n");
+                    return;
+                }
+            }
             if (x_vbase_base(t, base) != 0) {
                 emit_x86_expr(o, t, idx, nparams);
                 x_vbase_lea(o, stride);

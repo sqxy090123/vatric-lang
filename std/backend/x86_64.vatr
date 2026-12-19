@@ -1772,6 +1772,49 @@ void emit_x86_store_to(ce::Out* o, XLocals* t, ast::Expr* target,
  * (or `movzx rax, byte ptr [...]` for byte elements). Returns 1 if it emitted
  * the load, 0 to fall back to emit_x86_addr + emit_x86_load_at. Struct elements
  * are NOT fused -- their "value" is the address, so the addr path is needed. */
+/* Batch 59: constant-index fold for global 8-byte array accesses. If `base`
+ * is a global array (the r15 vbase or any other [u64;N]/[i64;N] global) and
+ * `idx` is a non-negative IntLit whose displacement fits in 32 bits, report
+ * the addressing form so the caller emits a single fixed-displacement operand:
+ *   kind 0 -> [r15 + disp]   (the vbase array)
+ *   kind 1 -> [rip + sym + disp] (any other global array)
+ * Returns 0 when not foldable (caller falls back to the generic path). */
+u8 x_const_arr_off(XLocals* t, ast::Expr* base, ast::Expr* idx, u64 stride, u64* kind, i64* disp, byte** sym) {
+    if (stride != 8) { return 0; }
+    match (*base) {
+        ast::Expr::Var(bn) => {
+            match (*idx) {
+                ast::Expr::IntLit(c) => {
+                    if (c < 0) { return 0; }
+                    if (xloc_find(t, bn) != 0) { return 0; }
+                    i64 d = c * 8;
+                    if (d > 0x7FFFFFFF) { return 0; }
+                    if (t->vbase_active != 0 && t->vbase_name != 0) {
+                        if (lx::streq(bn, t->vbase_name) != 0) { *kind = 0; *disp = d; *sym = bn; return 1; }
+                    }
+                    if (x_is_global(&t->tb, bn) != 0) {
+                        byte* gt = x_global_type(&t->tb, bn);
+                        if (gt[0] == '[') { *kind = 1; *disp = d; *sym = bn; return 1; }
+                    }
+                }
+                _ => { }
+            }
+        }
+        _ => { }
+    }
+    return 0;
+}
+/* Emit the memory operand text (no mnemonic) for a fold result. */
+void x_const_arr_emit(ce::Out* o, u64 kind, i64 disp, byte* sym) {
+    if (kind == 0) {
+        ce::out_str(o, "[r15 + "); ce::out_i64(o, disp); ce::out_str(o, "]");
+    } else {
+        ce::out_str(o, "[rip + "); ce::out_str(o, sym);
+        if (disp != 0) { ce::out_str(o, " + "); ce::out_i64(o, disp); }
+        ce::out_str(o, "]");
+    }
+}
+
 u8 x_try_fused_index_load(ce::Out* o, XLocals* t, ast::Expr* e, u64 nparams) {
     match (*e) {
         ast::Expr::Index(base, idx) => {
@@ -1785,6 +1828,13 @@ u8 x_try_fused_index_load(ce::Out* o, XLocals* t, ast::Expr* e, u64 nparams) {
             while (ety[n] != 0) { n = n + 1; }
             if (n == 4 && ety[0] == 'b' && ety[1] == 'y' && ety[2] == 't' && ety[3] == 'e') { is_byte = 1; }
             if (n == 2 && ety[0] == 'u' && ety[1] == '8') { is_byte = 1; }
+            if (is_byte == 0) {
+                u64 fk = 0; i64 fd = 0; byte* fsym = 0;
+                if (x_const_arr_off(t, base, idx, stride, &fk, &fd, &fsym) != 0) {
+                    ce::out_str(o, "    mov rax, "); x_const_arr_emit(o, fk, fd, fsym); ce::out_str(o, "\n");
+                    return 1;
+                }
+            }
             if (x_vbase_base(t, base) != 0) {
                 emit_x86_expr(o, t, idx, nparams);           /* rax = idx */
                 if (is_byte != 0) {
@@ -3313,6 +3363,14 @@ void emit_x86_stmt(ce::Out* o, XLocals* t, ast::Stmt* s, u64 nparams) {
         ast::Stmt::IndexStore(base, idx, value) => {
             byte* bty = x_type_of(t, base);
             u64 stride = x_stride(&t->tb, bty);
+            if (x_type_has_u32(bty) == 0) {
+                u64 fk = 0; i64 fd = 0; byte* fsym = 0;
+                if (x_const_arr_off(t, base, idx, stride, &fk, &fd, &fsym) != 0) {
+                    emit_x86_expr(o, t, value, nparams);
+                    ce::out_str(o, "    mov "); x_const_arr_emit(o, fk, fd, fsym); ce::out_str(o, ", rax\n");
+                    return;
+                }
+            }
             if (x_vbase_base(t, base) != 0) {
                 emit_x86_expr(o, t, idx, nparams);
                 x_vbase_lea(o, stride);
