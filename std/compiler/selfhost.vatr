@@ -13676,6 +13676,14 @@ void emit_x86_call(Out* o, XLocals* t, byte* name, Expr** args,
 
 
 
+u8 x_is_v4_ty(byte* ty) {
+    if (ty == 0) { return 0; }
+    if (ty[0] == 'v' && ty[1] == '4' && ty[2] == 0) { return 1; }
+    return 0;
+}
+
+
+
 void emit_x86_stmt(Out* o, XLocals* t, Stmt* s, u64 nparams) {
     match (*s) {
         Stmt::VarDecl(name, ty, init) => {
@@ -13787,6 +13795,22 @@ void emit_x86_stmt(Out* o, XLocals* t, Stmt* s, u64 nparams) {
                 out_u64(o, t->addr_slot);
                 out_str(o, "], rax\n");
                 emit_x86_store_value(o, t, value, nparams, aty, 0);
+            } else if (x_is_v4_ty(aty) != 0) {
+                
+
+                match (*value) {
+                    Expr::Var(sn) => {
+                        u64 so = xloc_find(t, sn);
+                        if (so != 0) { out_str(o, "    lea rsi, [rbp - "); out_u64(o, so); out_str(o, "]\n"); }
+                        else if (x_is_global(&t->tb, sn) != 0) { out_str(o, "    lea rsi, [rip + "); out_str(o, sn); out_str(o, "]\n"); }
+                        else { emit_x86_expr(o, t, value, nparams); out_str(o, "    mov rsi, rax\n"); }
+                    }
+                    Expr::Deref(pe) => { emit_x86_expr(o, t, pe, nparams); out_str(o, "    mov rsi, rax\n"); }
+                    _ => { emit_x86_expr(o, t, value, nparams); out_str(o, "    mov rsi, rax\n"); }
+                }
+                out_str(o, "    lea rdi, [rbp - ");
+                out_u64(o, off);
+                out_str(o, "]\n    movdqu xmm0, [rsi]\n    movdqu [rdi], xmm0\n");
             } else {
                 emit_x86_expr(o, t, value, nparams);
                 u64 pr = x_prom_lookup(t, xloc_idx(t, name));

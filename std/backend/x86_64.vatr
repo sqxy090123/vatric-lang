@@ -2842,6 +2842,14 @@ void emit_x86_call(ce::Out* o, XLocals* t, byte* name, ast::Expr** args,
     t->pending_stack = t->pending_stack - 8 * pushed_words - pad;
 }
 
+/* Batch 49: v4 is a 16-byte value type. Value copies must move all 16 bytes
+ * (the generic scalar assign path only moves 8). */
+u8 x_is_v4_ty(byte* ty) {
+    if (ty == 0) { return 0; }
+    if (ty[0] == 'v' && ty[1] == '4' && ty[2] == 0) { return 1; }
+    return 0;
+}
+
 /* Emit one statement of a function body. VarDecl slots were pre-assigned in
  * pass 1, so here we only resolve the offset and store the value. */
 void emit_x86_stmt(ce::Out* o, XLocals* t, ast::Stmt* s, u64 nparams) {
@@ -2955,6 +2963,22 @@ void emit_x86_stmt(ce::Out* o, XLocals* t, ast::Stmt* s, u64 nparams) {
                 ce::out_u64(o, t->addr_slot);
                 ce::out_str(o, "], rax\n");
                 emit_x86_store_value(o, t, value, nparams, aty, 0);
+            } else if (x_is_v4_ty(aty) != 0) {
+                /* Batch 49: v4 value copy moves all 16 bytes from the source's
+                 * address (Var -> its slot/global; Deref -> the pointer value). */
+                match (*value) {
+                    ast::Expr::Var(sn) => {
+                        u64 so = xloc_find(t, sn);
+                        if (so != 0) { ce::out_str(o, "    lea rsi, [rbp - "); ce::out_u64(o, so); ce::out_str(o, "]\n"); }
+                        else if (x_is_global(&t->tb, sn) != 0) { ce::out_str(o, "    lea rsi, [rip + "); ce::out_str(o, sn); ce::out_str(o, "]\n"); }
+                        else { emit_x86_expr(o, t, value, nparams); ce::out_str(o, "    mov rsi, rax\n"); }
+                    }
+                    ast::Expr::Deref(pe) => { emit_x86_expr(o, t, pe, nparams); ce::out_str(o, "    mov rsi, rax\n"); }
+                    _ => { emit_x86_expr(o, t, value, nparams); ce::out_str(o, "    mov rsi, rax\n"); }
+                }
+                ce::out_str(o, "    lea rdi, [rbp - ");
+                ce::out_u64(o, off);
+                ce::out_str(o, "]\n    movdqu xmm0, [rsi]\n    movdqu [rdi], xmm0\n");
             } else {
                 emit_x86_expr(o, t, value, nparams);
                 u64 pr = x_prom_lookup(t, xloc_idx(t, name));

@@ -228,6 +228,11 @@ add_test(NAME vec48
     COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_vec48.sh
     $<TARGET_FILE:vatricc>)
 
+# Batch 49: v4 value assignment must copy all 16 bytes (native fix).
+add_test(NAME v4_assign
+    COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_v4_assign.sh
+    $<TARGET_FILE:vatricc>)
+
 # Batch 38: opt3 regression for the cemit inline/enum-match type-loss bug
 # (payload-less enum binding used as an inlined match scrutinee must lower to a
 # value switch, not a bogus `.tag`).
