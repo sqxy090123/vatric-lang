@@ -957,3 +957,14 @@ future interactions.
   - **umulhi/umullo 内建**：`umulhi(a,b)`/`umullo(a,b)` = 完整无符号 64×64→128 的高/低 64 位。native：`umulhi`→`mul rcx` 取 rdx，`umullo`→`imul rax,rcx`；C：`(unsigned long long)((unsigned __int128)a*(unsigned __int128)b)`（hi 再 `>>64`）；VM 拒绝（8 字节槽无 128 位）。操作数求值复用 `emit_op_save/restore` + `mov rcx,rax`（rax=a, rcx=b）。**注意：C 里 `(0xFFFFFFFF << 32)` 是 32 位移位（UB/清零）——64 位常量必须用 `(hi32<<32)|lo32` 之外的安全写法，测试用能放进 i64 的明文常量。**
   - **RSA 瓶颈是 `ult()`，不是乘法**：`examples/rsa_bench.vatr` 的 64×64 乘法只占 ~1%（改 umulhi 仅 186→185ms）。真正瓶颈是 `ult()`（无符号 `<`）在 mul_full/mod_full 里每次比较一次非内联函数调用、约 9000 万次。把 `ult` 写成**无分支单表达式**（`((ah^1)&d)|((a<b)&(d^1))`）后内联（0 次 `call ult`），native **186→133ms（-28.5%）**。合并 mod_full 的 compare+subtract（先减再回加）反而更慢（460ms），别做。剩余 133 vs C 43ms 是 restoring 长除法代码生成 → 需 Montgomery 或完整 GPR RA。
   - **验收差距（native opt3 vs Vatric-C gcc -O3，中位7，本机）**：mem/cpu/mix ≈ 1.0x（native 追平或略快）；AES-NI 2 vs 4、SHA-NI 12 vs 16（native 更快）；**Blake2b 77 vs 19（4.1x，且 opt0 更差 103ms——opt3 内联反而不够）**；RSA 133 vs 43（3.1x）；软件 SHA-256 113 vs 42（2.7x）。共性：软件内核（无 SIMD/无内建）落后，需 GPR RA / 旋转内建 / Montgomery。
+
+[Project Knowledge Summary]
+- Date: 2026-12-19
+- Context: A 阶段（Batch 59 常量下标折叠 + Batch 61 pin 规则修正；嵌套提升回退）
+- Category: Backend / Perf
+- Instructions:
+  - **热数据是全局数组，不是标量**：Blake2b `V`、SHA `K/h`、RSA `PG/R/N` 都在内存，已在 r15 vbase（`x_vb_pick` 选最热全局数组）。实测 `r13` pin 边际价值：RSA +1.5%、SHA 0%、Blake2b −9%（负）。所以"标量局部 GPR RA"对这些内核无效。
+  - **常量下标折叠（Batch 59，有效）**：`x_const_arr_off/x_const_arr_emit`——全局 8B 数组 + 非负 `IntLit` 下标 + `disp` 适配 i32 → 直接 `[r15+disp]`（vbase）或 `[rip+sym+disp]`（其它全局），load 走 `x_try_fused_index_load`、store 走 `IndexStore`。省掉 `mov rax,c; lea` 和写路径 addr_slot 溢出。Blake2b 77→57。**关键：inline+fold 后 g 的常量实参已成 IntLit，故纯 IntLit 判定足够；RSA 下标是运行期 i/j → 不折叠。**
+  - **pin 规则修正（Batch 61-T1，有效）**：`x_pin_pick` 会 pin 主循环计数器（Blake2b 的 k）→ 反变慢 −9%。新增 `x_loopcarried_stmt`：变量若出现在任何 while/for 条件或步进 → 是循环归纳变量 → 排除 pin；累加器（只在体内赋值、不在条件）保留。Blake2b 57→51，RSA 133→129。
+  - **嵌套循环提升（回退）**：`x_prom` 用 r10,r11,r8,r9,rsi,rdi（6 个 caller-saved），`x_prom_stmt_bad` 对嵌套 While 返回 1（跳过），`x_prom_expr_bad` 对任何 Call/builtin 返回 1。实现 `prom_base`（嵌套用不相交寄存器、排除已提升）后可跑通，但 RSA 仅 −1.5%、Blake2b −6% 回归 → 回退。根因：mul_full 有 mullo/mulhi 调用不可提升、mod_full 瓶颈是运行期下标数组访存非计数器。**别再走这条路**。
+  - **测量陷阱**：用 `as ... 2>/dev/null; gcc ... 2>/dev/null` 的批量脚本若 as/gcc 静默失败会留下 stale 二进制（得到假快数，如 RSA 假 36ms）。必须检查 as/gcc 返回码 + 每负载独立目录重建。真实值：Blake2b 51 / RSA 129 / sw-SHA 103（opt3，中位9）。

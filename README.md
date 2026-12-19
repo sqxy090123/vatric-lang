@@ -837,6 +837,17 @@ if (cpu_has("aes") == 1) {
 
 **RSA 2048-bit modpow（`examples/rsa_bench.vatr`，10 次 m^65537 mod n）**：把 `mulhi` 的 4×32×32 拆分改为 `umulhi`（单条 `mul`）。但实测仅 186→185ms（**~0.5%**）——乘法只占 ~1%。真正瓶颈是 `ult()`（无符号 `<`，在 `mul_full`/`mod_full` 里每次比较一次函数调用、约 9000 万次）：把它改成**无分支单表达式**后被内联（0 次 `call ult`），native **186→133ms（~1.4x，-28.5%）**，校验和 31、native==C==参考实现、VM 拒绝。剩余差距（133 vs C 38ms）是 restoring 长除法（`mod_full`）的代码生成——C 内联+寄存器分配把整个循环优化得更好，再提速需 Montgomery 乘法或完整 GPR RA（另立项）。
 
+### A 阶段：常量下标折叠 + pin 规则修正（Batch 59 / 61）
+
+预验证发现这些内核的热数据是**全局数组**（Blake2b `V`、SHA `K/h`、RSA `PG/R`），已在 `r15` vbase；标量局部 RA 收益极小（实测 `r13` pin 边际价值：RSA +1.5%、SHA 0%、Blake2b **−9%**）。落地两项：
+
+- **常量下标地址折叠（Batch 59）**：全局 8 字节数组的常量下标访存直接发单条 `[r15+disp]`（vbase）或 `[rip+sym+disp]`（其它全局），消除 `mov rax,c; lea rax,[r15+rax*8]` 与写路径的 `addr_slot` 溢出。仅 `stride==8`、非负 `IntLit`、`disp` 适配 i32 时折叠，否则回退。热循环残留 `lea [r15+rax*8]` **75→1**（仅运行期 `M[SIG[..]]`）。**Blake2b 77→57ms（-26%）**，软件 SHA 111→103（-7%），RSA 无回归。
+- **pin 规则修正（Batch 61）**：`x_pin_pick` 原按访问次数 pin top-1，Blake2b 会 pin 到主循环计数器 `k`（−9%）。新增 `x_loopcarried_stmt/x_body_loopcarried`：出现在任何 `while`/`for` 条件或步进里的变量是循环归纳变量，**排除** pin；累加器（仅体内赋值、不在条件中）仍可 pin。**Blake2b 57→51ms（-10.5%）**，RSA 133→129（旧 pin 也 pin 到循环变量，纠正后略降），软件 SHA 不变。
+
+**最终（native opt3 vs Vatric-C `-O3`，中位 9）**：Blake2b **51ms**（vs 19，2.7x）、RSA **129ms**（vs 43，3.0x）、软件 SHA **103ms**（vs 40，2.6x）；其余负载 ≈ 追平/领先 C。
+
+**已尝试但回退**：嵌套循环提升（让嵌套循环变量也提到 caller-saved 寄存器）。实现了 `prom_base` 不相交寄存器分配，但 RSA 仅 **-1.5%**（远低于 13% 目标）且 Blake2b **-6% 回归**——因 `mul_full` 有 `mullo/mulhi` 调用不可提升、`mod_full` 的瓶颈是运行期下标数组访存（`R`/`PG`）而非循环计数器。已回退，仅保留 Batch 59/61-Task1。
+
 ### 组合挖矿内核（RandomX 风格简化，`tests/bench46/randx_simple_*.vatr`）
 
 64MB scratchpad + 30 万次随机块 churn（`idx = (state[0]^state[1]) % BLOCKS`）+ 每步一次 AES-128 混合。三个变体：
