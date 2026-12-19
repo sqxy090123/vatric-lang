@@ -876,3 +876,12 @@ future interactions.
   - **SHA-NI 语义已破解（提交 86b688e，取代 Batch45 的"卡住"记录）**：两个坑——① 内建 `_mm_sha256rnds2_epu32(a,b,wk)` 参数顺序是 **a=(C,D,G,H)、b=(A,B,E,F)**（与直觉相反），返回更新后的 (A,B,E,F) 写回 a；② 寄存器 dword 布局**逆序**：ABEF 参数寄存器 dwords=`[F,E,B,A]`（lane0=F|E<<32, lane1=B|A<<32），CDGH=`[H,G,D,C]`。每组 4 轮：`STATE1=rnds2(STATE1,STATE0,WK0..3)` 再 `STATE0=rnds2(STATE0,STATE1, WK2,WK3)`。末尾 feed-forward 按 dword 32 位加，解包 h[0]=A,h[1]=B,h[2]=C,h[3]=D,h[4]=E,h[5]=F,h[6]=G,h[7]=H（A=STATE0.d3,B=.d2,E=.d1,F=.d0；C=STATE1.d3,D=.d2,G=.d1,H=.d0）。验证：SHA-256("abc") 软件==SHA-NI==已知摘要。Vatric 内建 `sha256rnds2(dst,msg,k)` 发 `sha256rnds2 xmm1(dst),xmm2(msg)`，xmm0=k，与 `_mm_sha256rnds2_epu32(dst,msg,k)` 等价。
   - SHA-NI 性能仅 1.2–1.5x（100k：native 106→69ms，C 40→33ms）：消息调度 W[16..63] 仍标量、占大头；≥5x 需 `sha256msg1/msg2` 向量化调度，还依赖 `palignr`/`paddd` 内建（Vatric 无）。
   - **AES-NI XMM 提升（Task 2）判为设计级、未落地**：x86 后端是**逐表达式**发射（仅 `pending_stack` 记账，无基本块寄存器状态/活跃性）。实测热循环每轮 `movdqu xmm0,[rdi]; movdqu xmm1,[rsi]; aesenc; movdqu [rdi],xmm0`（状态每轮 load+store），且每轮之间还夹着 `vload16(&vrk,&RKF[..])`（占用 xmm0）。因此"连续同 dst 的 aesenc 窥孔"在实际基准里**不会触发**；真正的提升需**基本块/循环级 xmm 驻留**（tracker + 在各边界/调用/标签处 flush，或 AST 层把热点不逃逸 v4 局部钉到 xmm 寄存器）——属于后端寄存器分配特性，风险高、会波及自举链，按异常协议停报告。公平对照：C AES-NI 2ms vs Vatric 5ms 的差距即此指针式 ABI 代价。
+
+[Project Knowledge Summary]
+- Date: 2026-12-19
+- Context: Batch 48（SHA-NI 调度向量化 + 新内建 + v4 赋值 bug）
+- Category: Backend / Intrinsics
+- Instructions:
+  - **新增内建（提交 a7a2f16）**：`paddd(dst,a,b)`（4×u32 加）、`palignr(dst,a,b,imm)`（SSSE3 字节对齐；C 后端用 64 位移位通用实现避免 imm 立即数约束与 <tmmintrin.h>）、`cpu_has("ssse3")`（native CPUID leaf1 ECX bit9）。加上已有的 `sha256msg1/msg2`。KAT `vec48.vatr`（paddd/palignr 对拍标量），CTest `vec48`。
+  - **向量化 SHA-256 调度（提交 97f9c37）**：公式 `TMP=msg1(W0,W1); TMP+=palignr(W3,W2,4); Wnew=msg2(TMP,W3); 旋转 W0←W1←W2←W3←Wnew`，12 组得 W[16..63]。C 探针 + sha_ni.vatr KAT（仍 191）验证。性能：软件 105/40ms（native/C），标量W SHA-NI 69/33ms，向量W SHA-NI 70/29ms → 向量化对 C 有 ~12%、native 持平；仍 ~1.5x（<3x）。瓶颈=指针式 v4 ABI（每个 msg/rnds 内建都 movdqu load+store），非标量残留。
+  - **重大 bug 记录：native 后端 `v4 = v4` 赋值只拷贝 <16 字节（C 正确）**。实测 `v4 a; v4 b; b=a;` native 结果错（只对了一部分字节），C 正确。当前 sha_ni 的 schedule_v **规避**了 v4 赋值（改用 [i64;2] 缓冲逐 i64 拷贝）。任何 v4 作值类型赋值/传参在 native 上不可靠。方案 B（AST 级 v4→xmm 分配）落地前**必须先修此 bug**（v4 值内存拷贝需完整 16 字节）。可能影响用户代码中所有 v4 值赋值——属正确性问题，值得单独一批修。
