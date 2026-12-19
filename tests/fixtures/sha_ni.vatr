@@ -1,0 +1,115 @@
+/* sha_ni.vatr -- Batch 47 task 1: SHA-256 compression via SHA-NI vs software.
+ *
+ * Compresses the single SHA-256 block of "abc" (0x61626380 ... 0x18 length) with
+ * (1) pure-Vatric software SHA-256 and (2) SHA-NI sha256rnds2 (message schedule
+ * W[0..63] computed scalar; the rounds use sha256rnds2). Both must match the
+ * published SHA-256("abc") = ba7816bf 8f01cfea 414140de 5dae2223 b00361a3
+ * 96177a9c b410ff61 f20015ad. Returns the low byte of h0 (0xbf = 191).
+ *
+ * SHA-NI state packing (per Intel/OpenSSL sha256-x86 reference): the intrinsic
+ * _mm_sha256rnds2_epu32(a,b,wk) takes a=(C,D,G,H), b=(A,B,E,F), and returns the
+ * updated (A,B,E,F) into a. The registers are laid out with the dwords REVERSED:
+ *   STATE0 (=ABEF arg) dwords = [F,E,B,A]  -> lane0=F|E<<32, lane1=B|A<<32
+ *   STATE1 (=CDGH arg) dwords = [H,G,D,C]  -> lane0=H|G<<32, lane1=D|C<<32
+ * Each 4-round group: STATE1 = rnds2(STATE1, STATE0, WK0..3); then
+ * STATE0 = rnds2(STATE0, STATE1, shuffle(WK,0x0E)) i.e. WK2,WK3.
+ */
+
+[i64; 64] K;
+[i64; 64] W;
+[i64; 8] SW;
+[i64; 8] NI;
+
+i64 rotr(i64 x, i64 n) { return ((x >> n) | (x << (32 - n))) & 0xFFFFFFFF; }
+i64 packd(i64 lo, i64 hi) { return ((hi & 0xFFFFFFFF) << 32) | (lo & 0xFFFFFFFF); }
+
+void init_k() {
+    K[0]=0x428a2f98; K[1]=0x71374491; K[2]=0xb5c0fbcf; K[3]=0xe9b5dba5;
+    K[4]=0x3956c25b; K[5]=0x59f111f1; K[6]=0x923f82a4; K[7]=0xab1c5ed5;
+    K[8]=0xd807aa98; K[9]=0x12835b01; K[10]=0x243185be; K[11]=0x550c7dc3;
+    K[12]=0x72be5d74; K[13]=0x80deb1fe; K[14]=0x9bdc06a7; K[15]=0xc19bf174;
+    K[16]=0xe49b69c1; K[17]=0xefbe4786; K[18]=0x0fc19dc6; K[19]=0x240ca1cc;
+    K[20]=0x2de92c6f; K[21]=0x4a7484aa; K[22]=0x5cb0a9dc; K[23]=0x76f988da;
+    K[24]=0x983e5152; K[25]=0xa831c66d; K[26]=0xb00327c8; K[27]=0xbf597fc7;
+    K[28]=0xc6e00bf3; K[29]=0xd5a79147; K[30]=0x06ca6351; K[31]=0x14292967;
+    K[32]=0x27b70a85; K[33]=0x2e1b2138; K[34]=0x4d2c6dfc; K[35]=0x53380d13;
+    K[36]=0x650a7354; K[37]=0x766a0abb; K[38]=0x81c2c92e; K[39]=0x92722c85;
+    K[40]=0xa2bfe8a1; K[41]=0xa81a664b; K[42]=0xc24b8b70; K[43]=0xc76c51a3;
+    K[44]=0xd192e819; K[45]=0xd6990624; K[46]=0xf40e3585; K[47]=0x106aa070;
+    K[48]=0x19a4c116; K[49]=0x1e376c08; K[50]=0x2748774c; K[51]=0x34b0bcb5;
+    K[52]=0x391c0cb3; K[53]=0x4ed8aa4a; K[54]=0x5b9cca4f; K[55]=0x682e6ff3;
+    K[56]=0x748f82ee; K[57]=0x78a5636f; K[58]=0x84c87814; K[59]=0x8cc70208;
+    K[60]=0x90befffa; K[61]=0xa4506ceb; K[62]=0xbef9a3f7; K[63]=0xc67178f2;
+}
+
+void schedule() {
+    i64 t = 16;
+    while (t < 64) {
+        i64 w15 = W[t-15]; i64 w2 = W[t-2];
+        i64 s0 = rotr(w15,7) ^ rotr(w15,18) ^ (w15 >> 3);
+        i64 s1 = rotr(w2,17) ^ rotr(w2,19) ^ (w2 >> 10);
+        W[t] = (W[t-16] + s0 + W[t-7] + s1) & 0xFFFFFFFF;
+        t = t + 1;
+    }
+}
+
+i64 main() {
+    init_k();
+    i64 i = 0;
+    while (i < 16) { W[i] = 0; i = i + 1; }
+    W[0] = 0x61626380; W[15] = 0x18;
+    schedule();
+
+    /* ---- software compression ---- */
+    i64 h0=0x6a09e667; i64 h1=0xbb67ae85; i64 h2=0x3c6ef372; i64 h3=0xa54ff53a;
+    i64 h4=0x510e527f; i64 h5=0x9b05688c; i64 h6=0x1f83d9ab; i64 h7=0x5be0cd19;
+    i64 a=h0; i64 b=h1; i64 c=h2; i64 d=h3; i64 e=h4; i64 f=h5; i64 g=h6; i64 hh=h7;
+    i64 ri = 0;
+    while (ri < 64) {
+        i64 S1 = rotr(e,6) ^ rotr(e,11) ^ rotr(e,25);
+        i64 ch = (e & f) ^ ((e ^ 0xFFFFFFFF) & g);
+        i64 t1 = (hh + S1 + ch + K[ri] + W[ri]) & 0xFFFFFFFF;
+        i64 S0 = rotr(a,2) ^ rotr(a,13) ^ rotr(a,22);
+        i64 maj = (a & b) ^ (a & c) ^ (b & c);
+        i64 t2 = (S0 + maj) & 0xFFFFFFFF;
+        hh=g; g=f; f=e; e=(d+t1)&0xFFFFFFFF; d=c; c=b; b=a; a=(t1+t2)&0xFFFFFFFF;
+        ri = ri + 1;
+    }
+    SW[0]=(h0+a)&0xFFFFFFFF; SW[1]=(h1+b)&0xFFFFFFFF; SW[2]=(h2+c)&0xFFFFFFFF; SW[3]=(h3+d)&0xFFFFFFFF;
+    SW[4]=(h4+e)&0xFFFFFFFF; SW[5]=(h5+f)&0xFFFFFFFF; SW[6]=(h6+g)&0xFFFFFFFF; SW[7]=(h7+hh)&0xFFFFFFFF;
+
+    /* ---- SHA-NI compression ---- */
+    [i64; 2] S0; [i64; 2] S1; [i64; 2] A0; [i64; 2] C0; [i64; 2] MSG; [i64; 2] MSG2;
+    S0[0]=packd(h5,h4); S0[1]=packd(h1,h0);   /* [F,E,B,A] */
+    S1[0]=packd(h7,h6); S1[1]=packd(h3,h2);   /* [H,G,D,C] */
+    A0[0]=S0[0]; A0[1]=S0[1]; C0[0]=S1[0]; C0[1]=S1[1];
+    i64 grp = 0;
+    while (grp < 16) {
+        i64 wk0=(W[4*grp]+K[4*grp])&0xFFFFFFFF; i64 wk1=(W[4*grp+1]+K[4*grp+1])&0xFFFFFFFF;
+        i64 wk2=(W[4*grp+2]+K[4*grp+2])&0xFFFFFFFF; i64 wk3=(W[4*grp+3]+K[4*grp+3])&0xFFFFFFFF;
+        MSG[0]=packd(wk0,wk1); MSG[1]=packd(wk2,wk3);
+        sha256rnds2(&S1, &S0, &MSG);
+        MSG2[0]=MSG[1]; MSG2[1]=0;   /* shuffle 0x0E: WK2,WK3 into low */
+        sha256rnds2(&S0, &S1, &MSG2);
+        grp = grp + 1;
+    }
+    /* feed-forward (dword-wise 32-bit add) + unpack to h[0..7] */
+    i64 s00=S0[0]&0xFFFFFFFF; i64 s01=(S0[0]>>32)&0xFFFFFFFF; i64 s02=S0[1]&0xFFFFFFFF; i64 s03=(S0[1]>>32)&0xFFFFFFFF;
+    i64 s10=S1[0]&0xFFFFFFFF; i64 s11=(S1[0]>>32)&0xFFFFFFFF; i64 s12=S1[1]&0xFFFFFFFF; i64 s13=(S1[1]>>32)&0xFFFFFFFF;
+    NI[0]=(s03+h0)&0xFFFFFFFF; NI[1]=(s02+h1)&0xFFFFFFFF; NI[2]=(s13+h2)&0xFFFFFFFF; NI[3]=(s12+h3)&0xFFFFFFFF;
+    NI[4]=(s01+h4)&0xFFFFFFFF; NI[5]=(s00+h5)&0xFFFFFFFF; NI[6]=(s11+h6)&0xFFFFFFFF; NI[7]=(s10+h7)&0xFFFFFFFF;
+
+    [i64; 8] KA = {0xba7816bf,0x8f01cfea,0x414140de,0x5dae2223,0xb00361a3,0x96177a9c,0xb410ff61,0xf20015ad};
+    i64 sw_ok=1; i64 ni_ok=1; i64 eq_ok=1;
+    i = 0;
+    while (i < 8) {
+        if (SW[i]!=KA[i]) { sw_ok=0; }
+        if (NI[i]!=KA[i]) { ni_ok=0; }
+        if (NI[i]!=SW[i]) { eq_ok=0; }
+        i = i + 1;
+    }
+    if (sw_ok==0) { return 210; }
+    if (ni_ok==0) { return 211; }
+    if (eq_ok==0) { return 212; }
+    return NI[0] & 0xFF;
+}

@@ -216,6 +216,12 @@ add_test(NAME aes_fallback
     COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_aes_fallback.sh
     $<TARGET_FILE:vatricc>)
 
+# Batch 47 task 1: SHA-NI (sha256rnds2). SHA-256(abc) via SHA-NI must equal the
+# software implementation and the published digest on native + C; VM rejects.
+add_test(NAME sha_ni
+    COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_sha_ni.sh
+    $<TARGET_FILE:vatricc>)
+
 # Batch 38: opt3 regression for the cemit inline/enum-match type-loss bug
 # (payload-less enum binding used as an inlined match scrutinee must lower to a
 # value switch, not a bogus `.tag`).

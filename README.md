@@ -818,9 +818,16 @@ if (cpu_has("aes") == 1) {
 
 Vatric AES-NI 约为 C AES-NI 的 **2–2.5x**。原因：Vatric 的 v4 内建是**指针式**（`v4*` 就地读写），每轮 `aesenc` 都要 `movdqu` 从内存载入状态/轮密钥、算完再 `movdqu` 存回，10 轮即 10 次内存往返；C 参考把状态留在 xmm 寄存器跨 10 轮不重载。这是当前 v4 无寄存器分配/无 xmm 值类型的 ABI 代价。校验和 185 三方一致。
 
-### SHA-NI 状态
+### SHA-NI（已通过 KAT）
 
-`sha256rnds2` / `sha256msg1` / `sha256msg2` 已在三后端实现（native/C 一致、VM 拒绝），但完整 SHA-256 组装尚未验证：实测 `sha256rnds2` 的硬件语义与 Intel SDM 记载的标准 2 轮函数不符（WK 预加进 A/E，输出打包非 `(A2,B2,E2,F2)`），需按权威参考实现（OpenSSL `sha256-x86_64.pl`）重做后启用。
+`sha256rnds2` / `sha256msg1` / `sha256msg2` 已在三后端实现（native/C 一致、VM 拒绝）。SHA-256 组装已按 OpenSSL/Intel `sha256-x86` 参考实现打通（`tests/fixtures/sha_ni.vatr`，CTest `sha_ni`）：SHA-256("abc") == 软件实现 == 已知摘要。
+
+关键语义（此前卡了两批的坑）：
+- 内建 `_mm_sha256rnds2_epu32(a,b,wk)`：**a=(C,D,G,H)、b=(A,B,E,F)**（参数顺序与直觉相反），返回更新后的 (A,B,E,F) 写入 a。
+- 寄存器 dword 布局是**逆序**的：STATE0(`ABEF` 参数) dwords=`[F,E,B,A]`、STATE1(`CDGH` 参数) dwords=`[H,G,D,C]`。
+- 每组 4 轮：`STATE1=rnds2(STATE1,STATE0,WK0..3)`；再 `STATE0=rnds2(STATE0,STATE1, WK2,WK3)`（即 `shuffle(WK,0x0E)`）。
+
+性能（10 万次链式 SHA-256，校验和一致）：软件 native 106ms → SHA-NI native **69ms**（1.54x）；C 40ms → 33ms（1.21x）。加速有限的原因：本实现**消息调度 W[16..63] 仍用标量**（每字 σ0/σ1 旋转），只有 64 轮用了 `sha256rnds2`，标量调度占了大头。要拿到 ≥5x 需用 `sha256msg1/msg2` 向量化调度，但它还依赖 `palignr`/`paddd` 内建，Vatric 目前没有。
 
 ### 组合挖矿内核（RandomX 风格简化，`tests/bench46/randx_simple_*.vatr`）
 
@@ -857,5 +864,6 @@ Vatric AES-NI 约为 C AES-NI 的 **2–2.5x**。原因：Vatric 的 v4 内建�
 - `tests/test_blake2b.sh`（Batch 26，纯 Vatric 密码学）：BLAKE2b-256 的 `"abc"` / `""` 摘要在原生 / C / VM 三后端与 Python 一致（`115 ^ 157 = 238`）。
 - `tests/test_aes.sh`（Batch 26，纯 Vatric 密码学）：AES-128 的 FIPS-197 向量密文在三后端一致（`29`）。
 - `tests/test_cpu_has.sh` / `test_aes_ni.sh` / `test_aes_fallback.sh`（Batch 45，挖矿原语）：`cpu_has("aes"|"sha")` 原生==C、VM=0；AES-NI 内建加密 FIPS-197 向量 == 软件 AES（校验和 29，native==C，VM 拒绝）；`cpu_has` 门控回退（if/else）两路径一致（29）。
+- `tests/test_sha_ni.sh`（Batch 47，SHA-NI）：SHA-256("abc") 经 `sha256rnds2` 与软件实现一致且等于已知摘要（191 = 摘要首字节 0xbf），native==C，VM 拒绝。
 
 运行：`ctest --test-dir build`
