@@ -931,3 +931,11 @@ future interactions.
   - **瓶颈定性（多批结论汇总）**：指针式 v4 ABI 的**内存操作不是瓶颈**。①AES（Batch52 vrk 0% + 本轮）：瓶颈是**串行 aesenc 延迟链 + 每个内建调用的参数地址求值/lea/push/pop 编排开销**；②SHA（本轮）：压缩耗时被**标量 MSG 计算**主导（`W[4grp]+K[..]` 索引 + packd，约 50 条/组），不是 sha256rnds2 的内存读写。所以"消除 movdqu"的驻留只省下非瓶颈部分 → ~0-4%。
   - **真正的修法**：把 v4/内建改成**值 ABI**（按寄存器传 `__m128i`，不传指针、不在每次调用重算地址/压栈），并**向量化 MSG 调度**——这才是逼近 C（AES 2ms）的路径。指针式驻留（方案 A/B/C）方向收益上限很低。
   - 附带：`x_v4_slot` 的 `AddrOf(Var)` 分支必须用 pair16（v4 **或** `[i64;2]`），因为 SHA bench 用 `&S1`（`[i64;2]` 的 AddrOf(Var)）；且 `packd` 在 bench 里被内联（grp 体内无真实 call，故驻留合法）。
+
+[Project Knowledge Summary]
+- Date: 2026-12-19
+- Context: Batch 54（AES vs 循环级 xmm 驻留 —— 成功，5ms→2ms）
+- Category: Backend / Perf
+- Instructions:
+  - **AES vs 驻留成功（提交 8b4289d，CTest 35）**：原生后端把循环携带的 v4 状态 `vs` 驻留到 xmm（xmm3+）。WhileStmt 钩子：候选=16B 局部（v4 或 `[i64;2]`），循环体内所有使用都是 resident-vintrin（aesenc/aesenclast/vxor4/vstore16/vload16）的 `&slot` 参数，体内无真实 call/return/match，不在 res 表（未外层驻留），不在循环条件中读；循环前 `movdqu xmm_r,[rbp-off]`、循环后写回。发射：`aesenc/aesenclast` 发 `aesenc xmm<vs>, [key]`（状态驻留、密钥从内存）；`vxor4(&vs,&vs,&k)` 走 `pxor xmm<vs>, [k]` 快路；`vload16/vstore16` 对驻留槽用 movdqu 直达。**关键：vs 在串行 aesenc 关键路径上，消除其每轮 load/store（+store-forwarding 延迟）才有效** —— 这正解释为何 Batch 52 的 vrk（非关键路径）0%、Batch 53 的 SHA（标量 MSG 主导）仅 4%，而 AES vs 驻留 **5ms→2ms（100k）/ 38→14ms（1M），追平 C**。校验和 185、FIPS KAT 29、native==C。`st` 的 store/load 往返保留（acc 读 st[0]）。含 call 的循环被保守禁用（`aes_loop_boundary.vatr` 验证 native==C）。
+  - **教训（多批汇总）**：指针式 v4 驻留的收益取决于被驻留值是否在**关键路径**上。AES 的 state（串行 aesenc 依赖链）值得驻留；vrk（旁路）、SHA 的 S0/S1（被标量 MSG 计算淹没）不值得。自举安全：驻留仅对干净循环生效，selfhost 无此类循环 → 自举 INTACT。
