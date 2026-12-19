@@ -939,3 +939,12 @@ future interactions.
 - Instructions:
   - **AES vs 驻留成功（提交 8b4289d，CTest 35）**：原生后端把循环携带的 v4 状态 `vs` 驻留到 xmm（xmm3+）。WhileStmt 钩子：候选=16B 局部（v4 或 `[i64;2]`），循环体内所有使用都是 resident-vintrin（aesenc/aesenclast/vxor4/vstore16/vload16）的 `&slot` 参数，体内无真实 call/return/match，不在 res 表（未外层驻留），不在循环条件中读；循环前 `movdqu xmm_r,[rbp-off]`、循环后写回。发射：`aesenc/aesenclast` 发 `aesenc xmm<vs>, [key]`（状态驻留、密钥从内存）；`vxor4(&vs,&vs,&k)` 走 `pxor xmm<vs>, [k]` 快路；`vload16/vstore16` 对驻留槽用 movdqu 直达。**关键：vs 在串行 aesenc 关键路径上，消除其每轮 load/store（+store-forwarding 延迟）才有效** —— 这正解释为何 Batch 52 的 vrk（非关键路径）0%、Batch 53 的 SHA（标量 MSG 主导）仅 4%，而 AES vs 驻留 **5ms→2ms（100k）/ 38→14ms（1M），追平 C**。校验和 185、FIPS KAT 29、native==C。`st` 的 store/load 往返保留（acc 读 st[0]）。含 call 的循环被保守禁用（`aes_loop_boundary.vatr` 验证 native==C）。
   - **教训（多批汇总）**：指针式 v4 驻留的收益取决于被驻留值是否在**关键路径**上。AES 的 state（串行 aesenc 依赖链）值得驻留；vrk（旁路）、SHA 的 S0/S1（被标量 MSG 计算淹没）不值得。自举安全：驻留仅对干净循环生效，selfhost 无此类循环 → 自举 INTACT。
+
+[Project Knowledge Summary]
+- Date: 2026-12-19
+- Context: Batch 55（SHA-NI MSG 向量化 + xmm 驻留 —— 成功，49ms→22ms）
+- Category: Backend / Perf
+- Instructions:
+  - **SHA-NI 提速（提交见 Batch 55）**：真正瓶颈是指针式 v4 ABI 的内存往返（每次 sha256rnds2/msg1/msg2/palignr/paddd 都 movdqu 往返，约 428 movdqu + 540 标量/压缩），不是纯标量 MSG。修复两处：(1) 把 SHA-NI 内建纳入 Batch 54 的循环级 xmm 驻留（`x_vin_resident` 加 sha256rnds2/msg1/msg2/paddd/palignr；新增 `x_vin_ldslot/x_vin_stslot` 做 resident-aware 操作数 load/store；驻留槽上限 8→12，数组 [u64;16]）；(2) bench 把 W/K 存成打包 dword 的 v4 组（`[i64;32] Wp/Kp`），每组 `paddd(W0,Kv)` 直接得 WK，并把 MSG 调度**交错进轮循环**（OpenSSL 风格，调度延迟藏在串行 rnds2 链之后）。热循环 0 条 movdqu，prologue 一次性载入 ~10 个 xmm。native 49→22ms（2.2x），校验和 44、KAT 29、native==C，自举 INTACT、CTest 35。
+  - **关键模式**：指针式 v4 内建 + 循环级驻留要生效，循环携带的值必须**只经 resident-vintrin 的 `&slot` 访问**（不能被 `=` 赋值或标量读打断）。所以 W 窗口的滑动用 `vstore16(&W0,&W1)`（resident→movdqa）而非 `W0=W1`；W/K 以打包 dword 存储，vload16 才得到正确 dword 序。
+  - **交错的重要性**：把 schedule 拆成独立 pre-pass 只有 48→31ms；交错进轮循环后 31→22ms，因为乱序执行能把独立的 msg 运算藏在 rnds2 延迟后。
