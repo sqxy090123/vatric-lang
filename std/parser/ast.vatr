@@ -1950,6 +1950,19 @@ Stmt* inl_build_void(mem::Arena* a, InlineTbl* t, FuncDecl* fd, Expr** args) {
     return new_block(a, out, fd->nbody);
 }
 
+/* 1 if `e` is an address-of expression (`&x`). The inliner must not substitute
+ * an `&x` argument into a pointer parameter used as `p->field`: the expansion
+ * becomes `(&x)->field`, which the backends lower incorrectly (C emits
+ * `&x->field`; native/VM compute the wrong value). Skipping such inlining is
+ * correctness-first and costs only a real call. */
+u8 inl_is_addrof(Expr* e) {
+    if (e == 0) { return 0; }
+    match (*e) {
+        Expr::AddrOf(_) => { return 1; }
+        _ => { return 0; }
+    }
+}
+
 /* Rewrite expressions, replacing inlinable calls with their expanded bodies. */
 Expr* inl_expr(mem::Arena* a, InlineTbl* t, Expr* e) {
     if (e == 0) { return 0; }
@@ -1963,7 +1976,11 @@ Expr* inl_expr(mem::Arena* a, InlineTbl* t, Expr* e) {
                 if (n == fd->nparams) {
                     u8 pure = 1;
                     i = 0;
-                    while (i < n) { if (inl_has_call_expr(na[i]) != 0) { pure = 0; } i = i + 1; }
+                    while (i < n) {
+                        if (inl_has_call_expr(na[i]) != 0) { pure = 0; }
+                        if (inl_is_addrof(na[i]) != 0) { pure = 0; }
+                        i = i + 1;
+                    }
                     if (pure != 0) {
                         Expr* res = inl_build(a, fd, na);
                         if (res != 0) { return inl_expr(a, t, res); }

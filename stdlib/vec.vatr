@@ -1,0 +1,90 @@
+/* stdlib/vec.vatr -- growable arrays (concrete: VecInt, VecByte).
+ *
+ * A Vec owns a heap buffer. push doubles capacity (malloc + copy + free) when
+ * full. Free the buffer with vec_*_free. as_slice returns a non-owning view.
+ *
+ *   use "../../stdlib/vec.vatr";
+ *   VecInt v = vec_int_new(4);
+ *   vec_int_push(&v, 42);
+ *   i64 x = vec_int_get(&v, 0);
+ *   vec_int_free(&v);
+ *
+ * NOTE: pass the vec by address (&v) to push/pop/len/get/free/as_slice so the
+ * buffer pointer and length are updated in place.
+ */
+use "slice.vatr";
+
+struct VecInt  { i64* data; u64 len; u64 cap; }
+struct VecByte { byte* data; u64 len; u64 cap; }
+
+VecInt vec_int_new(u64 cap) {
+    VecInt v;
+    v.data = malloc(cap * 8);
+    v.len = 0;
+    v.cap = cap;
+    return v;
+}
+void vec_int_push(VecInt* v, i64 val) {
+    if (v->len == v->cap) {
+        u64 nc = v->cap * 2;
+        if (nc < 4) { nc = 4; }
+        i64* nd = malloc(nc * 8);
+        u64 i = 0;
+        while (i < v->len) { nd[i] = v->data[i]; i = i + 1; }
+        free(v->data);
+        v->data = nd;
+        v->cap = nc;
+    }
+    v->data[v->len] = val;
+    v->len = v->len + 1;
+}
+i64 vec_int_pop(VecInt* v) {
+    if (v->len == 0) { return 0; }
+    v->len = v->len - 1;
+    return v->data[v->len];
+}
+u64 vec_int_len(VecInt* v) { return v->len; }
+i64 vec_int_get(VecInt* v, u64 i) { return v->data[i]; }
+void vec_int_free(VecInt* v) { free(v->data); v->len = 0; v->cap = 0; }
+SliceI64 vec_int_as_slice(VecInt* v) {
+    SliceI64 s;
+    s.data = v->data;
+    s.len = v->len;
+    return s;
+}
+
+VecByte vec_byte_new(u64 cap) {
+    VecByte v;
+    v.data = malloc(cap);
+    v.len = 0;
+    v.cap = cap;
+    return v;
+}
+void vec_byte_push(VecByte* v, byte val) {
+    if (v->len == v->cap) {
+        u64 nc = v->cap * 2;
+        if (nc < 4) { nc = 4; }
+        byte* nd = malloc(nc);
+        u64 i = 0;
+        while (i < v->len) { nd[i] = v->data[i]; i = i + 1; }
+        free(v->data);
+        v->data = nd;
+        v->cap = nc;
+    }
+    v->data[v->len] = val;
+    v->len = v->len + 1;
+}
+byte vec_byte_pop(VecByte* v) {
+    if (v->len == 0) { return 0; }
+    v->len = v->len - 1;
+    return v->data[v->len];
+}
+u64 vec_byte_len(VecByte* v) { return v->len; }
+byte vec_byte_get(VecByte* v, u64 i) { return v->data[i]; }
+void vec_byte_free(VecByte* v) { free(v->data); v->len = 0; v->cap = 0; }
+SliceByte vec_byte_as_slice(VecByte* v) {
+    SliceByte s;
+    s.data = v->data;
+    s.len = v->len;
+    return s;
+}

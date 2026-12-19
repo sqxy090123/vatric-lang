@@ -999,3 +999,12 @@ future interactions.
   - 两处均为**既有 bug，与 Batch 65/66/67 改动无关**（自包含最小复现已确认）；暂未修（待 Batch 70+ 后端 ABI 修复）。
   - **i64 负数/转换摩擦**：`-1` 字面量是 i32，i64 函数 `return -1;` 报错；用 `i64 z=0; return z-1;`。u64 索引转 i64 返回值用 `i64 r=0; r=r+i; return r;`（i64+u64→i64）。i64 与 u64 比较/相加可提升，但**不能直接赋值**（`i64 n = u64val;` 报错）。
   - `stdlib/string.vatr`：str_len/eq/starts_with/cmp/find/concat（slice.vatr 经 `use "slice.vatr"` 传递依赖）。三后端 KAT==14。
+
+[Project Knowledge Summary]
+- Date: 2026-12-19
+- Context: Batch 68 Vec 实现时发现并修复 inliner 的 `&x` 实参 bug
+- Category: Compiler / Inliner
+- Instructions:
+  - **inliner bug（Batch 68 修复）**：叶子内联把指针参数代入 `p->field` 时，若实参是 `&localstruct`，展开成 `(&x)->field`，三后端都错（C 打印成 `&x->field` 少括号 → gcc 报错；native/VM 算出错值）。**修复**：`std/parser/ast.vatr` `inl_expr` 的 Call 分支加 `inl_is_addrof(na[i])` 检查——任一实参是 `AddrOf` 就不内联该调用（退化为真实调用，正确性优先，仅个别 `f(&x)` 少内联）。标量实参的内联不受影响。修复后 vec 三后端一致。
+  - **叶子内联在 opt<3 也发生**：`inline_program(&a,prog,opt)` 总运行，`opt>=3` 才加激进内联；所以 `&v` 传给小 getter 在默认/opt0 下也会被内联触发 bug。
+  - **结构体返回值当实参** + **结构体按值参数跨调用** 的 native ABI bug 仍在（见上一条）；本条修的是「内联展开」路径，不是 ABI。规避二者仍需「先赋变量」。

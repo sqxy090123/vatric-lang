@@ -1,0 +1,29 @@
+/* Batch 68: growable VecInt/VecByte (stdlib/vec.vatr).
+ * VecInt push 0..99 (cap 2 -> doubles), sum=4950, as_slice get(99)=99,
+ * pop 99/98/97, len=97. VecByte push 'A'..'Z' (26), len=26, byte-sum=2015.
+ * Total=4950+99+99+98+97+97+26+2015=7481, &0xFF=57. */
+use "../../stdlib/vec.vatr";
+i64 main() {
+    VecInt v = vec_int_new(2);
+    i64 i = 0;
+    while (i < 100) { vec_int_push(&v, i); i = i + 1; }
+    i64 sum = 0;
+    i64 k = 0;
+    while (k < 100) { sum = sum + vec_int_get(&v, k); k = k + 1; }
+    SliceI64 s = vec_int_as_slice(&v);
+    i64 sl = slice_i64_get(s, 99);
+    i64 p1 = vec_int_pop(&v);
+    i64 p2 = vec_int_pop(&v);
+    i64 p3 = vec_int_pop(&v);
+    i64 ln = 0;
+    ln = ln + vec_int_len(&v);
+    VecByte b = vec_byte_new(2);
+    byte c = 65;
+    while (c < 91) { vec_byte_push(&b, c); c = c + 1; }
+    i64 bl = 0;
+    bl = bl + vec_byte_len(&b);
+    i64 bsum = 0;
+    i64 j = 0;
+    while (j < 26) { bsum = bsum + vec_byte_get(&b, j); j = j + 1; }
+    return (sum + sl + p1 + p2 + p3 + ln + bl + bsum) & 0xFF;
+}
