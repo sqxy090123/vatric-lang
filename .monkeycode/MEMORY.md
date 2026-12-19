@@ -977,3 +977,14 @@ future interactions.
   - **CTFE（Batch 62）**：`pure` 是**上下文关键字**（不能进 is_keyword——编译器自身用 `pure` 当变量名，进关键字会破坏自举）。FuncDecl 加 `is_pure`（funcdecl_sz 72→80）。纯度检查：pure fn 只能用参数/局部/pure 调用/算术；读全局或调非 pure → 编译期报错（注意 opt3 内联可能先把非 pure 叶子调用内联掉，此时不再报错——语义上无害）。求值用**进程内 AST 解释器**（ctfe_eval/ctfe_run，复用 fold_consts），不用 vatbc+vatrvm（子进程 + 无模块全局 + 临时文件都麻烦）。**关键：CTFE 必须在 inline 之前跑**（否则 opt3 把纯调用内联成临时变量，外层 `+` 折叠不了，如 `add(fact(5),dbl(add(3,4)))` 只剩 `120+14`）。且**按 has_pure 门控**——无 pure 函数的程序（含自举编译器）完全不受影响（字节级 inert）。
   - **-O4（Batch 63）**：VATR_OPT=4 把 opt3 整条管线循环到 AST hash 不动或 5 轮上限（bounds 不收敛 + 膨胀）。`ast_hash` 只哈希结构+IntLit 值（名字/计数跨轮稳定可省，全用 i64 避免 u8/u64 强转摩擦）。**坑：`[u64;N] R;` 无初值的局部数组 init 为 null，hash walker 必须 null guard**（否则 RSA 段错误）。opt<4 单轮不变，自举 inert。
   - **自举编译器约束**：build/vatricc（LLVM seed）**不能解析模块级标量/数组全局**（`u8 x;` / `[i64;1] g;` 都当函数声明报错）——编译器源码里禁止加模块全局，只能靠参数传递或复用现有结构。函数**前向调用可用**（opt_block 调后面的 opt_stmt），但**前向声明（原型）不可用**。
+
+[Project Knowledge Summary]
+- Date: 2026-12-19
+- Context: Batch 64 方向评估 + Batch 65 `use` 包含 + Batch 66 具体 slice
+- Category: Compiler / Language / stdlib
+- Instructions:
+  - **`use "path" as name;` 原先是空操作**：parser 用 `p_synchronize` 把 `use` 行当错误恢复跳到 `;`，内容**从未被包含**（`selfhost_merge.py` 只在构建编译器时 flatten）。`alias::sym` 在表达式/类型里会被 parser **剥掉 `::` 前缀**解析为全局 `sym`（单命名空间）。
+  - **Batch 65 实现（driver 内，AST 合并）**：`std/compiler/main.vatr` 新增 `u_load`（递归：相对当前文件 dirname 解析路径；load-stack 检环；done-set 去重）、`u_merge_all`（合并 funcs/structs/enums/globals/gfuncs/gstructs + 同名冲突报错）、`u_include`。**仅当文件含 `use` 才走合并**；无 `use`（含 selfhost.vatr）走原路径，自举字节级 inert。错误 rc=1，缺文件报 `use: cannot open '...'`。
+  - **指针 + 整数不按元素大小缩放（native/VM 既有 bug）**：`i64* p; p + 1` 得到 `p+1` 字节（不 ×8），`*(p+1)` 读错；C 后端 emit `p + 1` 由 gcc 正确缩放。`p[i]` 与 `&p[i]`（索引）缩放正确。**slice 等按元素偏移一律用 `&s.data[start]`，别用 `s.data + start`**。自包含最小复现（无 use）已确认是既有 bug，与 Batch 65 无关；未修（待 Batch 70+）。
+  - **泛型/var 限制**：泛型函数**不能返回泛型结构体**（`Slice<T> f<T>()` → turbofish on non-generic / cannot infer type parameter）；`var x = f()` 当 f 返回结构体时**推成 i64**（须显式写类型 `SliceByte s = f()`）。故 stdlib 全用**具体类型**（SliceByte/SliceI64/VecInt），不用泛型。
+  - **stdlib 起步**：`stdlib/slice.vatr`（SliceByte/SliceI64 + len/get/set/slice/from/cstr，`slice_*_slice` 用 `&s.data[start]`）。用法 `use "../../stdlib/slice.vatr";` + 显式类型。三后端 native/C/VM 一致。

@@ -1,0 +1,55 @@
+/* stdlib/slice.vatr -- concrete non-owning slices (pointer + length) over
+ * contiguous data. A slice borrows memory; it never allocates or frees.
+ *
+ * Usage (name the struct type explicitly -- `var` does not infer struct
+ * return types, and generics cannot yet return a generic struct):
+ *
+ *   use "../../stdlib/slice.vatr";
+ *   SliceByte s = slice_byte_from(str, 5);   // NOT `var s = ...`
+ *
+ * Bounds are NOT checked (like raw array indexing); the caller owns that.
+ * A null pointer with len 0 is a legal empty slice.
+ */
+struct SliceByte { byte* data; u64 len; }
+struct SliceI64  { i64* data; u64 len; }
+
+u64 slice_byte_len(SliceByte s) { return s.len; }
+byte slice_byte_get(SliceByte s, u64 i) { return s.data[i]; }
+void slice_byte_set(SliceByte s, u64 i, byte v) { s.data[i] = v; }
+SliceByte slice_byte_slice(SliceByte s, u64 start, u64 end) {
+    SliceByte r;
+    r.data = &s.data[start];
+    r.len = end - start;
+    return r;
+}
+SliceByte slice_byte_from(byte* p, u64 len) {
+    SliceByte s;
+    s.data = p;
+    s.len = len;
+    return s;
+}
+/* Slice over a NUL-terminated C string (length computed by scanning). */
+SliceByte slice_byte_cstr(byte* p) {
+    u64 n = 0;
+    while (p[n] != 0) { n = n + 1; }
+    SliceByte s;
+    s.data = p;
+    s.len = n;
+    return s;
+}
+
+u64 slice_i64_len(SliceI64 s) { return s.len; }
+i64 slice_i64_get(SliceI64 s, u64 i) { return s.data[i]; }
+void slice_i64_set(SliceI64 s, u64 i, i64 v) { s.data[i] = v; }
+SliceI64 slice_i64_slice(SliceI64 s, u64 start, u64 end) {
+    SliceI64 r;
+    r.data = &s.data[start];
+    r.len = end - start;
+    return r;
+}
+SliceI64 slice_i64_from(i64* p, u64 len) {
+    SliceI64 s;
+    s.data = p;
+    s.len = len;
+    return s;
+}

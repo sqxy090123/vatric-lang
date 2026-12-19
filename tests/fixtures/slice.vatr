@@ -1,0 +1,20 @@
+/* Batch 66: concrete non-owning slices (stdlib/slice.vatr).
+ * 'hello'[0]='h'(104), [4]='o'(111), sub[1..3]="el" [1]='l'(108);
+ * i64 {1,2,3,4}[3]=4, sub(1..3)[0]=2; empty len=0.
+ * (104+111+108+4+2+0)&0xFF = 329&255 = 73. */
+use "../../stdlib/slice.vatr";
+i64 main() {
+    SliceByte s = slice_byte_cstr("hello");
+    byte a = slice_byte_get(s, 0);
+    byte b = slice_byte_get(s, 4);
+    SliceByte t = slice_byte_slice(s, 1, 3);
+    byte c = slice_byte_get(t, 1);
+    [i64; 4] arr = {1, 2, 3, 4};
+    SliceI64 w = slice_i64_from(&arr[0], 4);
+    i64 d = slice_i64_get(w, 3);
+    SliceI64 u = slice_i64_slice(w, 1, 3);
+    i64 e = slice_i64_get(u, 0);
+    SliceByte empty = slice_byte_from(0, 0);
+    u64 z = slice_byte_len(empty);
+    return (a + b + c + d + e + z) & 0xFF;
+}
