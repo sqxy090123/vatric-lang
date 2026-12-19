@@ -345,26 +345,33 @@ i32 main() {
      * pure calls are still real Call nodes to fold, not inliner temporaries).
      * Gated on the program actually having a pure function, so programs without
      * one (incl. the self-hosting compiler) are byte-for-byte unaffected. */
-    if (opt >= 3 && ast::ctfe_has_pure(prog) != 0) {
-        if (ast::ctfe_program(&a, prog) != 0) {
-            __vatr_print("error: pure function violates purity (non-pure call or global access)");
-            __vatr_print("\n");
-            mem::arena_free(&a);
-            free(src);
-            free(toks.data);
-            return 1;
+    /* Batch 63: -O4 iterates the whole opt3 pipeline (CTFE -> inline -> branch-
+     * leaf -> fold/DCE) to a fixed point (AST hash unchanged) or 5 rounds, so
+     * cross-pass opportunities (CTFE exposes fold/inline, etc.) are captured.
+     * opt<4 runs exactly one round (unchanged behavior). */
+    u64 orounds = 0;
+    i64 ohash = 0;
+    while (true) {
+        if (opt >= 3 && ast::ctfe_has_pure(prog) != 0) {
+            if (ast::ctfe_program(&a, prog) != 0) {
+                __vatr_print("error: pure function violates purity (non-pure call or global access)");
+                __vatr_print("\n");
+                mem::arena_free(&a);
+                free(src);
+                free(toks.data);
+                return 1;
+            }
         }
+        ast::inline_program(&a, prog, opt);
+        if (opt >= 3) { ast::branch_leaf_inline_program(&a, prog); }
+        ast::optimize_program(&a, prog);
+        if (opt < 4) { break; }
+        i64 nh = ast::ast_hash(prog);
+        orounds = orounds + 1;
+        if (nh == ohash) { break; }
+        if (orounds >= 5) { break; }
+        ohash = nh;
     }
-
-    ast::inline_program(&a, prog, opt);
-
-    /* 2d.1) opt>=3: hoist small BRANCH-leaf functions (e.g. AES xtime) into the
-     * call site as statement prelude + result temp. */
-    if (opt >= 3) { ast::branch_leaf_inline_program(&a, prog); }
-
-    /* 2e) Phase A1: constant folding + dead code elimination. Done at the AST
-     * level so the C, native x86 and VM backends all share the same pass. */
-    ast::optimize_program(&a, prog);
 
     /* 2f) Optional read-only liveness diagnostics (Batch 28.5). Never changes
      * the generated output; only runs when VATR_LIVENESS is set. */

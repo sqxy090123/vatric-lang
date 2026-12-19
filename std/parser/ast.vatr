@@ -1176,6 +1176,53 @@ Stmt* opt_stmt(mem::Arena* a, Stmt* s) {
     }
 }
 
+/* ===== Batch 63: -O4 iterative optimization support: structural AST hash =====
+ * Mixes node kinds and IntLit values (names/counts are stable across opt rounds,
+ * so omitting them is safe and keeps everything i64 -- no u8/u64 friction). */
+i64 ast_h_mix(i64 h, i64 v) { return h * 1099511628211 + v; }
+i64 ast_h_expr(i64 h, Expr* e) { if (e == 0) { return h; } match (*e) {
+    Expr::IntLit(v) => { return ast_h_mix(ast_h_mix(h, 1), v); }
+    Expr::Var(nm) => { return ast_h_mix(h, 2); }
+    Expr::Binary(l, op, r) => { return ast_h_expr(ast_h_expr(ast_h_mix(h, 3), l), r); }
+    Expr::Neg(x) => { return ast_h_expr(ast_h_mix(h, 4), x); }
+    Expr::BitNot(x) => { return ast_h_expr(ast_h_mix(h, 5), x); }
+    Expr::LogNot(x) => { return ast_h_expr(ast_h_mix(h, 6), x); }
+    Expr::Call(nm, args, n) => { i64 x = ast_h_mix(h, 7); u64 i = 0; while (i < n) { x = ast_h_expr(x, args[i]); i = i + 1; } return x; }
+    Expr::AddrOf(x) => { return ast_h_expr(ast_h_mix(h, 8), x); }
+    Expr::Deref(x) => { return ast_h_expr(ast_h_mix(h, 9), x); }
+    Expr::Member(b, f, d) => { return ast_h_expr(ast_h_mix(h, 10), b); }
+    Expr::Index(b, ix) => { return ast_h_expr(ast_h_expr(ast_h_mix(h, 11), b), ix); }
+    Expr::EnumConstruct(en, vn, args, n) => { i64 x = ast_h_mix(h, 12); u64 i = 0; while (i < n) { x = ast_h_expr(x, args[i]); i = i + 1; } return x; }
+    Expr::EnumAsInt(x) => { return ast_h_expr(ast_h_mix(h, 13), x); }
+    Expr::AsCast(x, ty) => { return ast_h_expr(ast_h_mix(h, 14), x); }
+    Expr::ArrayLit(el, n) => { i64 x = ast_h_mix(h, 15); u64 i = 0; while (i < n) { x = ast_h_expr(x, el[i]); i = i + 1; } return x; }
+    Expr::Path(segs, ns, args, n) => { i64 x = ast_h_mix(h, 16); u64 i = 0; while (i < n) { x = ast_h_expr(x, args[i]); i = i + 1; } return x; }
+    _ => { return ast_h_mix(h, 17); }
+} }
+i64 ast_h_block(i64 h, Stmt** b, u64 n) { u64 i = 0; while (i < n) { h = ast_h_stmt(h, b[i]); i = i + 1; } return h; }
+i64 ast_h_stmt(i64 h, Stmt* s) { if (s == 0) { return h; } match (*s) {
+    Stmt::VarDecl(nm, ty, init) => { return ast_h_expr(ast_h_mix(h, 20), init); }
+    Stmt::AssignStmt(nm, v) => { return ast_h_expr(ast_h_mix(h, 21), v); }
+    Stmt::ReturnStmt(v) => { return ast_h_expr(ast_h_mix(h, 22), v); }
+    Stmt::ExprStmt(e) => { return ast_h_expr(ast_h_mix(h, 23), e); }
+    Stmt::IndexStore(b, ix, v) => { return ast_h_expr(ast_h_expr(ast_h_expr(ast_h_mix(h, 24), b), ix), v); }
+    Stmt::MemberAssign(b, f, d, v) => { return ast_h_expr(ast_h_expr(ast_h_mix(h, 25), b), v); }
+    Stmt::DerefAssign(t, v) => { return ast_h_expr(ast_h_expr(ast_h_mix(h, 26), t), v); }
+    Stmt::IfStmt(c, tb, nt, eb, ne) => { return ast_h_block(ast_h_block(ast_h_expr(ast_h_mix(h, 27), c), tb, nt), eb, ne); }
+    Stmt::WhileStmt(c, b2, n2) => { return ast_h_block(ast_h_expr(ast_h_mix(h, 28), c), b2, n2); }
+    Stmt::ForContinue(st) => { return ast_h_stmt(ast_h_mix(h, 29), st); }
+    Stmt::BlockStmt(b2, n2) => { return ast_h_block(ast_h_mix(h, 30), b2, n2); }
+    Stmt::MatchStmt(e, arms, na) => { i64 x = ast_h_expr(ast_h_mix(h, 31), e); u64 i = 0; while (i < na) { MatchArm* ar = arms[i]; x = ast_h_block(x, ar->body, ar->nbody); i = i + 1; } return x; }
+    Stmt::BreakStmt => { return ast_h_mix(h, 32); }
+    Stmt::ContinueStmt => { return ast_h_mix(h, 33); }
+    _ => { return ast_h_mix(h, 34); }
+} }
+i64 ast_hash(Program* p) {
+    i64 h = 0; u64 i = 0;
+    while (i < p->nfuncs) { h = ast_h_block(ast_h_mix(h, 100), p->funcs[i]->body, p->funcs[i]->nbody); i = i + 1; }
+    return h;
+}
+
 void optimize_program(mem::Arena* a, Program* p) {
     u64 i = 0;
     while (i < p->nfuncs) {
