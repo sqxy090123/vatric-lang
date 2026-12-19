@@ -827,9 +827,9 @@ if (cpu_has("aes") == 1) {
 - 寄存器 dword 布局是**逆序**的：STATE0(`ABEF` 参数) dwords=`[F,E,B,A]`、STATE1(`CDGH` 参数) dwords=`[H,G,D,C]`。
 - 每组 4 轮：`STATE1=rnds2(STATE1,STATE0,WK0..3)`；再 `STATE0=rnds2(STATE0,STATE1, WK2,WK3)`（即 `shuffle(WK,0x0E)`）。
 
-性能（10 万次链式 SHA-256，校验和 44 一致）：软件 native 105ms / C 40ms；SHA-NI（标量 W 调度）native 69ms / C 33ms；**SHA-NI（向量化 W 调度，用 `sha256msg1/msg2` + `palignr` + `paddd`）native 70ms / C 29ms**。向量化调度对 C 有 ~12% 提升，对 native 基本持平。
+性能（10 万次链式 SHA-256，校验和 44 一致，同机 Release、中位 15）：软件 native 105ms / C 40ms；SHA-NI（标量 W 调度）native 69ms / C 33ms；SHA-NI（向量化 W 调度，指针式 v4）native 70ms / C 29ms；**SHA-NI（Batch 55：交错 MSG 调度 + xmm 驻留）native ~22ms**（C `-O2` 同源码 ~16ms）。
 
-加速仅 ~1.5x（远低于 5x）的根因：**指针式 v4 ABI**——每个 `sha256rnds2/msg1/msg2/palignr/paddd` 都 `movdqu` 从内存载入操作数、算完再存回，调度与 64 轮各自的内存往返抵消了向量化收益；C 后端因 GCC 内联后能把 v4 留在寄存器而略快。要真正达到 5x 需把 v4 提升到 xmm 寄存器驻留（见「挖矿原语」的 XMM 提升评估）。
+**Batch 55 提速根因修复（~1.5x → ~2.2x，49ms→22ms）**：之前「指针式 v4 ABI」让每个 `sha256rnds2/msg1/msg2/palignr/paddd` 都 `movdqu` 内存往返，抵消向量化收益。Batch 55 两处修复：(1) 把 SHA-NI 内建纳入 Batch 54 的**循环级 xmm 驻留**——调度窗口 `W0..W3`、运行态 `S0/S1`、每组的 `WK/WK2` 全部常驻 xmm（`movdqa`/`paddd`/`sha256rnds2`/`palignr` 直接寄存器操作，热循环内 **0 条 `movdqu`**）；(2) 把 MSG 调度**交错进轮循环**（OpenSSL 风格），调度延迟被乱序执行藏在串行的 `sha256rnds2` 链之后。W/K 以打包 dword 的 v4 组存储（`Wp[16]/Kp[16]`），每组 `paddd(W0,Kv)` 直接得 WK。反汇编确认热循环只有 `movdqa/paddd/palignr/sha256rnds2`，prologue 一次性载入 10 个 xmm。校验和 44、FIPS-197 KAT 29、native==C。
 
 ### 组合挖矿内核（RandomX 风格简化，`tests/bench46/randx_simple_*.vatr`）
 

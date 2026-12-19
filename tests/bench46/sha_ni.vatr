@@ -1,10 +1,14 @@
-/* sha_ni.vatr -- Batch 47 task 1 perf: SHA-256, 100k chained compressions (SHA-NI).
- * Message block is rebuilt from the running state each iteration (same workload
- * for both variants) so the checksum is identical between software and SHA-NI. */
+/* sha_ni.vatr -- SHA-256, 100k chained compressions (SHA-NI).
+ * Batch 55: fully vectorized MSG schedule. W and K are kept as packed dword
+ * v4 groups (Wp[16]/Kp[16], 4 rounds each). The W sliding window (W0..W3),
+ * the running state (S0,S1) and the per-group WK/WK2 are loop-carried locals
+ * touched only through SHA-NI builtins, so the x86 backend keeps them resident
+ * in xmm registers (no per-round load/store round-trips). Message block is
+ * rebuilt from the running state each iteration so software and SHA-NI agree. */
 [i64;64] K;
-[i64;64] W;
+[i64;32] Kp;   /* K packed: 16 v4 groups (dwords K[4g..4g+3]) */
+[i64;32] Wp;   /* W packed: 16 v4 groups (dwords W[4g..4g+3]) */
 [i64;8] h;
-i64 rotr(i64 x, i64 n) { return ((x >> n) | (x << (32 - n))) & 0xFFFFFFFF; }
 i64 packd(i64 lo, i64 hi) { return ((hi & 0xFFFFFFFF) << 32) | (lo & 0xFFFFFFFF); }
 void init_k() {
     K[0]=0x428a2f98;K[1]=0x71374491;K[2]=0xb5c0fbcf;K[3]=0xe9b5dba5;K[4]=0x3956c25b;K[5]=0x59f111f1;K[6]=0x923f82a4;K[7]=0xab1c5ed5;
@@ -15,46 +19,35 @@ void init_k() {
     K[40]=0xa2bfe8a1;K[41]=0xa81a664b;K[42]=0xc24b8b70;K[43]=0xc76c51a3;K[44]=0xd192e819;K[45]=0xd6990624;K[46]=0xf40e3585;K[47]=0x106aa070;
     K[48]=0x19a4c116;K[49]=0x1e376c08;K[50]=0x2748774c;K[51]=0x34b0bcb5;K[52]=0x391c0cb3;K[53]=0x4ed8aa4a;K[54]=0x5b9cca4f;K[55]=0x682e6ff3;
     K[56]=0x748f82ee;K[57]=0x78a5636f;K[58]=0x84c87814;K[59]=0x8cc70208;K[60]=0x90befffa;K[61]=0xa4506ceb;K[62]=0xbef9a3f7;K[63]=0xc67178f2;
+    i64 g = 0;
+    while (g < 16) { Kp[2*g]=packd(K[4*g],K[4*g+1]); Kp[2*g+1]=packd(K[4*g+2],K[4*g+3]); g = g + 1; }
 }
 void schedule_v() {
-    [i64;2] b0; [i64;2] b1; [i64;2] b2; [i64;2] b3;
-    b0[0]=packd(W[0],W[1]); b0[1]=packd(W[2],W[3]);
-    b1[0]=packd(W[4],W[5]); b1[1]=packd(W[6],W[7]);
-    b2[0]=packd(W[8],W[9]); b2[1]=packd(W[10],W[11]);
-    b3[0]=packd(W[12],W[13]); b3[1]=packd(W[14],W[15]);
-    v4 m0; v4 m1; v4 m2; v4 m3; v4 tmp; v4 pal; [i64;2] wb;
-    i64 g = 0;
-    while (g < 12) {
-        vload16(&m0,&b0[0]); vload16(&m1,&b1[0]); vload16(&m2,&b2[0]); vload16(&m3,&b3[0]);
-        vload16(&tmp,&m0[0]);
-        sha256msg1(&tmp, &m1);
-        palignr(&pal, &m3, &m2, 4);
-        paddd(&tmp, &tmp, &pal);
-        sha256msg2(&tmp, &m3);
-        vstore16(&wb[0], &tmp);
-        W[16+g*4+0] = wb[0] & 0xFFFFFFFF; W[16+g*4+1] = (wb[0] >> 32) & 0xFFFFFFFF;
-        W[16+g*4+2] = wb[1] & 0xFFFFFFFF; W[16+g*4+3] = (wb[1] >> 32) & 0xFFFFFFFF;
-        b0[0]=b1[0]; b0[1]=b1[1]; b1[0]=b2[0]; b1[1]=b2[1]; b2[0]=b3[0]; b2[1]=b3[1]; b3[0]=wb[0]; b3[1]=wb[1];
-        g = g + 1;
-    }
+    /* Batch 55: the MSG schedule is interleaved into compress() (OpenSSL-style)
+     * so its latency hides behind the serial SHA256RNDS2 chain. No pre-pass. */
 }
 void compress() {
-    [i64;2] S0; [i64;2] S1; [i64;2] A0; [i64;2] C0; [i64;2] MSG; [i64;2] MSG2;
+    [i64;2] S0; [i64;2] S1;
     S0[0]=packd(h[5],h[4]); S0[1]=packd(h[1],h[0]);
     S1[0]=packd(h[7],h[6]); S1[1]=packd(h[3],h[2]);
-    A0[0]=S0[0]; A0[1]=S0[1]; C0[0]=S1[0]; C0[1]=S1[1];
+    v4 W0; v4 W1; v4 W2; v4 W3; v4 tmp; v4 pal; v4 Kv; v4 WK; v4 WK2;
+    vload16(&W0,&Wp[0]); vload16(&W1,&Wp[2]); vload16(&W2,&Wp[4]); vload16(&W3,&Wp[6]);
     i64 grp = 0;
     while (grp < 16) {
-        i64 wk0=(W[4*grp]+K[4*grp])&0xFFFFFFFF; i64 wk1=(W[4*grp+1]+K[4*grp+1])&0xFFFFFFFF;
-        i64 wk2=(W[4*grp+2]+K[4*grp+2])&0xFFFFFFFF; i64 wk3=(W[4*grp+3]+K[4*grp+3])&0xFFFFFFFF;
-        MSG[0]=packd(wk0,wk1); MSG[1]=packd(wk2,wk3);
-        sha256rnds2(&S1, &S0, &MSG);
-        MSG2[0]=MSG[1]; MSG2[1]=0;
-        sha256rnds2(&S0, &S1, &MSG2);
+        vload16(&Kv,&Kp[2*grp]);
+        paddd(&WK,&W0,&Kv);
+        sha256rnds2(&S1,&S0,&WK);
+        palignr(&WK2,&WK,&WK,8);
+        sha256rnds2(&S0,&S1,&WK2);
+        vload16(&tmp,&W0);
+        sha256msg1(&tmp,&W1);
+        palignr(&pal,&W3,&W2,4);
+        paddd(&tmp,&tmp,&pal);
+        sha256msg2(&tmp,&W3);
+        vstore16(&W0,&W1); vstore16(&W1,&W2); vstore16(&W2,&W3); vstore16(&W3,&tmp);
         grp = grp + 1;
     }
-    i64 s00=S0[0]&0xFFFFFFFF; i64 s01=(S0[0]>>32)&0xFFFFFFFF; i64 s02=S0[1]&0xFFFFFFFF; i64 s03=(S1[0]>>32)&0xFFFFFFFF;
-    s03=(S0[1]>>32)&0xFFFFFFFF;
+    i64 s00=S0[0]&0xFFFFFFFF; i64 s01=(S0[0]>>32)&0xFFFFFFFF; i64 s02=S0[1]&0xFFFFFFFF; i64 s03=(S0[1]>>32)&0xFFFFFFFF;
     i64 s10=S1[0]&0xFFFFFFFF; i64 s11=(S1[0]>>32)&0xFFFFFFFF; i64 s12=S1[1]&0xFFFFFFFF; i64 s13=(S1[1]>>32)&0xFFFFFFFF;
     h[0]=(s03+h[0])&0xFFFFFFFF; h[1]=(s02+h[1])&0xFFFFFFFF; h[2]=(s13+h[2])&0xFFFFFFFF; h[3]=(s12+h[3])&0xFFFFFFFF;
     h[4]=(s01+h[4])&0xFFFFFFFF; h[5]=(s00+h[5])&0xFFFFFFFF; h[6]=(s11+h[6])&0xFFFFFFFF; h[7]=(s10+h[7])&0xFFFFFFFF;
@@ -66,9 +59,9 @@ i64 main() {
     h[4]=0x510e527f; h[5]=0x9b05688c; h[6]=0x1f83d9ab; h[7]=0x5be0cd19;
     i64 iter = 0;
     while (iter < 100000) {
-        W[0]=h[0];W[1]=h[1];W[2]=h[2];W[3]=h[3];W[4]=h[4];W[5]=h[5];W[6]=h[6];W[7]=h[7];
-        W[8]=(h[0]^h[4])&0xFFFFFFFF;W[9]=(h[1]^h[5])&0xFFFFFFFF;W[10]=(h[2]^h[6])&0xFFFFFFFF;W[11]=(h[3]^h[7])&0xFFFFFFFF;
-        W[12]=seed;W[13]=0;W[14]=iter&0xFFFFFFFF;W[15]=(iter^0x5a5a5a5a)&0xFFFFFFFF;
+        Wp[0]=packd(h[0],h[1]); Wp[1]=packd(h[2],h[3]); Wp[2]=packd(h[4],h[5]); Wp[3]=packd(h[6],h[7]);
+        Wp[4]=packd(h[0]^h[4],h[1]^h[5]); Wp[5]=packd(h[2]^h[6],h[3]^h[7]);
+        Wp[6]=packd(seed,0); Wp[7]=packd(iter&0xFFFFFFFF,(iter^0x5a5a5a5a)&0xFFFFFFFF);
         schedule_v();
         compress();
         iter = iter + 1;
