@@ -831,6 +831,12 @@ if (cpu_has("aes") == 1) {
 
 **Batch 55 提速根因修复（~1.5x → ~2.2x，49ms→22ms）**：之前「指针式 v4 ABI」让每个 `sha256rnds2/msg1/msg2/palignr/paddd` 都 `movdqu` 内存往返，抵消向量化收益。Batch 55 两处修复：(1) 把 SHA-NI 内建纳入 Batch 54 的**循环级 xmm 驻留**——调度窗口 `W0..W3`、运行态 `S0/S1`、每组的 `WK/WK2` 全部常驻 xmm（`movdqa`/`paddd`/`sha256rnds2`/`palignr` 直接寄存器操作，热循环内 **0 条 `movdqu`**）；(2) 把 MSG 调度**交错进轮循环**（OpenSSL 风格），调度延迟被乱序执行藏在串行的 `sha256rnds2` 链之后。W/K 以打包 dword 的 v4 组存储（`Wp[16]/Kp[16]`），每组 `paddd(W0,Kv)` 直接得 WK。反汇编确认热循环只有 `movdqa/paddd/palignr/sha256rnds2`，prologue 一次性载入 10 个 xmm。校验和 44、FIPS-197 KAT 29、native==C。
 
+### 64×64→128 乘法内建 `umulhi`/`umullo`（Batch 56）
+
+`umulhi(a,b)` / `umullo(a,b)` 返回完整无符号 64×64→128 乘积的高/低 64 位。native：`umulhi` 发 `mul rcx`（`rdx:rax`）取 `rdx`，`umullo` 发 `imul rax, rcx`；C：`(unsigned long long)((unsigned __int128)a * (unsigned __int128)b)`（`umulhi` 再 `>> 64`）；VM：拒绝（8 字节标量槽无法建模 128 位）。KAT `tests/fixtures/umul.vatr` 用 Python bigint 参考值校验（含进位进高位的情况），native==C、native 发 `mul rcx`、VM 拒绝（CTest `umul`）。
+
+**RSA 2048-bit modpow（`examples/rsa_bench.vatr`，10 次 m^65537 mod n）**：把 `mulhi` 的 4×32×32 拆分改为 `umulhi`（单条 `mul`）。但实测仅 186→185ms（**~0.5%**）——乘法只占 ~1%。真正瓶颈是 `ult()`（无符号 `<`，在 `mul_full`/`mod_full` 里每次比较一次函数调用、约 9000 万次）：把它改成**无分支单表达式**后被内联（0 次 `call ult`），native **186→133ms（~1.4x，-28.5%）**，校验和 31、native==C==参考实现、VM 拒绝。剩余差距（133 vs C 38ms）是 restoring 长除法（`mod_full`）的代码生成——C 内联+寄存器分配把整个循环优化得更好，再提速需 Montgomery 乘法或完整 GPR RA（另立项）。
+
 ### 组合挖矿内核（RandomX 风格简化，`tests/bench46/randx_simple_*.vatr`）
 
 64MB scratchpad + 30 万次随机块 churn（`idx = (state[0]^state[1]) % BLOCKS`）+ 每步一次 AES-128 混合。三个变体：

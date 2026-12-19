@@ -1,10 +1,12 @@
 /* rsa_bench.vatr -- 2048-bit modular exponentiation (RSA-style modpow).
  *
  * Load dimension: 64x64->128 multiplication + carry chains (vs SHA-256's bit
- * ops / Blake2b's rotates / AES's table lookups). Pure Vatric, no 128-bit type
- * and no mulhi builtin: the high 64 bits of a*b are reconstructed from a
- * 32-bit split. Reduction uses restoring binary long division (shift +
- * conditional subtract), so it needs no bignum division routine either.
+ * ops / Blake2b's rotates / AES's table lookups). Batch 56: the full 128-bit
+ * product comes from the umulhi/umullo builtins (native `mul rcx`, C
+ * __uint128_t) instead of a 4x 32-bit-split reconstruction. Reduction uses
+ * restoring binary long division (shift + conditional subtract), so it needs no
+ * bignum division routine either. (The intrinsics are C/x86-only; the VM
+ * backend rejects them.)
  * Fixed 2048-bit odd modulus, e = 65537.
  *
  *   limbs: little-endian u64, NL = 32 (2048 bits).
@@ -22,33 +24,19 @@
 [u64; 32] RES;   /* accumulator */
 [u64; 64] PG;    /* full 4096-bit product */
 
-/* unsigned a < b, backend-independent: compare the top bits explicitly, then
- * signed `<` (which equals unsigned order once the top bits agree). Avoids the
- * sign-flip trick, whose result depends on whether the backend's `<` is signed
- * or unsigned for the flipped operands. */
+/* unsigned a < b, backend-independent and BRANCHLESS (so the inliner folds it
+ * into the callers as a few setcc ops instead of a ~90M-iteration function call
+ * in mul_full/mod_full). When the top bits differ, a<b iff a's top bit is 0;
+ * when they agree, signed `<` equals unsigned order. */
 u64 ult(u64 a, u64 b) {
     u64 ah = (a >> 63) & 1;
     u64 bh = (b >> 63) & 1;
-    if (ah != bh) {
-        if (ah == 0) { return 1; }
-        return 0;
-    }
-    if (a < b) { return 1; }
-    return 0;
+    u64 d = ah ^ bh;
+    u64 l = (a < b);
+    return ((ah ^ 1) & d) | (l & (d ^ 1));
 }
-u64 mullo(u64 a, u64 b) { return a * b; }
-u64 mulhi(u64 a, u64 b) {
-    u64 al = a & 0xFFFFFFFF;
-    u64 ah = (a >> 32) & 0xFFFFFFFF;
-    u64 bl = b & 0xFFFFFFFF;
-    u64 bh = (b >> 32) & 0xFFFFFFFF;
-    u64 ll = al * bl;
-    u64 lh = al * bh;
-    u64 hl = ah * bl;
-    u64 hh = ah * bh;
-    u64 mid = ((ll >> 32) & 0xFFFFFFFF) + (lh & 0xFFFFFFFF) + (hl & 0xFFFFFFFF);
-    return hh + ((lh >> 32) & 0xFFFFFFFF) + ((hl >> 32) & 0xFFFFFFFF) + ((mid >> 32) & 0xFFFFFFFF);
-}
+u64 mullo(u64 a, u64 b) { return umullo(a, b); }
+u64 mulhi(u64 a, u64 b) { return umulhi(a, b); }
 
 void cpy32(u64* dst, u64* src) {
     u64 i = 0;
