@@ -212,6 +212,16 @@ void xf_register(XTbl* tb, byte* name, byte* ret) {
     tb->nfn = tb->nfn + 1;
 }
 
+/* Batch 78: is `name` a top-level function (registered in the function table)? */
+u8 x_is_func(XTbl* tb, byte* name) {
+    u64 i = 0;
+    while (i < tb->nfn) {
+        if (lx::streq(tb->fnnames[i], name) != 0) { return 1; }
+        i = i + 1;
+    }
+    return 0;
+}
+
 /* Declared return type of function `name`, or 0 if unknown. */
 byte* xf_ret(XTbl* tb, byte* name) {
     u64 n = 0;
@@ -1702,7 +1712,9 @@ void emit_x86_addr(ce::Out* o, XLocals* t, ast::Expr* e, u64 nparams) {
         ast::Expr::Var(name) => {
             u64 off = xloc_find(t, name);
             if (off == 0) {
-                if (x_is_global(&t->tb, name) != 0) {
+                if (x_is_global(&t->tb, name) != 0 || x_is_func(&t->tb, name) != 0) {
+                    /* A global's address, or a function's code address (a
+                     * function VALUE is its address). Both are RIP-relative. */
                     ce::out_str(o, "    lea rax, [rip + ");
                     ce::out_str(o, name);
                     ce::out_str(o, "]\n");
@@ -2290,6 +2302,12 @@ void emit_x86_expr(ce::Out* o, XLocals* t, ast::Expr* e, u64 nparams) {
                                 ce::out_str(o, name);
                                 ce::out_str(o, "]\n");
                             }
+                        } else if (x_is_func(&t->tb, name) != 0) {
+                            /* Batch 78: a bare function name is a function VALUE
+                             * = the code address (RIP-relative lea). */
+                            ce::out_str(o, "    lea rax, [rip + ");
+                            ce::out_str(o, name);
+                            ce::out_str(o, "]\n");
                         } else {
                             ce::out_str(o, "    /* N1: unknown var */\n");
                         }
@@ -2971,6 +2989,40 @@ void x_argtmp_materialize(ce::Out* o, XLocals* t, u64 sarg, u64 sz) {
     }
 }
 
+/* Batch 78: load the 8-byte function value held in variable `name` into rax
+ * (a local/param slot or a global). Only touches rax, so it is safe to run
+ * AFTER the call arguments have been placed into their ABI registers. */
+void x_emit_fnval_into_rax(ce::Out* o, XLocals* t, byte* name) {
+    u64 off = xloc_find(t, name);
+    if (off != 0) {
+        ce::out_str(o, "    mov rax, [rbp - ");
+        ce::out_u64(o, off);
+        ce::out_str(o, "]\n");
+    } else if (x_is_global(&t->tb, name) != 0) {
+        ce::out_str(o, "    mov rax, [rip + ");
+        ce::out_str(o, name);
+        ce::out_str(o, "]\n");
+    } else {
+        ce::out_str(o, "    xor eax, eax\n");
+    }
+}
+
+/* Batch 78: `call rax` with the same 16-byte stack re-alignment as
+ * emit_aligned_call (used for indirect calls). */
+void emit_aligned_call_rax(ce::Out* o, XLocals* t) {
+    u64 pad = 0;
+    if ((t->pending_stack % 16) != 0) {
+        pad = 8;
+        ce::out_str(o, "    sub rsp, 8\n");
+        t->pending_stack = t->pending_stack + 8;
+    }
+    ce::out_str(o, "    call rax\n");
+    if (pad != 0) {
+        ce::out_str(o, "    add rsp, 8\n");
+        t->pending_stack = t->pending_stack - 8;
+    }
+}
+
 void emit_x86_call(ce::Out* o, XLocals* t, byte* name, ast::Expr** args,
                     u64 nargs, u64 nparams) {
     /* sret: if the callee returns a >16-byte struct, the caller passes a
@@ -2986,6 +3038,17 @@ void emit_x86_call(ce::Out* o, XLocals* t, byte* name, ast::Expr** args,
     }
     u64 areg_off = 0;
     if (sret != 0) { areg_off = 1; }
+    /* Batch 78: indirect call -- the callee is an 8-byte fn VALUE (a variable
+     * of fn type), not a named function. Its address is loaded into rax after
+     * the arguments are in place, then `call rax`. */
+    u8 indirect = 0;
+    if (x_is_func(&t->tb, name) == 0) {
+        byte* vt = xloc_type(t, name);
+        /* Vatric `&&` does not short-circuit; test vt != 0 before vt[0]. */
+        if (vt != 0) {
+            if (vt[0] == 'f' && vt[1] == 'n' && vt[2] == '(') { indirect = 1; }
+        }
+    }
     /* Number of args passed in registers (6, or 5 when one is the sret ptr). */
     u64 cap = xloc_max_args() - areg_off;
 
@@ -3031,7 +3094,8 @@ void emit_x86_call(ce::Out* o, XLocals* t, byte* name, ast::Expr** args,
             ce::out_str(o, "\n");
             t->pending_stack = t->pending_stack - 8;
         }
-        emit_aligned_call(o, t, name);
+        if (indirect != 0) { x_emit_fnval_into_rax(o, t, name); emit_aligned_call_rax(o, t); }
+        else { emit_aligned_call(o, t, name); }
         ce::out_str(o, "    mov rcx, [rbp - ");
         ce::out_u64(o, t->save_rcx);
         ce::out_str(o, "]\n");
@@ -3094,10 +3158,10 @@ void emit_x86_call(ce::Out* o, XLocals* t, byte* name, ast::Expr** args,
         t->pending_stack = t->pending_stack + 8;
     }
     /* rsp is now 16-aligned by construction (pad + stack args chosen above),
-     * with the first stack arg on top -- call directly. */
-    ce::out_str(o, "    call ");
-    ce::out_str(o, name);
-    ce::out_str(o, "\n");
+     * with the first stack arg on top -- call directly (or indirectly via rax,
+     * whose address load does not disturb rsp). */
+    if (indirect != 0) { x_emit_fnval_into_rax(o, t, name); ce::out_str(o, "    call rax\n"); }
+    else { ce::out_str(o, "    call "); ce::out_str(o, name); ce::out_str(o, "\n"); }
     /* Reload rcx (rax keeps the result), then drop stack args + pad + scratch. */
     ce::out_str(o, "    mov rcx, [rbp - ");
     ce::out_u64(o, t->save_rcx);

@@ -1,0 +1,17 @@
+/* Batch 78: function values + indirect calls (C and x86 backends; the VM
+ * backend rejects fn values with a clear error). Exercises: explicit fn-typed
+ * variable, inferred `var g = inc`, a fn-typed parameter, nested indirect
+ * calls, and function-pointer comparison. Expected result: 50. */
+i64 dbl(i64 x) { return x + x; }
+i64 inc(i64 x) { return x + 1; }
+i64 apply(fn(i64) -> i64 f, i64 x) { return f(x); }
+i64 main() {
+    fn(i64) -> i64 f = dbl;
+    var g = inc;
+    i64 r = f(3);
+    r = r + g(10);
+    r = r + apply(dbl, 5);
+    r = r + f(g(10));
+    if (f == dbl) { r = r + 1; }
+    return r;
+}

@@ -1,0 +1,10 @@
+/* Batch 78: a struct field may hold a function value; store a function, load
+ * it into a fn-typed local, and call indirectly. Expected result: 10. */
+struct Ops { fn(i64) -> i64 apply; }
+i64 dbl(i64 x) { return x + x; }
+i64 main() {
+    Ops o;
+    o.apply = dbl;
+    fn(i64) -> i64 h = o.apply;
+    return h(5);
+}

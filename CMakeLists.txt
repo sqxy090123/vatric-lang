@@ -303,6 +303,11 @@ add_test(NAME dup_generic
     COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_dup_generic.sh
     $<TARGET_FILE:vatricc>)
 
+# Batch 78: function values + indirect calls (fn).
+add_test(NAME fn_indirect
+    COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_fn_indirect.sh
+    $<TARGET_FILE:vatricc>)
+
 # Batch 77: function-pointer TYPE declarations (parser T1).
 add_test(NAME fn_type
     COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_fn_type.sh

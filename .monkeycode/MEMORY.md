@@ -1085,3 +1085,16 @@ future interactions.
   - **scripts/dev_relay.sh（快循环）**：`setup`（C 种子→mother→gen1，~10s）、`step`（gen1→gen2→gen3，原生定点 s1.s==s2.s，~1s，替换 gen1+备份+smoke）、`step --check-only`、`run FILE`。**只验证原生自举定点**（可能"自洽但错误"）；CI 守门 test_bootstrap.sh + test_native_bootstrap.sh 仍权威、合并前必跑。`VATR_TARGET=x86` + `VATR_OUT=X.s` 会自动 as+gcc 产出二进制 X（out 去掉 .s），无需手动 as/gcc。边界：新语法/codegen 语义变化使 gen1 编不了或定点破 → 跑 `setup`。
   - **踩坑**：dev_relay 的 step/setup 会 `selfhost_merge` 重生成 `std/compiler/selfhost.vatr`。做"改坏 std/ 验证边界"的测试后，必须**同时** `git checkout` 还原 std/ **和** selfhost.vatr（否则把含语法错误的 selfhost 提交上去——曾发生，已用后续 commit 修正）。CI 会自己重生成 selfhost，故坏提交不破坏门禁，但提交产物应保持一致。
   - **函数指针类型 T1（声明层）**：类型串 `fn(A,B)->R`。`p_typename` 在 IDENT `fn` 后跟 `(` 时解析（形参/返回类型）；`parse_stmt` 在语句首 `fn(` 时解析为本地声明（`fn` 非关键字，靠"语句首 fn(" 启发式）。三后端把它当 **8 字节**：cemit `out_ctype_base` 遇 `fn(` 前缀 emit `int64_t`；x_sizeof/size_of_type 对未知类型默认 8。**仅声明**（param/local/return 均可），调用/赋值/比较是 T2/T3。VM 上 fn 值就是 8 字节整数，真正间接调用需改 `src/vm/vatrvm.c`（延后）。
+
+[Project Knowledge Summary]
+- Date: 2026-12-20
+- Context: Batch 78 函数指针 T1（函数名作值）+ T2（间接调用）
+- Category: Parser / Backends
+- Instructions:
+  - **模型**：函数值 = 8 字节整数（代码地址），存在 int64_t/对应槽里（无 typedef 预扫）。不加新 AST 节点——按名在 infer/type/codegen 阶段解析（契合"无前向声明"）。`var f = funcname;` 由 `ivt_fntype` 从函数的 params/ret 构造 `fn(P..)->R` 类型（`infer_var_types` 现在带 arena 参数）。显式 `fn(A)->R f = func;` 直接用声明类型。
+  - **C 后端**：裸函数名发 `(int64_t)name`（`cemit_is_func`+`CEmitCtx.prog`）；间接调用发 `((R(*)(P..))(void*)(f))(args)`（`out_fncast` 解析 fn 类型串，处理嵌套括号深度）。fn 值一律当 int64_t，无需 typedef。
+  - **x86 后端**：`Var(函数名)` → `lea rax,[rip+name]`（addr 与 value 两条路径都加）；间接调用 → 参数就位后把 callee 载入 rax（只碰 rax，安全）再 `call rax`（复用现有参数 marshalling，寄存器/栈两条路径都处理）。`x_is_func` 扫 `XTbl.fnnames`。
+  - **VM**：函数值/间接调用无 CALL_INDIRECT → 编译期清晰报错（"not supported on the VM backend; compile with --target=c or x86"，走 `ctx->error_msg`）。需改 `src/vm/vatrvm.c` 才能支持，延后。
+  - **致命 Vatric 陷阱**：`&&`/`||` **不短路**！`p != 0 && p[0]` 在 p==0 时仍求值 `p[0]` → NULL 解引用（cemit 段错误就是这么来的）。所有空指针判断必须拆成独立 `if (p != 0) { ... }`。
+  - **限制**：成员调用语法 `o.apply(5)` 不支持（postfix 循环没有 member 后的 `(args)`）。结构体字段存 fn 值可用"存后取出再调"：`fn(i64)->i64 h = o.apply; h(5)`。函数指针比较 `f == add` 天然可用（int64 比较）。
+  - 测试：`tests/test_fn_type.sh`（声明）、`tests/test_fn_indirect.sh`（值+间接调用 native==C；VM 拒绝）。CTest 53。

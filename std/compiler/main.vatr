@@ -716,7 +716,7 @@ i32 main() {
     /* 2c.0b) Batch 71: type `var x = <struct-returning call>();` (empty `var`
      * type defaults to i64 in every backend otherwise). Before inlining so the
      * init is still a Call. No-op when there is no such decl. */
-    ast::infer_var_types(prog);
+    ast::infer_var_types(&a, prog);
 
     /* 2c.0c) Batch 74: main is either `i64 main()` or `i64 main(i64 argc,
      * byte** argv)`. Reject any other arity with a clear error (otherwise the C

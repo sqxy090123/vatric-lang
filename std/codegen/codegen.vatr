@@ -1492,7 +1492,22 @@ void emit_expr(VecU8* c, Ctx* ctx, ast::Expr* e) {
                 /* Not a local: a global (GLOAD by index). An unresolved name
                  * yields index 255, which the VM rejects, like the old
                  * slot-255 sentinel. */
-                emit_gload(c, ctx_global_index(ctx, name));
+                u64 gi = ctx_global_index(ctx, name);
+                if (gi == 255) {
+                    /* Batch 78: a bare function name is a function VALUE (its
+                     * code address), which the VM cannot model. Reject cleanly. */
+                    u64 ffi = func_lookup(ctx, name);
+                    if (ffi != 0xFFFFFFFFFFFFFFFF && ffi < ctx->nfuncs) {
+                        if (ctx->has_error == 0) {
+                            ctx->has_error = 1;
+                            ctx->error_msg = "function values (fn) are not supported on the VM backend; compile with --target=c or x86";
+                        }
+                        emit_u8(c, op_push_u64());
+                        emit_u64(c, 0);
+                        return;
+                    }
+                }
+                emit_gload(c, gi);
             }
         }
         ast::Expr::Binary(lhs, op, rhs) => {
@@ -1649,6 +1664,21 @@ void emit_expr(VecU8* c, Ctx* ctx, ast::Expr* e) {
                     ctx->error_msg = "v4 SIMD intrinsics are not supported on the VM backend; compile with --target=c or x86";
                 }
                 return;
+            }
+            /* Batch 78: indirect call through a fn-typed value has no VM
+             * lowering (no CALL_INDIRECT). Reject cleanly. */
+            u64 cslot = ctx_lookup(ctx, name);
+            if (cslot != 0xFFFFFFFF) {
+                byte* cty = ctx_type_of(ctx, cslot);
+                if (cty[0] == 'f' && cty[1] == 'n' && cty[2] == '(') {
+                    if (ctx->has_error == 0) {
+                        ctx->has_error = 1;
+                        ctx->error_msg = "indirect calls through fn values are not supported on the VM backend; compile with --target=c or x86";
+                    }
+                    emit_u8(c, op_push_u64());
+                    emit_u64(c, 0);
+                    return;
+                }
             }
             /* Externs (malloc/free) dispatch through the VM's native registry
              * via CALL_NATIVE; everything else is a normal Vatric CALL. */
