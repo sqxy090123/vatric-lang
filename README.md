@@ -361,9 +361,29 @@ i64 main() {
 
 **并行 SHA-256d 挖矿示例**（`examples/parallel_sha256d.vatr`，用法 `<s|p> <threads> <n>`）：每个 nonce 构造 64 字节块，算 SHA-256d，把摘要首字写入 `arr`；退出码为 `(校验和 + 7×命中数)&255`，串行/并行一致。N=100000 串行 51ms → 2 线程 26ms（1.96x）。`examples/parallel_sha256d.c` 是等价的 C 参考实现，交叉校验退出码一致（如 n=4000 均为 177）。
 
-**与 C 对比（软件 SHA-256d，N=200000，5 次中位，均 -O3）**：C 串行 101ms / p2 53ms；Vatric x86 串行 396ms / p2 219ms（约为 C 的 4.1x，双方都 ~2x 并行加速）。SHA-NI 变体待补。
+**与 C 对比（软件 SHA-256d，N=200000，5 次中位，均 -O3）**：C 串行 101ms / p2 53ms；Vatric x86 串行 396ms / p2 219ms（约为 C 的 4.1x，双方都 ~2x 并行加速）。
 
-**限制**：≤8 线程、静态分片（负载不均时会有拖尾）、仅 native/C、VM 不支持。`[byte;N]` 小元素数组在 C 后端不支持、x86 上不可靠——哈希等按 `u32` 字处理（见示例）。
+**SHA-NI 变体**（`examples/parallel_sha256d_shani.vatr`：`sha256rnds2` 轮 + `sha256msg1/2` 向量化消息扩展；线程安全：全局 K 只读、W 与 SHA-NI 状态为每次调用的局部变量）。N=100000，p2，2 核，5 次中位，均 -O3：
+
+| 版本 | 耗时 |
+|---|---|
+| Vatric 软件 SHA | 102ms |
+| Vatric SHA-NI | 68ms（比自身软件版快 ~1.5x） |
+| C 软件 SHA -O3 | 27ms |
+| C SHA-NI（朴素参考） | 426ms |
+
+四方校验和一致（n=4000 均为 177，串行==并行）。**如实结论**：SHA-NI 让 Vatric 提速 ~1.5x，但完整 SHA-256d 仍约 2.5x 慢于 C -O3 标量；此处的 C SHA-NI 是朴素参考实现（标量消息扩展 + extract 解包），未经调优，不代表 OpenSSL 级 C。Batch 55 的「SHA-NI 领先 C」是单块压缩微基准，不适用于完整 SHA-256d 流水线。
+
+**挖矿示例**（`examples/miner_demo.vatr`，端到端：args + parallel_for + SHA-NI）：
+
+```
+$ ./miner_demo --threads=2 --nonce-count=10000
+threads=2 total=10000 found=45 checksum=21408186748860
+```
+
+**Vatric 差异化定位（实测）**：多核并行与 C 持平（都 ~2x/2 核）；硬件原语路径（SHA-NI）让 Vatric 相对自身软件版提速 ~1.5x；但完整密码学流水线仍慢于优化 C（缺 GPR 全局寄存器分配）。普通标量负载追平 C 是当前目标。
+
+**限制**：≤8 线程、静态分片（负载不均时会有拖尾）、仅 native/C、VM 不支持。`[byte;N]` 小元素数组在 C 后端不支持、x86 上不可靠——哈希等按 `u32` 字处理（见示例）。本机仅 2 物理核，4+ 核扩展性需在更大机器验证。
 
 ## GPU 支持（骨架）
 

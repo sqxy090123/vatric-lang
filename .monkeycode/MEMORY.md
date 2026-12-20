@@ -1137,3 +1137,14 @@ future interactions.
   - **性能（2 核机器，CPU 密集，5 次中位）**：parallel_for N=100000 串行 389ms→p2 191ms（2.04x）；N=1e6 3772→1901ms（1.98x）；4/8 线程封顶 ~2x（2 物理核）。parallel SHA-256d N=1e5 串行 51ms→p2 26ms（1.96x）。
   - **C 对比（软件 SHA-256d，N=2e5，均 -O3）**：C p2=53ms vs Vatric x86 p2=219ms → Vatric 约 4.1x 慢（双方都 ~2x 并行）。C 参考实现 examples/parallel_sha256d.c 与 Vatric 校验和一致（n=4000 → 177），验证 SHA-256d 正确。
   - 测试：test_parallel_bench.sh（serial==parallel 校验和，抓 r10 回归）、test_parallel_sha256d.sh（serial==parallel；native==C；VM 拒绝）。CTest 57。
+
+[Project Knowledge Summary]
+- Date: 2026-12-20
+- Context: Batch 82 SHA-NI 并行挖矿 + 端到端示例
+- Category: Backends / Perf / Crypto
+- Instructions:
+  - **SHA-NI SHA-256d（线程安全）**：examples/parallel_sha256d_shani.vatr —— `sha256rnds2` 轮 + `sha256msg1/msg2`+palignr+paddd 向量化消息扩展。线程安全做法：全局 `K` 在 main 里 init 一次后只读（多线程只读不竞争），`W[64]` 与 SHA-NI 状态（S0/S1/MSG）为每次调用的局部。四方校验和一致（Vatric 软/ni、C 软/ni，n=4000 均 177）。
+  - **如实性能（N=1e5，p2，2 核，均 -O3）**：Vatric 软件 102ms、Vatric SHA-NI 68ms（自身 1.5x）、C 软件 27ms、C SHA-NI 朴素 426ms。结论：SHA-NI 让 Vatric 提速 ~1.5x，但完整 SHA-256d 仍 ~2.5x 慢于 C -O3 标量；C SHA-NI 参考是朴素实现（标量扩展+extract），不代表调优 C。Batch 55「SHA-NI 领先 C」仅限单块微基准，不适用完整流水线。
+  - **数字打印避免 `[byte;N]`**：C 后端不支持 1 字节元素数组。miner_demo 用"最高 10 幂"分解 + print_digit(10 分支 __vatr_print 字面量) 打印 i64，全程不建字节缓冲。
+  - **miner_demo**：args.vatr 解析 `--threads/--nonce-count/--nonce-start`（SliceByte + parse_i64），parallel_for+SHA-NI，输出 `threads=.. total=.. found=.. checksum=..`，确定性，native==C，VM 拒绝。
+  - 测试：test_parallel_shani.sh（四方一致+串并一致）、test_miner_demo.sh（确定性+native==C+VM 拒绝）。CTest 59。
