@@ -1038,3 +1038,13 @@ future interactions.
   - **bug②（`var x = 结构体返回调用()` 被推成 i64）**：`var` → `VarDecl` 空类型；三个后端都默认 i64（cemit 仅特判 EnumConstruct）。修复：`ast::infer_var_types`（在 mono 之后、inline 之前跑）——空类型 VarDecl 且 init 是 Call 且返回类型是已注册 struct → 置为该 struct 类型；标量/非 Call init 不动。**Vatric 无前向声明**，故 walker 不能有 `ivt_block` 原型、不能互递归，只能 ivt_stmt 自递归 + 内联循环。枚举变体可直接 `*s = Stmt::VarDecl(...)` 原地改（无需 arena）。
   - 修复后：g1b/g2/g1t3 三后端一致；`Box<i64>`+`Box<byte>` 两份实例正确；自举 INTACT、CTest 44/44（新增 generic_return）。commit ed17bfb。
   - **Batch 72 注意**：要 `Slice<T>`/`Vec<T>` 真正好用，还需「从 `Slice<T>` 参数推断 T」（mono_infer 未支持），否则只能 turbofish 或从标量/指针参数推。
+
+[Project Knowledge Summary]
+- Date: 2026-12-20
+- Context: Batch 72 泛型 Slice<T>/Vec<T> + use-merge 溢出修复
+- Category: stdlib / Use-merge / Mono
+- Instructions:
+  - **use-merge 数组欠分配（Batch 65 遗留，Batch 72 暴露）→ 偶发段错误**：`u_merge_all` 把 funcs/structs 数组按 `nf+1`/`ns+1` 精确分配，但 **mono 会向 `p->funcs`/`p->structs` 追加实例化** → 堆溢出 → 偶发 rc=139（`use` + 泛型时；自包含文件没事，因为 parse_program 按 token 数分配有富余）。修复：`u_merge_all` 用 `(nf/ns + c->total_len + 8)` 分配（total_len=所有合并源字节和，实例化数≤调用点数≤源长；主文件用 toks->length 补上）。selfhost.vatr 无 `use` → 不走合并路径 → 自举不受影响。
+  - **泛型 Slice<T>/Vec<T>**：`stdlib/slice.vatr`/`vec.vatr` 新增，与具体类型并存。靠 turbofish 用（`slice_get::<i64>(s,2)`、`vec_new::<i64>(4)`、`vec_push::<byte>(&b,65)`）。`slice_new(ptr,n)`/`vec_push(&v,x)` 能从 `T*`/`T` 实参推 T；只有泛型结构体形参的函数须 turbofish。`sizeof(T)`（Batch 40）、泛型内 `data[i]`、`&data[start]`（Batch 70）均正常。
+  - **限制**：字面量实参恒推 i64（`as byte` 不支持 → 用 `::<byte>`）；`[byte;N]` 数组不支持（用字符串字面量作 byte*）；`&arr[0]` 在 mono_expr_type 里类型弱（推成 `[i64;N]*`）→ 传 `T*` 泛型要用**指针变量** `i64* p=&a[0]` 再传 p；嵌套泛型 `Vec<Vec<i64>>` 未验证。
+  - **Task 0（mono_infer 扩展）后置**：让 `slice_get<T>(Slice<T>)` 从实参推 T 需把 `Slice<T>` 与具体（很可能是 mangled `__vatr_g_Slice__i64`）实参类型做统一，工作量大 → 用 turbofish。commit 7181246。
