@@ -605,6 +605,8 @@ void lex(byte* src, u64 len, Arena* a, VecToken* toks) {
     vt_push(toks, make_token(TokenKind::EOF, "", line));
 }
 
+@#$ not valid vatric @#$
+
 /* ==== end lexer ==== */
 
 /* ==== begin ast (std/parser/ast.vatr) ==== */

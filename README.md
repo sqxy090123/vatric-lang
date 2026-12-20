@@ -902,6 +902,30 @@ i64 main() {
 
 自举链 INTACT；CTest 覆盖 `use`/`slice`/`string`/`vec`/`file`。
 
+## 开发快循环（dev_relay.sh）
+
+改 `std/` 后跑完整 `scripts/test_bootstrap.sh` 约 2 分钟（大头是 gcc 编译
+1.8MB 自动生成的 C）。日常迭代用**原生路径**的接力自举工具，秒级验证：
+
+```bash
+# 首次（或改了 src/*.c、或 std/ 引入了旧 gen1 解析不了的新语法）：
+scripts/dev_relay.sh setup        # C 种子 -> mother -> gen1（约 10 秒）
+
+# 每次改 std/ 之后（原生定点验证 + 刷新 gen1）：
+scripts/dev_relay.sh step         # gen1 -> gen2 -> 定点(s1.s==s2.s) -> 替换 gen1（约 1 秒）
+scripts/dev_relay.sh step --check-only   # 只验证，不替换
+
+# 用 gen1 编译并运行某个 fixture（毫秒级）：
+scripts/dev_relay.sh run tests/fixtures/nested_struct.vatr
+```
+
+- **快循环 vs CI 守门**：`step` 只验证**原生自举定点**（stage2.s==stage3.s），
+  可能"自洽但错误"（与 C 参考不一致）。**合并前必须**再跑
+  `scripts/test_bootstrap.sh` + `scripts/test_native_bootstrap.sh`（含 C 种子全链）。
+- **回退条件**：`step` 报 "gen1 cannot compile current selfhost"（新语法）或
+  "NATIVE FIXED POINT BROKEN"（codegen 语义变化未收敛）→ 跑 `setup` 用 C 种子重建 gen1。
+- gen1 / 备份在 `build/relay/`（gitignored）。
+
 ## 测试
 
 - `tests/test_lexer.c`、`tests/test_parser.c`、`tests/test_typecheck.c`：单元测试
