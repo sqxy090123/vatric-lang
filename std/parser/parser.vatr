@@ -470,6 +470,28 @@ ast::Expr* parse_primary(Parser* p) {
                 p_expect(p, lx::TokenKind::RBRACKET, "expected ']' after index");
                 if (p->failed != 0) { return 0; }
                 e = ast::new_index(p->a, e, idx);
+            } else if (p_check(p, lx::TokenKind::LPAREN) != 0) {
+                /* Batch 79: call through an arbitrary callee expression, e.g. a
+                 * member `o.apply(5)` (indirect call of the field's fn value).
+                 * A bare name followed by `(` is already handled as Call in
+                 * parse_primary, so this only fires for member/index/paren
+                 * callees. */
+                p_advance(p); /* '(' */
+                ast::Expr** cargs = ast::new_expr_array(p->a, call_arg_cap());
+                u64 cn = 0;
+                if (p_check(p, lx::TokenKind::RPAREN) == 0) {
+                    while (true) {
+                        ast::Expr* a = parse_expr(p);
+                        if (p->failed != 0) { return 0; }
+                        cargs[cn] = a;
+                        cn = cn + 1;
+                        if (p_match(p, lx::TokenKind::COMMA) != 0) { continue; }
+                        break;
+                    }
+                }
+                p_expect(p, lx::TokenKind::RPAREN, "expected ')' after call arguments");
+                if (p->failed != 0) { return 0; }
+                e = ast::new_call_expr(p->a, e, cargs, cn);
             } else {
                 if (lx::lex_tok_is_as(p_peek(p)) != 0) {
                     /* `expr as type` -- a cast. `as` is a contextual keyword

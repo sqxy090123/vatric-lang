@@ -651,6 +651,10 @@ enum Expr {
     EnumAsInt(Expr*),
     AsCast(Expr*, byte*)   
 ,
+    CallExpr(Expr*, Expr**, u64),   
+
+
+
     Path(byte**, u64, Expr**, u64),
     ArrayLit(Expr**, u64)   
 
@@ -835,6 +839,12 @@ Expr** new_expr_array(Arena* a, u64 cap) {
 Expr* new_call(Arena* a, byte* name, Expr** args, u64 nargs) {
     Expr* e = arena_alloc(a, node_sz());
     *e = Expr::Call(name, args, nargs);
+    return e;
+}
+
+Expr* new_call_expr(Arena* a, Expr* callee, Expr** args, u64 nargs) {
+    Expr* e = arena_alloc(a, node_sz());
+    *e = Expr::CallExpr(callee, args, nargs);
     return e;
 }
 
@@ -4366,6 +4376,28 @@ Expr* parse_primary(Parser* p) {
                 p_expect(p, TokenKind::RBRACKET, "expected ']' after index");
                 if (p->failed != 0) { return 0; }
                 e = new_index(p->a, e, idx);
+            } else if (p_check(p, TokenKind::LPAREN) != 0) {
+                
+
+
+
+
+                p_advance(p); 
+                Expr** cargs = new_expr_array(p->a, call_arg_cap());
+                u64 cn = 0;
+                if (p_check(p, TokenKind::RPAREN) == 0) {
+                    while (true) {
+                        Expr* a = parse_expr(p);
+                        if (p->failed != 0) { return 0; }
+                        cargs[cn] = a;
+                        cn = cn + 1;
+                        if (p_match(p, TokenKind::COMMA) != 0) { continue; }
+                        break;
+                    }
+                }
+                p_expect(p, TokenKind::RPAREN, "expected ')' after call arguments");
+                if (p->failed != 0) { return 0; }
+                e = new_call_expr(p->a, e, cargs, cn);
             } else {
                 if (lex_tok_is_as(p_peek(p)) != 0) {
                     
@@ -8275,6 +8307,16 @@ void emit_struct_copy(VecU8* c, Ctx* ctx, u64 size) {
 void emit_expr(VecU8* c, Ctx* ctx, Expr* e) {
     if (e == 0) { return; }
     match (*e) {
+        Expr::CallExpr(callee, args, nargs) => {
+            
+            if (ctx->has_error == 0) {
+                ctx->has_error = 1;
+                ctx->error_msg = "member/expression calls (CallExpr) are not supported on the VM backend; compile with --target=c or x86";
+            }
+            emit_u8(c, op_push_u64());
+            emit_u64(c, 0);
+            return;
+        }
         Expr::IntLit(v) => {
             emit_u8(c, op_push_i64());
             emit_i64(c, v);
@@ -10681,6 +10723,51 @@ void emit_c_vintrin(CEmitCtx* cx, Out* o, byte* name, Expr** args, u64 nargs) {
 }
 
 
+
+byte* cemit_struct_field_type(CEmitCtx* cx, byte* bt, u64 blen, byte* fname) {
+    if (cx->prog == 0) { return 0; }
+    u64 i = 0;
+    while (i < cx->prog->nstructs) {
+        StructDef* sd = cx->prog->structs[i];
+        u64 nl = 0; while (sd->name[nl] != 0) { nl = nl + 1; }
+        u8 same = 1;
+        if (nl != blen) { same = 0; }
+        else {
+            u64 k = 0;
+            while (k < blen) { if (sd->name[k] != bt[k]) { same = 0; } k = k + 1; }
+        }
+        if (same != 0) {
+            u64 f = 0;
+            while (f < sd->nfields) {
+                if (streq_eq(sd->fields[f].name, fname) != 0) { return sd->fields[f].ty; }
+                f = f + 1;
+            }
+            return 0;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+
+
+
+byte* cemit_expr_type(CEmitCtx* cx, Expr* e) {
+    if (e == 0) { return 0; }
+    match (*e) {
+        Expr::Var(name) => { return cectx_var_type(cx, name); }
+        Expr::Member(b, field, is_dot) => {
+            byte* bt = cemit_expr_type(cx, b);
+            if (bt == 0) { return 0; }
+            u64 n = 0; while (bt[n] != 0) { n = n + 1; }
+            u64 stars = 0; while (n > stars && bt[n - 1 - stars] == '*') { stars = stars + 1; }
+            return cemit_struct_field_type(cx, bt, n - stars, field);
+        }
+        _ => { return 0; }
+    }
+}
+
+
 void emit_c_expr(CEmitCtx* cx, Out* o, Expr* e) {
     if (e == 0) { return; }
     match (*e) {
@@ -10845,13 +10932,53 @@ void emit_c_expr(CEmitCtx* cx, Out* o, Expr* e) {
                 }
             }
         }
+        Expr::CallExpr(callee, args, nargs) => {
+            
+
+
+
+            byte* cty = cemit_expr_type(cx, callee);
+            u8 is_fn = 0;
+            if (cty != 0) { if (cty[0] == 'f' && cty[1] == 'n' && cty[2] == '(') { is_fn = 1; } }
+            if (is_fn != 0) {
+                out_str(o, "((");
+                out_fncast(cx, o, cty);
+                out_str(o, ")");
+                out_str(o, "(void*)(");
+                emit_c_expr(cx, o, callee);
+                out_str(o, "))(");
+                u64 j = 0;
+                while (j < nargs) {
+                    if (j > 0) { out_str(o, ", "); }
+                    emit_c_expr(cx, o, args[j]);
+                    j = j + 1;
+                }
+                out_str(o, ")");
+            } else {
+                emit_c_expr(cx, o, callee);
+                out_str(o, "(");
+                u64 j = 0;
+                while (j < nargs) {
+                    if (j > 0) { out_str(o, ", "); }
+                    emit_c_expr(cx, o, args[j]);
+                    j = j + 1;
+                }
+                out_str(o, ")");
+            }
+        }
         Expr::AddrOf(inner) => {
             out_str(o, "&");
             emit_c_expr(cx, o, inner);
         }
         Expr::Deref(inner) => {
             out_str(o, "*");
-            emit_c_expr(cx, o, inner);
+            
+
+
+            match (*inner) {
+                Expr::IntLit(_) => { out_str(o, "((int64_t*)("); emit_c_expr(cx, o, inner); out_str(o, "))"); }
+                _ => { emit_c_expr(cx, o, inner); }
+            }
         }
         Expr::Neg(inner) => {
             
@@ -10892,7 +11019,12 @@ void emit_c_expr(CEmitCtx* cx, Out* o, Expr* e) {
             out_str(o, field);
         }
         Expr::Index(base, idx) => {
-            emit_c_expr(cx, o, base);
+            
+
+            match (*base) {
+                Expr::IntLit(_) => { out_str(o, "((int64_t*)("); emit_c_expr(cx, o, base); out_str(o, "))"); }
+                _ => { emit_c_expr(cx, o, base); }
+            }
             out_str(o, "[");
             emit_c_expr(cx, o, idx);
             out_str(o, "]");
@@ -14030,6 +14162,36 @@ void emit_x86_expr(Out* o, XLocals* t, Expr* e, u64 nparams) {
                 emit_x86_vintrin(o, t, name, args, nargs, nparams);
             } else {
                 emit_x86_call(o, t, name, args, nargs, nparams);
+            }
+        }
+        Expr::CallExpr(callee, args, nargs) => {
+            
+
+
+
+            if (nargs > 6) {
+                out_str(o, "    \n    xor eax, eax\n");
+            } else {
+                out_str(o, "    mov [rbp - "); out_u64(o, t->save_rcx); out_str(o, "], rcx\n");
+                u64 ci = 0;
+                while (ci < nargs) {
+                    emit_x86_expr(o, t, args[ci], nparams);
+                    out_str(o, "    push rax\n");
+                    t->pending_stack = t->pending_stack + 8;
+                    ci = ci + 1;
+                }
+                ci = nargs;
+                while (ci > 0) {
+                    ci = ci - 1;
+                    out_str(o, "    pop "); out_str(o, X_ARGREG(ci)); out_str(o, "\n");
+                    t->pending_stack = t->pending_stack - 8;
+                }
+                emit_x86_expr(o, t, callee, nparams);
+                u64 cpad = 0;
+                if ((t->pending_stack % 16) != 0) { cpad = 8; out_str(o, "    sub rsp, 8\n"); t->pending_stack = t->pending_stack + 8; }
+                out_str(o, "    call rax\n");
+                if (cpad != 0) { out_str(o, "    add rsp, 8\n"); t->pending_stack = t->pending_stack - 8; }
+                out_str(o, "    mov rcx, [rbp - "); out_u64(o, t->save_rcx); out_str(o, "]\n");
             }
         }
         Expr::Binary(lhs, op, rhs) => {

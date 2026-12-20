@@ -2422,6 +2422,36 @@ void emit_x86_expr(ce::Out* o, XLocals* t, ast::Expr* e, u64 nparams) {
                 emit_x86_call(o, t, name, args, nargs, nparams);
             }
         }
+        ast::Expr::CallExpr(callee, args, nargs) => {
+            /* Batch 79: call through a callee expression (e.g. member
+             * `o.apply(5)`). Register path (<=6 args): evaluate the args, pop
+             * them into the ABI registers, then evaluate the callee (only rax
+             * for a Var/Member callee) and `call rax`. */
+            if (nargs > 6) {
+                ce::out_str(o, "    /* CallExpr: >6 args unsupported on x86 */\n    xor eax, eax\n");
+            } else {
+                ce::out_str(o, "    mov [rbp - "); ce::out_u64(o, t->save_rcx); ce::out_str(o, "], rcx\n");
+                u64 ci = 0;
+                while (ci < nargs) {
+                    emit_x86_expr(o, t, args[ci], nparams);
+                    ce::out_str(o, "    push rax\n");
+                    t->pending_stack = t->pending_stack + 8;
+                    ci = ci + 1;
+                }
+                ci = nargs;
+                while (ci > 0) {
+                    ci = ci - 1;
+                    ce::out_str(o, "    pop "); ce::out_str(o, X_ARGREG(ci)); ce::out_str(o, "\n");
+                    t->pending_stack = t->pending_stack - 8;
+                }
+                emit_x86_expr(o, t, callee, nparams);
+                u64 cpad = 0;
+                if ((t->pending_stack % 16) != 0) { cpad = 8; ce::out_str(o, "    sub rsp, 8\n"); t->pending_stack = t->pending_stack + 8; }
+                ce::out_str(o, "    call rax\n");
+                if (cpad != 0) { ce::out_str(o, "    add rsp, 8\n"); t->pending_stack = t->pending_stack - 8; }
+                ce::out_str(o, "    mov rcx, [rbp - "); ce::out_u64(o, t->save_rcx); ce::out_str(o, "]\n");
+            }
+        }
         ast::Expr::Binary(lhs, op, rhs) => {
             /* && and || need SHORT-CIRCUIT evaluation (the rhs must not run
              * when the lhs already decides the result), so they get control

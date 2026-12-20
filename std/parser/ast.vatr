@@ -42,6 +42,10 @@ enum Expr {
     EnumAsInt(Expr*),
     AsCast(Expr*, byte*)   /* `expr as ty` -- carries the target type; codegen
                             * lowers f64<->i64 (F2I/I2F) or pass-through */,
+    CallExpr(Expr*, Expr**, u64),   /* Batch 79: general call `callee(args)`
+                                     * (e.g. a member `o.apply(5)`); callee is
+                                     * an arbitrary expression whose value is a
+                                     * fn pointer. */
     Path(byte**, u64, Expr**, u64),
     ArrayLit(Expr**, u64)   /* `{ e0, e1, ... }` -- an array initialiser. It only
                              * ever appears as a VarDecl init; each backend lowers
@@ -226,6 +230,12 @@ Expr** new_expr_array(mem::Arena* a, u64 cap) {
 Expr* new_call(mem::Arena* a, byte* name, Expr** args, u64 nargs) {
     Expr* e = mem::arena_alloc(a, node_sz());
     *e = Expr::Call(name, args, nargs);
+    return e;
+}
+
+Expr* new_call_expr(mem::Arena* a, Expr* callee, Expr** args, u64 nargs) {
+    Expr* e = mem::arena_alloc(a, node_sz());
+    *e = Expr::CallExpr(callee, args, nargs);
     return e;
 }
 

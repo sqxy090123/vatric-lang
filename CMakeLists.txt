@@ -94,6 +94,12 @@ add_test(NAME shortcircuit
     COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_shortcircuit.sh
     $<TARGET_FILE:vatricc> $<TARGET_FILE:vatrvm>)
 
+# Member call syntax `o.field(args)` (indirect call of a fn field, incl. a
+# nested member chain). Runs on native+C; the VM backend rejects it.
+add_test(NAME fn_member
+    COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_fn_member.sh
+    $<TARGET_FILE:vatricc>)
+
 # Top-level named constants (`const NAME = <expr>;`) on the self-hosted
 # compiler: the value is inlined to an IntLit, so consts.vatr must exit 42 on
 # the native, C and VM backends. (The LLVM seed only supports local `const`.)

@@ -663,6 +663,51 @@ void emit_c_vintrin(CEmitCtx* cx, Out* o, byte* name, ast::Expr** args, u64 narg
     out_str(o, ")");
 }
 
+/* Batch 79: declared type of struct field `fname` on the struct whose name is
+ * bt[0..blen). Returns 0 if not found. */
+byte* cemit_struct_field_type(CEmitCtx* cx, byte* bt, u64 blen, byte* fname) {
+    if (cx->prog == 0) { return 0; }
+    u64 i = 0;
+    while (i < cx->prog->nstructs) {
+        ast::StructDef* sd = cx->prog->structs[i];
+        u64 nl = 0; while (sd->name[nl] != 0) { nl = nl + 1; }
+        u8 same = 1;
+        if (nl != blen) { same = 0; }
+        else {
+            u64 k = 0;
+            while (k < blen) { if (sd->name[k] != bt[k]) { same = 0; } k = k + 1; }
+        }
+        if (same != 0) {
+            u64 f = 0;
+            while (f < sd->nfields) {
+                if (streq_eq(sd->fields[f].name, fname) != 0) { return sd->fields[f].ty; }
+                f = f + 1;
+            }
+            return 0;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+/* Batch 79: best-effort declared type of an expression, enough to resolve a
+ * member-call callee's fn type (`o.apply` -> "fn(i64)->i64"). Returns 0 when
+ * unknown. */
+byte* cemit_expr_type(CEmitCtx* cx, ast::Expr* e) {
+    if (e == 0) { return 0; }
+    match (*e) {
+        ast::Expr::Var(name) => { return cectx_var_type(cx, name); }
+        ast::Expr::Member(b, field, is_dot) => {
+            byte* bt = cemit_expr_type(cx, b);
+            if (bt == 0) { return 0; }
+            u64 n = 0; while (bt[n] != 0) { n = n + 1; }
+            u64 stars = 0; while (n > stars && bt[n - 1 - stars] == '*') { stars = stars + 1; }
+            return cemit_struct_field_type(cx, bt, n - stars, field);
+        }
+        _ => { return 0; }
+    }
+}
+
 /* Emit a C expression from an AST Expr node (subset: no structs/pointers yet). */
 void emit_c_expr(CEmitCtx* cx, Out* o, ast::Expr* e) {
     if (e == 0) { return; }
@@ -826,6 +871,40 @@ void emit_c_expr(CEmitCtx* cx, Out* o, ast::Expr* e) {
                     }
                     out_str(o, ")");
                 }
+            }
+        }
+        ast::Expr::CallExpr(callee, args, nargs) => {
+            /* Batch 79: general call through a callee expression (e.g. a member
+             * `o.apply(5)`). The callee is a fn value held in an 8-byte slot; if
+             * its declared type is fn(...), cast it to the right function
+             * pointer type before the call. */
+            byte* cty = cemit_expr_type(cx, callee);
+            u8 is_fn = 0;
+            if (cty != 0) { if (cty[0] == 'f' && cty[1] == 'n' && cty[2] == '(') { is_fn = 1; } }
+            if (is_fn != 0) {
+                out_str(o, "((");
+                out_fncast(cx, o, cty);
+                out_str(o, ")");
+                out_str(o, "(void*)(");
+                emit_c_expr(cx, o, callee);
+                out_str(o, "))(");
+                u64 j = 0;
+                while (j < nargs) {
+                    if (j > 0) { out_str(o, ", "); }
+                    emit_c_expr(cx, o, args[j]);
+                    j = j + 1;
+                }
+                out_str(o, ")");
+            } else {
+                emit_c_expr(cx, o, callee);
+                out_str(o, "(");
+                u64 j = 0;
+                while (j < nargs) {
+                    if (j > 0) { out_str(o, ", "); }
+                    emit_c_expr(cx, o, args[j]);
+                    j = j + 1;
+                }
+                out_str(o, ")");
             }
         }
         ast::Expr::AddrOf(inner) => {

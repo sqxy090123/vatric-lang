@@ -1444,6 +1444,16 @@ void emit_struct_copy(VecU8* c, Ctx* ctx, u64 size) {
 void emit_expr(VecU8* c, Ctx* ctx, ast::Expr* e) {
     if (e == 0) { return; }
     match (*e) {
+        ast::Expr::CallExpr(callee, args, nargs) => {
+            /* Batch 79: general/member calls have no VM lowering. */
+            if (ctx->has_error == 0) {
+                ctx->has_error = 1;
+                ctx->error_msg = "member/expression calls (CallExpr) are not supported on the VM backend; compile with --target=c or x86";
+            }
+            emit_u8(c, op_push_u64());
+            emit_u64(c, 0);
+            return;
+        }
         ast::Expr::IntLit(v) => {
             emit_u8(c, op_push_i64());
             emit_i64(c, v);
