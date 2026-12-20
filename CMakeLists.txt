@@ -293,6 +293,11 @@ add_test(NAME main_args
     COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_main_args.sh
     $<TARGET_FILE:vatricc>)
 
+# Batch 75: stdlib/args.vatr (native+C; VM has no argv).
+add_test(NAME args
+    COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_args.sh
+    $<TARGET_FILE:vatricc>)
+
 # Batch 73: use + generics boundary (generic fn/struct used across modules).
 add_test(NAME use_generic
     COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_use_generic.sh

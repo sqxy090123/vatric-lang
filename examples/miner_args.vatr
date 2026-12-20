@@ -1,0 +1,17 @@
+/* Batch 75 example: parse mining CLI flags with stdlib/args (no actual mining).
+ *   ./prog --pool=stratum://host:3333 --wallet=0xabc --threads 4 --verbose
+ * Prints the parsed pool/wallet/threads; returns 0. */
+use "../stdlib/args.vatr";
+i64 main(i64 argc, byte** argv) {
+    SliceByte pool = args_get_value(argc, argv, slice_byte_cstr("--pool"));
+    SliceByte wallet = args_get_value(argc, argv, slice_byte_cstr("--wallet"));
+    SliceByte threads = args_get_value(argc, argv, slice_byte_cstr("--threads"));
+    __vatr_print("pool=");
+    if (pool.len > 0) { __vatr_print(pool.data); }
+    __vatr_print("\nwallet=");
+    if (wallet.len > 0) { __vatr_print(wallet.data); }
+    __vatr_print("\nthreads=");
+    if (threads.len > 0) { __vatr_print(threads.data); }
+    __vatr_print("\n");
+    return 0;
+}

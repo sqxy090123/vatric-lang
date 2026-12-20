@@ -1,0 +1,19 @@
+/* Batch 75: stdlib/args.vatr. Run with: --verbose --threads=4 first_arg
+ * argc=4; args_get(1)="--verbose"(9); has_flag("--verbose")=1;
+ * get_value("--threads")="4"(49). Also get_value("--pool") absent -> len 0.
+ * Return: (args_get(1).len) + has_flag*100 + get_value("--threads").data[0]
+ *         + get_value("--pool").len  = 9 + 100 + 52 + 0 = 161 &0xFF=161. */
+use "../../stdlib/args.vatr";
+i64 main(i64 argc, byte** argv) {
+    SliceByte a1 = args_get(argc, argv, 1);
+    i64 has = args_has_flag(argc, argv, slice_byte_cstr("--verbose"));
+    SliceByte th = args_get_value(argc, argv, slice_byte_cstr("--threads"));
+    SliceByte pool = args_get_value(argc, argv, slice_byte_cstr("--pool"));
+    i64 alen = 0;
+    alen = alen + a1.len;
+    byte th0 = 0;
+    if (th.len > 0) { th0 = th.data[0]; }
+    i64 plen = 0;
+    plen = plen + pool.len;
+    return alen + (has * 100) + th0 + plen;
+}
