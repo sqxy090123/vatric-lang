@@ -1017,3 +1017,13 @@ future interactions.
   - **文件 IO 只有 native/C**：VM（vatrvm 解释器）无文件系统、不能调 libc（fopen 等），`file_read_all` 在 VM 上返回错值。故 file 测试只断言 native==C；VM 跳过。
   - **libc 文件函数可不声明直接用**（fopen/fread/fwrite/fclose 在 C prelude 已声明；native 直接链接 libc）。但 **fseek/ftell 未在 prelude**，不声明则 C 报 implicit-declaration 警告且返回值按 int 处理（可能截断）。在 file.vatr 里 `extern i64 fseek/ftell` 让 Vatric 类型检查按 i64 处理（C 后端不 emit 用户 extern，故仍有无害警告；不改 prelude 以免波及所有程序）。
   - **`extern` 在 `use` 模块里**：合并后作为 FuncDecl 进入程序，Vatric 类型检查生效；但 C 后端不额外 emit（依赖 prelude）。重复 extern 与 prelude 同名同签名无冲突，**签名不一致会冲突**（fopen 的 byte* vs const char* 即冲突）——故只声明 prelude 没有的 fseek/ftell。
+
+[Project Knowledge Summary]
+- Date: 2026-12-20
+- Context: Batch 70 修 native ABI（纠正 Batch 67 的误判）
+- Category: Backend / ABI / Compiler
+- Instructions:
+  - **纠正**：Batch 67 记的「native 结构体按值参数跨调用被 clobber（bug②）」**不存在**——结构体按值参数在 native 里正确溢出到栈（s1/s3/s5 全部正确）。当时 stdlib 需要规避的其实是 **bug③（结构体返回当实参）**。之前 MEMORY 里「规避②」应读作「规避③」。
+  - **bug③ 真实根因**：≤16 字节结构体返回，callee emit `lea rax,[rbp-32]`——**指向自己已销毁栈帧的悬垂指针**（不是 sret 缓冲重叠）。>16 字节走 sret（caller 缓冲，正确）。d1/d2（make().a / P q=make()）能对，只因在下一帧覆盖前立即读取；`dup(make(7))` 里 dup 序言覆盖后才读 → 垃圾。**修复（方案1，caller 侧物化）**：`emit_x86_call` 对每个「结构体返回调用」实参，调用返回后立刻把 sizeof 字节从 [rax] 拷进**每实参独立帧槽**（XLocals.argtmp_base/argtmp_sz，帧预留 8*max_ss），传该槽地址。同时修了「多个 >16 结构体实参共用 sret_tmp」的隐患。
+  - **bug① 指针算术**：`p + n`（typed pointer）不按 sizeof(*p) 缩放。**影响 native + VM 两个后端**（任务原以为只 native）；C 天然正确。**修复（方案2，后端局部，因 AST 无 per-expr resolved type，方案1 的 AST pass 不可行）**：x86 在 Binary ADD/SUB 对指针 lhs 走 `imul rcx,stride`（绕过 imm/mem/general 快路径）；VM 用 expr_type+elem_stride 同理。**坑：VM 的 `expr_type(Index)` 返回 base(指针)类型而非元素类型**，故 VM 侧必须排除 Index/Deref lhs（否则 `p[0]+p[1]` 被错误缩放，shortcircuit/prefetch 回归）。byte*/u8*（stride 1）不缩放。
+  - 两修复均：自举 INTACT、CTest 43/43、crypto 内核无回归（Blake2b 102→101、RSA 128→127、SHA 231→231）。commit 11e37d6（③）、09581d6（①）。
