@@ -11486,7 +11486,13 @@ void emit_c_program(Out* o, Program* prog) {
     
 
 
-    out_str(o, "extern long write(int, const void*, unsigned long);\n\n");
+    out_str(o, "extern long write(int, const void*, unsigned long);\n");
+    
+
+
+
+    out_str(o, "extern int pthread_create(unsigned long*, void*, long, void*);\n");
+    out_str(o, "extern int pthread_join(unsigned long, void**);\n\n");
     
 
 

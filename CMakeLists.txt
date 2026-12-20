@@ -100,6 +100,11 @@ add_test(NAME fn_member
     COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_fn_member.sh
     $<TARGET_FILE:vatricc>)
 
+# parallel_for (stdlib/parallel.vatr, pthreads): parallel checksum == serial.
+add_test(NAME parallel_for
+    COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_parallel.sh
+    $<TARGET_FILE:vatricc>)
+
 # Top-level named constants (`const NAME = <expr>;`) on the self-hosted
 # compiler: the value is inlined to an IntLit, so consts.vatr must exit 42 on
 # the native, C and VM backends. (The LLVM seed only supports local `const`.)

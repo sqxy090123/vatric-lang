@@ -1427,7 +1427,13 @@ void emit_c_program(Out* o, ast::Program* prog) {
     /* write(2) backs __vatr_print: <stdio.h> can't be included (its EOF macro
      * collides with Vatric's EOF token kind), so stdout/fputs are unavailable.
      * A raw write(1, ...) to fd 1 needs no header. */
-    out_str(o, "extern long write(int, const void*, unsigned long);\n\n");
+    out_str(o, "extern long write(int, const void*, unsigned long);\n");
+    /* pthread (stdlib/thread.vatr): the 3rd arg is a function pointer, but the
+     * C backend passes fn values as int64_t, so declare it as `long` (same
+     * 8-byte register) to avoid an int-to-fn-pointer type mismatch. pthread_t
+     * is unsigned long on Linux. */
+    out_str(o, "extern int pthread_create(unsigned long*, void*, long, void*);\n");
+    out_str(o, "extern int pthread_join(unsigned long, void**);\n\n");
     /* Batch 44: alloc_huge(n) -> mmap MAP_HUGETLB, fall back to a normal anon
      * mapping, else 0. mmap declared directly (no <sys/mman.h>); MAP_* constants
      * inlined. MAP_FAILED == (void*)-1. */

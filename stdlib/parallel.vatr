@@ -1,0 +1,45 @@
+/* Batch 80: data-parallel helpers built on stdlib/thread.vatr (pthreads).
+ *
+ * The VM backend cannot run pthreads (it rejects function values and externs
+ * that need a real thread); use --target=c or x86. Sharding is static and
+ * contiguous: thread k owns [k*per, (k+1)*per), the last thread takes the
+ * remainder. Up to PAR_MAX threads.
+ */
+use "thread.vatr";
+
+i64 parallel_for(i64 threads, i64* arr, i64 n, fn(i64) -> i64 f) {
+    if (threads < 1) { threads = 1; }
+    if (threads > 8) { threads = 8; }
+    if (n < threads) { threads = n; }
+    if (threads < 1) { return 0; }
+    [ThreadJob; 8] jobs;
+    [i64; 8] tids;
+    i64 per = n / threads;
+    i64 k = 0;
+    while (k < threads) {
+        i64 lo = k * per;
+        i64 hi = lo + per;
+        if (k + 1 == threads) { hi = n; }
+        jobs[k].fn = f;
+        jobs[k].arr = arr;
+        jobs[k].lo = lo;
+        jobs[k].hi = hi;
+        tids[k] = 0;
+        pthread_create(&tids[k], 0, thread_job_run, &jobs[k]);
+        k = k + 1;
+    }
+    k = 0;
+    while (k < threads) {
+        pthread_join(tids[k], 0);
+        k = k + 1;
+    }
+    return 0;
+}
+
+/* Sum of an array, computed serially (reference for parallel_for tests). */
+i64 serial_sum(i64* arr, i64 n) {
+    i64 s = 0;
+    i64 i = 0;
+    while (i < n) { s = s + arr[i]; i = i + 1; }
+    return s;
+}

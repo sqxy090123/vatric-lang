@@ -1,0 +1,14 @@
+use "../stdlib/parallel.vatr";
+
+i64 dbl(i64 x) { return x + x; }
+
+i64 main() {
+    i64 n = 1000;
+    i64* a = malloc(n * 8);
+    i64 i = 0;
+    while (i < n) { a[i] = i; i = i + 1; }
+    parallel_for(4, a, n, dbl);
+    i64 s = serial_sum(a, n);
+    if (s != 999000) { return 99; }
+    return 0;
+}

@@ -260,6 +260,22 @@ i64 main() {
 
 - `stdlib/memory.vatr`：`Arena`（`data: byte*`、`length/capacity: u64`）；`arena_new` / `arena_alloc` / `arena_free`，容量不足时 `malloc` 翻倍并循环拷贝。
 - `stdlib/dynamic_array.vatr`：`VecInt`（`data: i64*`、`length/capacity: u64`）；`vec_new` / `vec_push` / `vec_get` / `vec_len` / `vec_free`。
+- `stdlib/thread.vatr`：pthread 薄封装（`ThreadJob` 区间任务 + `thread_job_run` + `pthread_create`/`pthread_join` 的 extern 声明）。仅 native/C。
+- `stdlib/parallel.vatr`：`parallel_for(threads, arr, n, f)`（静态分片，每线程对 `arr` 的一段施加 `f`，最多 8 线程）与 `serial_sum`。依赖 `stdlib/thread.vatr`；VM 后端不支持（含函数值/线程）。
+
+```vatr
+use "../../stdlib/parallel.vatr";
+
+i64 dbl(i64 x) { return x + x; }
+i64 main() {
+    i64 n = 1000; i64* a = malloc(n * 8);
+    i64 i = 0; while (i < n) { a[i] = i; i = i + 1; }
+    parallel_for(4, a, n, dbl);              // 4 线程并行翻倍
+    return serial_sum(a, n) == 999000 ? 0 : 1;
+}
+```
+
+> 注意：`use` 行**必须带分号**（`use "x.vatr";`）。漏写分号会让 `parse_program` 误解析后续函数体。
 
 ```vatr
 use "../../stdlib/dynamic_array.vatr" as vec;

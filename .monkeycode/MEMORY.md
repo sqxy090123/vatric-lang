@@ -1116,3 +1116,13 @@ future interactions.
   - **成员调用 `o.apply(5)`**：新增通用调用表达式节点 `Expr::CallExpr(callee, args, nargs)`。parser 的 postfix 循环在 member/index/paren 之后遇 `(` 时生成 CallExpr（裸名后跟 `(` 仍在 parse_primary 里成 Call，不受影响）。**Vatric match 不强制穷尽**——加枚举变体后各处 `_ =>` 兜底，不会编译失败；编译器自身源码无成员调用，故 selfhost 惰性不受影响。
   - cemit：`cemit_expr_type`（Var→cectx_var_type；Member→查 prog->structs 字段类型，去尾 `*`）解析 callee 的 fn 类型，再 `((R(*)(P..))(void*)(callee))(args)` 调用。x86：寄存器路径（≤6 参），先压参→弹进 ABI 寄存器→求值 callee（Var/Member 只碰 rax）→`call rax`；>6 参 x86 暂不支持（发 xor eax,eax + 注释）。VM：CallExpr 直接报错。
   - 测试：`tests/test_fn_member.sh`（native==C==15，嵌套 member + 2 参函数；VM 拒绝）。CTest 54。
+
+[Project Knowledge Summary]
+- Date: 2026-12-20
+- Context: Batch 80 pthread 并行 stdlib（parallel_for）
+- Category: Stdlib / FFI / Backends
+- Instructions:
+  - **pthread 可行（C/x86）**：`extern i64 pthread_create(i64* tid, byte* attr, fn(ThreadJob*) -> i64 fn, ThreadJob* arg);` 在 ABI 层可用——fn 值当 int64_t 传入（第 3 参 8 字节寄存器），worker 的 `fn(T*)->i64` 与 pthread 的 `void*(*)(void*)` 寄存器兼容。C 后端需在 cemit 预置 prelude 里加 `extern int pthread_create(unsigned long*, void*, long, void*); extern int pthread_join(unsigned long, void**);`（fn 参用 `long` 以免 int→fn 指针类型冲突；否则隐式声明警告）。VM 不支持（函数值/线程）。
+  - **use 行必须带分号**：`use "x.vatr";`。漏分号 → `parse_program` 跳过 `use STRING` 后错位，后续函数体被误解析（局部变量泄漏成全局、函数消失）。这是本次踩坑点。
+  - `stdlib/thread.vatr`（ThreadJob{fn,arr,lo,hi} + thread_job_run + extern）、`stdlib/parallel.vatr`（parallel_for：静态连续分片，≤8 线程，`[ThreadJob;8]`+`[i64;8]` 局部数组；serial_sum）。数组元素取址 `&jobs[k]`/`&tids[k]` 作指针实参 OK。
+  - 测试：`tests/test_parallel.sh`（4 线程并行翻倍 1000 元素，校验和==串行 999000；native==C；VM 拒绝）。CTest 55。
