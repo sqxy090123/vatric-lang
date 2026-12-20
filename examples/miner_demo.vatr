@@ -1,0 +1,153 @@
+/* Batch 82 Task 2: end-to-end "mining" demo (SHA-NI + parallel_for + args).
+ *
+ *   miner_demo --threads=2 --nonce-count=100000 [--nonce-start=0]
+ *
+ * For each nonce in [start, start+count) compute SHA-256d (SHA-NI) of a fixed
+ * header||nonce message; count "wins" (digest[0] < 2^24, difficulty 1/256) and
+ * print a summary: threads=.. total=.. found=.. checksum=..
+ * Deterministic checksum; runs on native/C; requires CPU SHA-NI; VM rejects.
+ */
+use "../stdlib/parallel.vatr";
+use "../stdlib/args.vatr";
+
+[i64; 64] K;   /* read-only after init_k() */
+
+i64 rotr(i64 x, i64 n) { return ((x >> n) | (x << (32 - n))) & 0xFFFFFFFF; }
+i64 packd(i64 lo, i64 hi) { return ((hi & 0xFFFFFFFF) << 32) | (lo & 0xFFFFFFFF); }
+
+void init_k() {
+    K[0]=0x428a2f98; K[1]=0x71374491; K[2]=0xb5c0fbcf; K[3]=0xe9b5dba5;
+    K[4]=0x3956c25b; K[5]=0x59f111f1; K[6]=0x923f82a4; K[7]=0xab1c5ed5;
+    K[8]=0xd807aa98; K[9]=0x12835b01; K[10]=0x243185be; K[11]=0x550c7dc3;
+    K[12]=0x72be5d74; K[13]=0x80deb1fe; K[14]=0x9bdc06a7; K[15]=0xc19bf174;
+    K[16]=0xe49b69c1; K[17]=0xefbe4786; K[18]=0x0fc19dc6; K[19]=0x240ca1cc;
+    K[20]=0x2de92c6f; K[21]=0x4a7484aa; K[22]=0x5cb0a9dc; K[23]=0x76f988da;
+    K[24]=0x983e5152; K[25]=0xa831c66d; K[26]=0xb00327c8; K[27]=0xbf597fc7;
+    K[28]=0xc6e00bf3; K[29]=0xd5a79147; K[30]=0x06ca6351; K[31]=0x14292967;
+    K[32]=0x27b70a85; K[33]=0x2e1b2138; K[34]=0x4d2c6dfc; K[35]=0x53380d13;
+    K[36]=0x650a7354; K[37]=0x766a0abb; K[38]=0x81c2c92e; K[39]=0x92722c85;
+    K[40]=0xa2bfe8a1; K[41]=0xa81a664b; K[42]=0xc24b8b70; K[43]=0xc76c51a3;
+    K[44]=0xd192e819; K[45]=0xd6990624; K[46]=0xf40e3585; K[47]=0x106aa070;
+    K[48]=0x19a4c116; K[49]=0x1e376c08; K[50]=0x2748774c; K[51]=0x34b0bcb5;
+    K[52]=0x391c0cb3; K[53]=0x4ed8aa4a; K[54]=0x5b9cca4f; K[55]=0x682e6ff3;
+    K[56]=0x748f82ee; K[57]=0x78a5636f; K[58]=0x84c87814; K[59]=0x8cc70208;
+    K[60]=0x90befffa; K[61]=0xa4506ceb; K[62]=0xbef9a3f7; K[63]=0xc67178f2;
+}
+void iv(i64* h) {
+    h[0]=0x6a09e667; h[1]=0xbb67ae85; h[2]=0x3c6ef372; h[3]=0xa54ff53a;
+    h[4]=0x510e527f; h[5]=0x9b05688c; h[6]=0x1f83d9ab; h[7]=0x5be0cd19;
+}
+void sha256_compress_shani(i64* h, i64* w16) {
+    [i64; 64] W;
+    i64 i = 0;
+    while (i < 16) { W[i] = w16[i] & 0xFFFFFFFF; i = i + 1; }
+    [i64;2] b0; [i64;2] b1; [i64;2] b2; [i64;2] b3;
+    b0[0]=packd(W[0],W[1]); b0[1]=packd(W[2],W[3]);
+    b1[0]=packd(W[4],W[5]); b1[1]=packd(W[6],W[7]);
+    b2[0]=packd(W[8],W[9]); b2[1]=packd(W[10],W[11]);
+    b3[0]=packd(W[12],W[13]); b3[1]=packd(W[14],W[15]);
+    v4 m0; v4 m1; v4 m2; v4 m3; v4 tmp; v4 pal; [i64;2] wb;
+    i64 g = 0;
+    while (g < 12) {
+        vload16(&m0,&b0[0]); vload16(&m1,&b1[0]); vload16(&m2,&b2[0]); vload16(&m3,&b3[0]);
+        vload16(&tmp,&m0[0]);
+        sha256msg1(&tmp, &m1);
+        palignr(&pal, &m3, &m2, 4);
+        paddd(&tmp, &tmp, &pal);
+        sha256msg2(&tmp, &m3);
+        vstore16(&wb[0], &tmp);
+        W[16+g*4+0]=wb[0]&0xFFFFFFFF; W[16+g*4+1]=(wb[0]>>32)&0xFFFFFFFF;
+        W[16+g*4+2]=wb[1]&0xFFFFFFFF; W[16+g*4+3]=(wb[1]>>32)&0xFFFFFFFF;
+        b0[0]=b1[0]; b0[1]=b1[1]; b1[0]=b2[0]; b1[1]=b2[1]; b2[0]=b3[0]; b2[1]=b3[1];
+        b3[0]=wb[0]; b3[1]=wb[1];
+        g = g + 1;
+    }
+    i64 h0=h[0]; i64 h1=h[1]; i64 h2=h[2]; i64 h3=h[3];
+    i64 h4=h[4]; i64 h5=h[5]; i64 h6=h[6]; i64 h7=h[7];
+    [i64; 2] S0; [i64; 2] S1; [i64; 2] MSG; [i64; 2] MSG2;
+    S0[0]=packd(h5,h4); S0[1]=packd(h1,h0);
+    S1[0]=packd(h7,h6); S1[1]=packd(h3,h2);
+    i64 grp = 0;
+    while (grp < 16) {
+        i64 wk0=(W[4*grp]+K[4*grp])&0xFFFFFFFF;
+        i64 wk1=(W[4*grp+1]+K[4*grp+1])&0xFFFFFFFF;
+        i64 wk2=(W[4*grp+2]+K[4*grp+2])&0xFFFFFFFF;
+        i64 wk3=(W[4*grp+3]+K[4*grp+3])&0xFFFFFFFF;
+        MSG[0]=packd(wk0,wk1); MSG[1]=packd(wk2,wk3);
+        sha256rnds2(&S1, &S0, &MSG);
+        MSG2[0]=MSG[1]; MSG2[1]=0;
+        sha256rnds2(&S0, &S1, &MSG2);
+        grp = grp + 1;
+    }
+    i64 s00=S0[0]&0xFFFFFFFF; i64 s01=(S0[0]>>32)&0xFFFFFFFF; i64 s02=S0[1]&0xFFFFFFFF; i64 s03=(S0[1]>>32)&0xFFFFFFFF;
+    i64 s10=S1[0]&0xFFFFFFFF; i64 s11=(S1[0]>>32)&0xFFFFFFFF; i64 s12=S1[1]&0xFFFFFFFF; i64 s13=(S1[1]>>32)&0xFFFFFFFF;
+    h[0]=(s03+h0)&0xFFFFFFFF; h[1]=(s02+h1)&0xFFFFFFFF; h[2]=(s13+h2)&0xFFFFFFFF; h[3]=(s12+h3)&0xFFFFFFFF;
+    h[4]=(s01+h4)&0xFFFFFFFF; h[5]=(s00+h5)&0xFFFFFFFF; h[6]=(s11+h6)&0xFFFFFFFF; h[7]=(s10+h7)&0xFFFFFFFF;
+}
+void sha256d_shani(i64* out8, i64* msg16) {
+    [i64; 8] h1; iv(&h1[0]);
+    sha256_compress_shani(&h1[0], msg16);
+    [i64; 16] pad;
+    i64 i = 0;
+    while (i < 8) { pad[i] = h1[i]; i = i + 1; }
+    pad[8]=0x80000000; pad[9]=0; pad[10]=0; pad[11]=0; pad[12]=0; pad[13]=0; pad[14]=0; pad[15]=256;
+    [i64; 8] h2; iv(&h2[0]);
+    sha256_compress_shani(&h2[0], &pad[0]);
+    i = 0;
+    while (i < 8) { out8[i] = h2[i]; i = i + 1; }
+}
+i64 mine_one(i64 nonce) {
+    [i64; 16] msg;
+    i64 i = 0;
+    while (i < 14) { msg[i] = 0x41414141 + (i * 0x01010101); i = i + 1; }
+    msg[14] = (nonce >> 32) & 0xFFFFFFFF;
+    msg[15] = nonce & 0xFFFFFFFF;
+    [i64; 8] dg;
+    sha256d_shani(&dg[0], &msg[0]);
+    return dg[0];
+}
+
+i64 parse_i64(SliceByte v) {
+    i64 n = 0; i64 i = 0;
+    while (i < v.len) { i64 c = v.data[i]; if (c > 47) { if (c < 58) { n = n * 10 + (c - 48); } } i = i + 1; }
+    return n;
+}
+void print_digit(i64 d) {
+    if (d == 0) { __vatr_print("0"); } else if (d == 1) { __vatr_print("1"); }
+    else if (d == 2) { __vatr_print("2"); } else if (d == 3) { __vatr_print("3"); }
+    else if (d == 4) { __vatr_print("4"); } else if (d == 5) { __vatr_print("5"); }
+    else if (d == 6) { __vatr_print("6"); } else if (d == 7) { __vatr_print("7"); }
+    else if (d == 8) { __vatr_print("8"); } else { __vatr_print("9"); }
+}
+void print_i64(i64 v) {
+    if (v < 0) { __vatr_print("-"); v = -v; }
+    if (v == 0) { print_digit(0); return; }
+    i64 p = 1;
+    while (p <= v / 10) { p = p * 10; }
+    while (p > 0) { i64 d = v / p; print_digit(d); v = v - d * p; p = p / 10; }
+}
+
+i64 main(i64 argc, byte** argv) {
+    if (cpu_has("sha") == 0) { __vatr_print("error: no SHA-NI\n"); return 2; }
+    init_k();
+    i64 threads = 1; i64 n = 100000; i64 start = 0;
+    SliceByte ts = args_get_value(argc, argv, slice_byte_cstr("--threads"));
+    SliceByte nc = args_get_value(argc, argv, slice_byte_cstr("--nonce-count"));
+    SliceByte ns = args_get_value(argc, argv, slice_byte_cstr("--nonce-start"));
+    if (ts.len > 0) { threads = parse_i64(ts); }
+    if (nc.len > 0) { n = parse_i64(nc); }
+    if (ns.len > 0) { start = parse_i64(ns); }
+    i64* a = malloc(n * 8);
+    i64 i = 0;
+    while (i < n) { a[i] = start + i; i = i + 1; }
+    parallel_for(threads, a, n, mine_one);
+    i64 sum = 0; i64 found = 0;
+    i = 0;
+    while (i < n) { sum = sum + a[i]; if (a[i] < 16777216) { found = found + 1; } i = i + 1; }
+    __vatr_print("threads="); print_i64(threads);
+    __vatr_print(" total="); print_i64(n);
+    __vatr_print(" found="); print_i64(found);
+    __vatr_print(" checksum="); print_i64(sum);
+    __vatr_print("\n");
+    return 0;
+}

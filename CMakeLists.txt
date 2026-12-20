@@ -120,6 +120,11 @@ add_test(NAME parallel_shani
     COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_parallel_shani.sh
     $<TARGET_FILE:vatricc>)
 
+# miner_demo end-to-end (args + parallel SHA-NI + stats; native == C).
+add_test(NAME miner_demo
+    COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_miner_demo.sh
+    $<TARGET_FILE:vatricc>)
+
 # Top-level named constants (`const NAME = <expr>;`) on the self-hosted
 # compiler: the value is inlined to an IntLit, so consts.vatr must exit 42 on
 # the native, C and VM backends. (The LLVM seed only supports local `const`.)
