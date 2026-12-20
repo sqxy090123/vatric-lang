@@ -53,3 +53,33 @@ SliceI64 slice_i64_from(i64* p, u64 len) {
     s.len = len;
     return s;
 }
+
+/* Generic non-owning slice over any element type T.
+ *
+ *   use "../../stdlib/slice.vatr";
+ *   Slice<i64> s = slice_new(p, 4);            // infers T from the T* arg
+ *   i64 x = slice_get::<i64>(s, 2);            // T inferred only from scalar/ptr
+ *                                              //   args, so name it for these
+ *   Slice<i64> t = slice_sub::<i64>(s, 1, 3);
+ *
+ * Functions whose only T-bearing parameter is Slice<T> need an explicit
+ * turbofish `::<T>` (mono infers T from T / T* parameters only). Slice<T>
+ * coexists with the concrete SliceByte / SliceI64 above.
+ */
+struct Slice<T> { T* data; u64 len; }
+
+Slice<T> slice_new<T>(T* data, u64 len) {
+    Slice<T> s;
+    s.data = data;
+    s.len = len;
+    return s;
+}
+u64 slice_len<T>(Slice<T> s) { return s.len; }
+T slice_get<T>(Slice<T> s, u64 i) { return s.data[i]; }
+void slice_set<T>(Slice<T> s, u64 i, T v) { s.data[i] = v; }
+Slice<T> slice_sub<T>(Slice<T> s, u64 start, u64 end) {
+    Slice<T> r;
+    r.data = &s.data[start];
+    r.len = end - start;
+    return r;
+}

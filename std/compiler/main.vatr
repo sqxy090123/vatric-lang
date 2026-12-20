@@ -285,6 +285,7 @@ struct UseCtx {
     u64 nprogs;
     u64 err;
     byte* errmsg;
+    u64 total_len;         /* sum of merged source bytes (bounds mono instantiations) */
 }
 
 u64 u_len(byte* s) {
@@ -388,6 +389,7 @@ void u_load(UseCtx* c, byte* path) {
         c->errmsg = u_cat(a, u_join(a, "use: cannot open '", path), "'");
         return;
     }
+    c->total_len = c->total_len + u_len(src);
     lx::VecToken toks;
     toks.data = malloc(64 * lx::token_sz());
     toks.length = 0;
@@ -447,8 +449,13 @@ ast::Program* u_merge_all(UseCtx* c) {
         if (q->used_sizeof != 0) { used = 1; }
         p = p + 1;
     }
-    ast::FuncDecl** funcs = mem::arena_alloc(a, (nf + 1) * 8);
-    ast::StructDef** structs = mem::arena_alloc(a, (ns + 1) * 8);
+    /* Batch 72: mono APPENDS instantiated functions/structs to these arrays, so
+     * size them with headroom for instantiations (like parse_program's token-
+     * count sizing). The number of instantiations is bounded by the number of
+     * call sites, hence by total source length (c->total_len). Without this,
+     * `use` + generics overflowed the exactly-sized arrays (flaky segfault). */
+    ast::FuncDecl** funcs = mem::arena_alloc(a, (nf + c->total_len + 8) * 8);
+    ast::StructDef** structs = mem::arena_alloc(a, (ns + c->total_len + 8) * 8);
     ast::EnumDef** enums = mem::arena_alloc(a, (ne + 1) * 8);
     ast::GlobalVar** globals = mem::arena_alloc(a, (ng + 1) * 8);
     ast::FuncDecl** gfuncs = mem::arena_alloc(a, (ngf + 1) * 8);
@@ -575,6 +582,7 @@ ast::Program* u_include(mem::Arena* a, byte* dir, lx::VecToken* toks, ast::Progr
     c.nprogs = 0;
     c.err = 0;
     c.errmsg = 0;
+    c.total_len = 0;
     i = 0;
     while (i < toks->length) {
         if (u_is_use(toks->data[i]) != 0) {
@@ -588,6 +596,9 @@ ast::Program* u_include(mem::Arena* a, byte* dir, lx::VecToken* toks, ast::Progr
         i = i + 1;
     }
     if (c.err != 0) { *err = 1; *errmsg = c.errmsg; return 0; }
+    /* Bound mono instantiations by the main file's token count too (its call
+     * sites also instantiate); total_len then >= every call site in the merge. */
+    c.total_len = c.total_len + toks->length;
     c.progs[c.nprogs] = main_prog;
     c.nprogs = c.nprogs + 1;
     ast::Program* merged = u_merge_all(&c);

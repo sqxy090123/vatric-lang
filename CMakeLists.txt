@@ -280,6 +280,14 @@ add_test(NAME vec
     COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_vec.sh
     $<TARGET_FILE:vatricc>)
 
+# Batch 72: generic Slice<T> / Vec<T> (turbofish; coexists with concrete types).
+add_test(NAME slice_generic
+    COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_slice_generic.sh
+    $<TARGET_FILE:vatricc>)
+add_test(NAME vec_generic
+    COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_vec_generic.sh
+    $<TARGET_FILE:vatricc>)
+
 # Batch 69: file IO (stdlib/file.vatr; native/C only -- VM has no filesystem).
 add_test(NAME file
     COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_file.sh

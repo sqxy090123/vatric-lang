@@ -1,0 +1,27 @@
+/* Batch 72: generic Vec<T>. Push 0..99 into Vec<i64> (cap 2 -> doubles), sum
+ * (4950), pop 99/98/97, len=97, as_slice get(0)=0. Vec<byte> as a string buffer
+ * over "AB" bytes {65,66}: len 2, get(1)=66.
+ * Sum = 4950 + 99 + 98 + 97 + 97 + 0 + 2 + 66 = 5409, &0xFF = 5409-21*256=5409-5376=33. */
+use "../../stdlib/vec.vatr";
+i64 main() {
+    Vec<i64> v = vec_new::<i64>(2);
+    i64 i = 0;
+    while (i < 100) { vec_push(&v, i); i = i + 1; }
+    i64 sum = 0;
+    i64 k = 0;
+    while (k < 100) { sum = sum + vec_get::<i64>(&v, k); k = k + 1; }
+    i64 p1 = vec_pop::<i64>(&v);
+    i64 p2 = vec_pop::<i64>(&v);
+    i64 p3 = vec_pop::<i64>(&v);
+    i64 ln = 0;
+    ln = ln + vec_len::<i64>(&v);
+    Slice<i64> s = vec_as_slice::<i64>(&v);
+    i64 first = slice_get::<i64>(s, 0);
+    Vec<byte> b = vec_new::<byte>(2);
+    vec_push::<byte>(&b, 65);
+    vec_push::<byte>(&b, 66);
+    i64 bl = 0;
+    bl = bl + vec_len::<byte>(&b);
+    byte bg = vec_get::<byte>(&b, 1);
+    return sum + p1 + p2 + p3 + ln + first + bl + bg;
+}

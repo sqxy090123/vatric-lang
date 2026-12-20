@@ -15904,6 +15904,7 @@ struct UseCtx {
     u64 nprogs;
     u64 err;
     byte* errmsg;
+    u64 total_len;         
 }
 
 u64 u_len(byte* s) {
@@ -16007,6 +16008,7 @@ void u_load(UseCtx* c, byte* path) {
         c->errmsg = u_cat(a, u_join(a, "use: cannot open '", path), "'");
         return;
     }
+    c->total_len = c->total_len + u_len(src);
     VecToken toks;
     toks.data = malloc(64 * token_sz());
     toks.length = 0;
@@ -16066,8 +16068,13 @@ Program* u_merge_all(UseCtx* c) {
         if (q->used_sizeof != 0) { used = 1; }
         p = p + 1;
     }
-    FuncDecl** funcs = arena_alloc(a, (nf + 1) * 8);
-    StructDef** structs = arena_alloc(a, (ns + 1) * 8);
+    
+
+
+
+
+    FuncDecl** funcs = arena_alloc(a, (nf + c->total_len + 8) * 8);
+    StructDef** structs = arena_alloc(a, (ns + c->total_len + 8) * 8);
     EnumDef** enums = arena_alloc(a, (ne + 1) * 8);
     GlobalVar** globals = arena_alloc(a, (ng + 1) * 8);
     FuncDecl** gfuncs = arena_alloc(a, (ngf + 1) * 8);
@@ -16194,6 +16201,7 @@ Program* u_include(Arena* a, byte* dir, VecToken* toks, Program* main_prog, u64*
     c.nprogs = 0;
     c.err = 0;
     c.errmsg = 0;
+    c.total_len = 0;
     i = 0;
     while (i < toks->length) {
         if (u_is_use(toks->data[i]) != 0) {
@@ -16207,6 +16215,9 @@ Program* u_include(Arena* a, byte* dir, VecToken* toks, Program* main_prog, u64*
         i = i + 1;
     }
     if (c.err != 0) { *err = 1; *errmsg = c.errmsg; return 0; }
+    
+
+    c.total_len = c.total_len + toks->length;
     c.progs[c.nprogs] = main_prog;
     c.nprogs = c.nprogs + 1;
     Program* merged = u_merge_all(&c);

@@ -88,3 +88,51 @@ SliceByte vec_byte_as_slice(VecByte* v) {
     s.len = v->len;
     return s;
 }
+
+/* Generic growable vector over any element type T.
+ *
+ *   use "../../stdlib/vec.vatr";
+ *   Vec<i64> v = vec_new::<i64>(4);   // no T value param -> turbofish
+ *   vec_push(&v, 42);                  // T inferred from the value arg
+ *   i64 x = vec_pop::<i64>(&v);
+ *   Slice<i64> s = vec_as_slice::<i64>(&v);
+ *
+ * Coexists with the concrete VecInt / VecByte above.
+ */
+struct Vec<T> { T* data; u64 len; u64 cap; }
+
+Vec<T> vec_new<T>(u64 cap) {
+    Vec<T> v;
+    v.data = malloc(cap * sizeof(T));
+    v.len = 0;
+    v.cap = cap;
+    return v;
+}
+void vec_push<T>(Vec<T>* v, T val) {
+    if (v->len == v->cap) {
+        u64 nc = v->cap * 2;
+        if (nc < 4) { nc = 4; }
+        T* nd = malloc(nc * sizeof(T));
+        u64 i = 0;
+        while (i < v->len) { nd[i] = v->data[i]; i = i + 1; }
+        free(v->data);
+        v->data = nd;
+        v->cap = nc;
+    }
+    v->data[v->len] = val;
+    v->len = v->len + 1;
+}
+T vec_pop<T>(Vec<T>* v) {
+    if (v->len == 0) { return 0; }
+    v->len = v->len - 1;
+    return v->data[v->len];
+}
+u64 vec_len<T>(Vec<T>* v) { return v->len; }
+T vec_get<T>(Vec<T>* v, u64 i) { return v->data[i]; }
+void vec_free<T>(Vec<T>* v) { free(v->data); v->len = 0; v->cap = 0; }
+Slice<T> vec_as_slice<T>(Vec<T>* v) {
+    Slice<T> s;
+    s.data = v->data;
+    s.len = v->len;
+    return s;
+}

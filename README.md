@@ -870,14 +870,22 @@ if (cpu_has("aes") == 1) {
 
 纯 Vatric 标准库，通过 `use "<path>";` 引入（Batch 65 实现的 AST 级模块包含）。
 路径相对**当前文件**目录解析；支持嵌套 `use`、循环检测（报 `cyclic use`）、
-重复 `use` 去重、跨模块同名符号冲突报错（编译期失败）。标准库一律用**具体类型**
-（不用泛型）：`var x = f()` 不会推断结构体返回类型，须显式写类型，如 `SliceByte s = ...`。
+重复 `use` 去重、跨模块同名符号冲突报错（编译期失败）。标准库同时提供**具体类型**
+（`SliceByte`/`SliceI64`/`VecInt`/`VecByte`，向后兼容）与**泛型**（`Slice<T>`/`Vec<T>`，
+Batch 72）。注意：`var x = f()` 不会从结构体返回值推断类型（须显式写 `SliceByte s = ...`，
+Batch 71 修复了 `var x = <结构体返回调用>()` 的推断）。
 
 - `stdlib/slice.vatr`：非拥有切片 `SliceByte{byte* data; u64 len}` / `SliceI64`。
   `slice_byte_len/get/set/slice/from/cstr`，`slice_i64_len/get/set/slice/from`。子切片用 `&data[start]`；越界不检查（调用方负责）。
 - `stdlib/string.vatr`：基于 `SliceByte` 的字符串 `str_len/eq/starts_with/cmp/find/concat`。`str_concat` 用 malloc 新建 NUL 结尾缓冲（调用方拥有）。
 - `stdlib/vec.vatr`：动态数组 `VecInt{i64* data; u64 len; u64 cap}` / `VecByte`。`vec_int_new/push(容量翻倍扩容)/pop/len/get/free/as_slice`，按地址传（`&v`）。
 - `stdlib/file.vatr`：文件 IO（libc）`file_open/close/size/read_all/write_all`。路径为 NUL 结尾 `byte*`，内容为 `SliceByte`（二进制安全）。**仅 native/C**——VM 解释器无文件系统，file IO 不支持 VM。
+- 泛型 `Slice<T>{T* data; u64 len}` / `Vec<T>{T* data; u64 len; u64 cap}`（与上面的具体类型并存）：
+  `slice_new/len/get/set/sub`、`vec_new/push(翻倍扩容)/pop/len/get/free/as_slice`。
+  泛型实参**只能从 `T`/`T*` 形参推断**（从 `Slice<T>`/`Vec<T>` 形参推不出），故：
+  - `slice_new(ptr, n)` / `vec_push(&v, x)` 能按实参推断 T；
+  - 只有泛型结构体形参的函数须显式 **turbofish**：`slice_get::<i64>(s, 2)`、`vec_new::<i64>(4)`、`vec_push::<byte>(&b, 65)`。
+  字面量实参恒推为 `i64`（`as byte` 不支持，用 `::<byte>`）。`[byte; N]` 数组尚不支持（用字符串字面量作 `byte*`）。嵌套泛型（`Vec<Vec<i64>>`）未验证。
 
 示例（写后读回）：
 
