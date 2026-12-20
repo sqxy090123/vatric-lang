@@ -12639,6 +12639,10 @@ u8 x_prom_expr_bad(Expr* e) {
     if (e == 0) { return 0; }
     match (*e) {
         Expr::Call(name, args, nargs) => { return 1; }
+        
+
+
+        Expr::CallExpr(callee, args, nargs) => { return 1; }
         Expr::EnumConstruct(name, vname, args, nargs) => { return 1; }
         Expr::Path(mods, nmods, args, nargs) => { return 1; }
         Expr::AddrOf(inner) => { return 1; }
@@ -12661,6 +12665,7 @@ void x_prom_scan_expr(XLocals* t, Expr* e) {
         Expr::Binary(lhs, op, rhs) => { x_prom_scan_expr(t, lhs); x_prom_scan_expr(t, rhs); }
         Expr::Index(base, idx) => { x_prom_scan_expr(t, base); x_prom_scan_expr(t, idx); }
         Expr::Call(name, args, nargs) => { u64 i = 0; while (i < nargs) { x_prom_scan_expr(t, args[i]); i = i + 1; } }
+        Expr::CallExpr(callee, args, nargs) => { x_prom_scan_expr(t, callee); u64 i = 0; while (i < nargs) { x_prom_scan_expr(t, args[i]); i = i + 1; } }
         Expr::EnumConstruct(name, vname, args, nargs) => { u64 i = 0; while (i < nargs) { x_prom_scan_expr(t, args[i]); i = i + 1; } }
         Expr::Path(mods, nmods, args, nargs) => { u64 i = 0; while (i < nargs) { x_prom_scan_expr(t, args[i]); i = i + 1; } }
         Expr::Member(base, field, dot) => { x_prom_scan_expr(t, base); }

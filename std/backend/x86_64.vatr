@@ -891,6 +891,10 @@ u8 x_prom_expr_bad(ast::Expr* e) {
     if (e == 0) { return 0; }
     match (*e) {
         ast::Expr::Call(name, args, nargs) => { return 1; }
+        /* Batch 81: a member/indirect call (CallExpr) is a CALL -- disqualify
+         * loop promotion, else a counter promoted to caller-saved r10 would be
+         * clobbered by the indirect call (infinite loop / wrong results). */
+        ast::Expr::CallExpr(callee, args, nargs) => { return 1; }
         ast::Expr::EnumConstruct(name, vname, args, nargs) => { return 1; }
         ast::Expr::Path(mods, nmods, args, nargs) => { return 1; }
         ast::Expr::AddrOf(inner) => { return 1; }
@@ -913,6 +917,7 @@ void x_prom_scan_expr(XLocals* t, ast::Expr* e) {
         ast::Expr::Binary(lhs, op, rhs) => { x_prom_scan_expr(t, lhs); x_prom_scan_expr(t, rhs); }
         ast::Expr::Index(base, idx) => { x_prom_scan_expr(t, base); x_prom_scan_expr(t, idx); }
         ast::Expr::Call(name, args, nargs) => { u64 i = 0; while (i < nargs) { x_prom_scan_expr(t, args[i]); i = i + 1; } }
+        ast::Expr::CallExpr(callee, args, nargs) => { x_prom_scan_expr(t, callee); u64 i = 0; while (i < nargs) { x_prom_scan_expr(t, args[i]); i = i + 1; } }
         ast::Expr::EnumConstruct(name, vname, args, nargs) => { u64 i = 0; while (i < nargs) { x_prom_scan_expr(t, args[i]); i = i + 1; } }
         ast::Expr::Path(mods, nmods, args, nargs) => { u64 i = 0; while (i < nargs) { x_prom_scan_expr(t, args[i]); i = i + 1; } }
         ast::Expr::Member(base, field, dot) => { x_prom_scan_expr(t, base); }

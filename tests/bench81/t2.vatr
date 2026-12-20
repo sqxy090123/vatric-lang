@@ -1,0 +1,14 @@
+use "../../stdlib/parallel.vatr";
+i64 atoi(byte* s) { i64 n=0; i64 i=0; while(s[i]!=0){ if(s[i]>47){ if(s[i]<58){ n=n*10+(s[i]-48);} } i=i+1; } return n; }
+i64 heavy(i64 x) { i64 y=x; i64 k=0; while(k<1){ y=y*1103515245+12345; y=y^(y>>13); k=k+1; } return y; }
+i64 main(i64 argc, byte** argv) {
+    i64 par=0; i64 th=1; i64 n=1000;
+    if(argc>=2){ if(argv[1][0]=='s'){par=0;}else{par=1;} }
+    if(argc>=3){ th=atoi(argv[2]); }
+    if(argc>=4){ n=atoi(argv[3]); }
+    i64* a=malloc(n*8); i64 i=0; while(i<n){ a[i]=i; i=i+1; }
+    if(par==0){ i64 j=0; while(j<n){ a[j]=heavy(a[j]); j=j+1; } }
+    else { parallel_for(th, a, n, heavy); }
+    i64 s=0; i=0; while(i<n){ s=s+a[i]; i=i+1; }
+    return (s&255);
+}

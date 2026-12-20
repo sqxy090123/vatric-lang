@@ -1,0 +1,3 @@
+use "../../stdlib/parallel.vatr";
+i64 g_h(i64 x){ i64 y=x; i64 k=0; while(k<3){ y=y*1103515245+12345; y=y^(y>>13); k=k+1; } return y; }
+i64 main(i64 c, byte** v){ i64* a=malloc(8000); i64 i=0; while(i<1000){ a[i]=i; i=i+1; } parallel_for(2, a, 1000, g_h); return a[0]; }
