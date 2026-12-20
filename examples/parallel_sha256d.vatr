@@ -1,0 +1,127 @@
+/* Batch 81 Task 2: parallel SHA-256d mining core (stdlib/parallel.vatr).
+ *
+ * usage: parallel_sha256d <s|p> <threads> <n>
+ *   For nonce 0..n-1 build a 16-word (64-byte) message: a fixed header plus the
+ *   nonce in the last two words, compute SHA-256d (double SHA-256) and store the
+ *   digest's first word into arr[nonce]. A "win" (difficulty 1/256) is
+ *   digest[0] < 2^24. Outputs checksum (sum of arr) and win count; serial and
+ *   parallel MUST print identical values.
+ *
+ * Works purely in u32 words (no byte buffers), matching the proven
+ * examples/sha256.vatr. VM backend: unsupported (fn values / threads).
+ */
+use "../stdlib/parallel.vatr";
+
+u32 rotr(u32 x, i64 n) { return (x >> n) | (x << (32 - n)); }
+
+void sha_k(u32* K) {
+    K[0]=0x428a2f98; K[1]=0x71374491; K[2]=0xb5c0fbcf; K[3]=0xe9b5dba5;
+    K[4]=0x3956c25b; K[5]=0x59f111f1; K[6]=0x923f82a4; K[7]=0xab1c5ed5;
+    K[8]=0xd807aa98; K[9]=0x12835b01; K[10]=0x243185be; K[11]=0x550c7dc3;
+    K[12]=0x72be5d74; K[13]=0x80deb1fe; K[14]=0x9bdc06a7; K[15]=0xc19bf174;
+    K[16]=0xe49b69c1; K[17]=0xefbe4786; K[18]=0x0fc19dc6; K[19]=0x240ca1cc;
+    K[20]=0x2de92c6f; K[21]=0x4a7484aa; K[22]=0x5cb0a9dc; K[23]=0x76f988da;
+    K[24]=0x983e5152; K[25]=0xa831c66d; K[26]=0xb00327c8; K[27]=0xbf597fc7;
+    K[28]=0xc6e00bf3; K[29]=0xd5a79147; K[30]=0x06ca6351; K[31]=0x14292967;
+    K[32]=0x27b70a85; K[33]=0x2e1b2138; K[34]=0x4d2c6dfc; K[35]=0x53380d13;
+    K[36]=0x650a7354; K[37]=0x766a0abb; K[38]=0x81c2c92e; K[39]=0x92722c85;
+    K[40]=0xa2bfe8a1; K[41]=0xa81a664b; K[42]=0xc24b8b70; K[43]=0xc76c51a3;
+    K[44]=0xd192e819; K[45]=0xd6990624; K[46]=0xf40e3585; K[47]=0x106aa070;
+    K[48]=0x19a4c116; K[49]=0x1e376c08; K[50]=0x2748774c; K[51]=0x34b0bcb5;
+    K[52]=0x391c0cb3; K[53]=0x4ed8aa4a; K[54]=0x5b9cca4f; K[55]=0x682e6ff3;
+    K[56]=0x748f82ee; K[57]=0x78a5636f; K[58]=0x84c87814; K[59]=0x8cc70208;
+    K[60]=0x90befffa; K[61]=0xa4506ceb; K[62]=0xbef9a3f7; K[63]=0xc67178f2;
+}
+
+/* Compress the 16-word message W16 into state h[0..7]. */
+void sha256_compress(u32* h, u32* W16, u32* K) {
+    [u32; 64] W;
+    i64 i = 0;
+    while (i < 16) { W[i] = W16[i]; i = i + 1; }
+    i64 t = 16;
+    while (t < 64) {
+        u32 w15 = W[t-15]; u32 w2 = W[t-2];
+        u32 s0 = rotr(w15, 7) ^ rotr(w15, 18) ^ (w15 >> 3);
+        u32 s1 = rotr(w2, 17) ^ rotr(w2, 19) ^ (w2 >> 10);
+        W[t] = W[t-16] + s0 + W[t-7] + s1;
+        t = t + 1;
+    }
+    u32 a=h[0]; u32 b=h[1]; u32 c=h[2]; u32 d=h[3];
+    u32 e=h[4]; u32 f=h[5]; u32 g=h[6]; u32 hh=h[7];
+    i64 ri = 0;
+    while (ri < 64) {
+        u32 S1 = rotr(e,6) ^ rotr(e,11) ^ rotr(e,25);
+        u32 ch = (e & f) ^ (~e & g);
+        u32 t1 = hh + S1 + ch + K[ri] + W[ri];
+        u32 S0 = rotr(a,2) ^ rotr(a,13) ^ rotr(a,22);
+        u32 maj = (a & b) ^ (a & c) ^ (b & c);
+        u32 t2 = S0 + maj;
+        hh=g; g=f; f=e; e=d+t1; d=c; c=b; b=a; a=t1+t2;
+        ri = ri + 1;
+    }
+    h[0]=h[0]+a; h[1]=h[1]+b; h[2]=h[2]+c; h[3]=h[3]+d;
+    h[4]=h[4]+e; h[5]=h[5]+f; h[6]=h[6]+g; h[7]=h[7]+hh;
+}
+
+void iv(u32* h) {
+    h[0]=0x6a09e667; h[1]=0xbb67ae85; h[2]=0x3c6ef372; h[3]=0xa54ff53a;
+    h[4]=0x510e527f; h[5]=0x9b05688c; h[6]=0x1f83d9ab; h[7]=0x5be0cd19;
+}
+
+/* SHA-256d of a 16-word message -> out8[0..7] digest words. */
+void sha256d_words(u32* out8, u32* msg16, u32* K) {
+    [u32; 8] h1; iv(&h1[0]);
+    sha256_compress(&h1[0], msg16, K);
+    /* second block: digest(8 words) + 0x80000000 + zeros + length(256 bits) */
+    [u32; 16] pad;
+    i64 i = 0;
+    while (i < 8) { pad[i] = h1[i]; i = i + 1; }
+    pad[8] = 0x80000000;
+    pad[9]=0; pad[10]=0; pad[11]=0; pad[12]=0; pad[13]=0; pad[14]=0;
+    pad[15] = 256;   /* bit length of the 32-byte digest */
+    [u32; 8] h2; iv(&h2[0]);
+    sha256_compress(&h2[0], &pad[0], K);
+    i = 0;
+    while (i < 8) { out8[i] = h2[i]; i = i + 1; }
+}
+
+/* Map nonce -> SHA-256d(header||nonce)[0] as i64. */
+i64 mine_one(i64 nonce) {
+    [u32; 64] K; sha_k(&K[0]);
+    [u32; 16] msg;
+    i64 i = 0;
+    while (i < 14) { msg[i] = 0x41414141 + (i * 0x01010101); i = i + 1; }  /* fixed header */
+    msg[14] = (nonce >> 32) & 0xFFFFFFFF;
+    msg[15] = nonce & 0xFFFFFFFF;
+    [u32; 8] dg;
+    sha256d_words(&dg[0], &msg[0], &K[0]);
+    return dg[0];   /* u32 -> i64 (0..2^32-1) */
+}
+
+i64 vatr_atoi(byte* s) {
+    i64 n = 0; i64 i = 0;
+    while (s[i] != 0) { if (s[i] > 47) { if (s[i] < 58) { n = n * 10 + (s[i] - 48); } } i = i + 1; }
+    return n;
+}
+
+i64 main(i64 argc, byte** argv) {
+    i64 par = 0; i64 th = 1; i64 n = 20000;
+    if (argc >= 2) { if (argv[1][0] == 's') { par = 0; } else { par = 1; } }
+    if (argc >= 3) { th = vatr_atoi(argv[2]); }
+    if (argc >= 4) { n = vatr_atoi(argv[3]); }
+    i64* a = malloc(n * 8);
+    i64 i = 0;
+    while (i < n) { a[i] = i; i = i + 1; }
+    if (par == 0) {
+        i64 j = 0;
+        while (j < n) { a[j] = mine_one(j); j = j + 1; }
+    } else {
+        parallel_for(th, a, n, mine_one);
+    }
+    i64 sum = 0; i64 wins = 0;
+    i = 0;
+    while (i < n) { sum = sum + a[i]; if (a[i] < 16777216) { wins = wins + 1; } i = i + 1; }
+    /* Exit code carries a checksum of both the digest sum and the win count
+     * (like examples/sha256.vatr returns a hash byte). Serial == parallel. */
+    return (sum + wins * 7) & 255;
+}
