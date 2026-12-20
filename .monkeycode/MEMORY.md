@@ -1048,3 +1048,12 @@ future interactions.
   - **泛型 Slice<T>/Vec<T>**：`stdlib/slice.vatr`/`vec.vatr` 新增，与具体类型并存。靠 turbofish 用（`slice_get::<i64>(s,2)`、`vec_new::<i64>(4)`、`vec_push::<byte>(&b,65)`）。`slice_new(ptr,n)`/`vec_push(&v,x)` 能从 `T*`/`T` 实参推 T；只有泛型结构体形参的函数须 turbofish。`sizeof(T)`（Batch 40）、泛型内 `data[i]`、`&data[start]`（Batch 70）均正常。
   - **限制**：字面量实参恒推 i64（`as byte` 不支持 → 用 `::<byte>`）；`[byte;N]` 数组不支持（用字符串字面量作 byte*）；`&arr[0]` 在 mono_expr_type 里类型弱（推成 `[i64;N]*`）→ 传 `T*` 泛型要用**指针变量** `i64* p=&a[0]` 再传 p；嵌套泛型 `Vec<Vec<i64>>` 未验证。
   - **Task 0（mono_infer 扩展）后置**：让 `slice_get<T>(Slice<T>)` 从实参推 T 需把 `Slice<T>` 与具体（很可能是 mangled `__vatr_g_Slice__i64`）实参类型做统一，工作量大 → 用 turbofish。commit 7181246。
+
+[Project Knowledge Summary]
+- Date: 2026-12-20
+- Context: Batch 73 Task 0 use+泛型边界验证
+- Category: Use-merge / Mono / VM
+- Instructions:
+  - **use+泛型边界：通过**。跨模块泛型函数（add::<i64>）、跨模块泛型结构体（Box<i64>）、重复实例化去重（Box<i64>+Box<byte>+Box<i64>）、use 链（a use b use c 定义泛型）——native==C==VM 全部一致。
+  - **限制①：同名泛型函数跨模块 → 静默 first-wins**。mangling 是 `__vatr_g_<base>__<args>`，**不带模块前缀**；两模块都有 `foo<T>` 时 `foo::<i64>` 用先合并进来的那个（11 而非报错），无崩溃但语义歧义。u_merge_all 的冲突检测只查 funcs（非泛型）不查 gfuncs。要真正隔离需模块前缀 mangling。
+  - **既有 bug（泛型无关）：VM 嵌套结构体字段赋值/访问错误**。最小复现 `struct In{i64 v;} struct Out{In i;} In x;x.v=42; Out o;o.i=x; return o.i.v;` → C/native=42、**VM=32**。非泛型也复现，故与 Batch 72 泛型无关，是 VM codegen 对嵌套 struct 字段偏移/赋值的问题。未修（out of Task 0 scope，记此备查）。嵌套 `Box<Box<i64>>` 因此 VM 也错（32 vs 42），C/native 正确。
