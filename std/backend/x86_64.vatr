@@ -606,6 +606,15 @@ struct XLocals {
     u64 sret_slot;    /* rbp offset holding the hidden sret pointer (callee) */
     u64 ret_sz;       /* >0 iff this function returns a >16-byte struct (sret) */
     u64 sret_tmp;     /* rbp offset of the caller-side sret result buffer */
+    /* Batch 70: per-argument materialization slots for struct-by-value call
+     * arguments. A struct-returning call yields a struct ADDRESS; for a >16B
+     * struct that is &sret_tmp (shared by every sret call in the frame) and for
+     * a <=16B struct it is the callee's OWN frame local (dangling after ret).
+     * Either way it cannot be handed straight to an outer call whose own frame
+     * setup may clobber it. So we copy the struct into a dedicated slot (one per
+     * struct-arg, indexed by the running struct-arg count) and pass &slot. */
+    u64 argtmp_base;  /* rbp offset where the per-arg temp slots begin */
+    u64 argtmp_sz;    /* byte size of each arg temp slot (= max sret buffer) */
     u64 bind_base;    /* rbp offset of the match payload-binding slots */
     u64 maxbind;      /* max payload bindings used by any one match arm */
     u64 cur_bind;     /* bind base of the match currently being emitted */
@@ -683,6 +692,8 @@ void xloc_init(XLocals* t) {
     t->sret_slot = 0;
     t->ret_sz = 0;
     t->sret_tmp = 0;
+    t->argtmp_base = 0;
+    t->argtmp_sz = 0;
     t->util_base = 0;
     t->bind_base = 0;
     t->maxbind = 0;
@@ -2897,6 +2908,44 @@ void emit_x86_vintrin(ce::Out* o, XLocals* t, byte* name, ast::Expr** args, u64 
     ce::out_str(o, "    movdqu xmm0, [rsi]\n    movdqu [rdi], xmm0\n");
     ce::out_str(o, "    xor eax, eax\n");
 }
+/* Batch 70: byte size of the struct returned by `e` if `e` is a call returning
+ * a struct (>0), else 0. Such a call yields a struct ADDRESS -- a shared
+ * &sret_tmp for >16B, or the callee's dangling frame local for <=16B -- which
+ * must be copied into a per-arg temp slot before being handed to an outer call. */
+u64 x_struct_ret_call_sz(XLocals* t, ast::Expr* e) {
+    if (e == 0) { return 0; }
+    match (*e) {
+        ast::Expr::Call(cn, ca, cnargs) => {
+            byte* rt = xf_ret(&t->tb, cn);
+            if (rt != 0) {
+                if (x_is_struct(&t->tb, rt) != 0) { return x_sizeof(&t->tb, rt); }
+            }
+            return 0;
+        }
+        _ => { return 0; }
+    }
+}
+
+/* Copy the `sz`-byte struct at [rax] into arg-temp slot `sarg` and leave &slot
+ * in rax. Must run immediately after the struct-returning call, while [rax]
+ * still points at a valid result. */
+void x_argtmp_materialize(ce::Out* o, XLocals* t, u64 sarg, u64 sz) {
+    u64 off = t->argtmp_base + (sarg + 1) * t->argtmp_sz;
+    ce::out_str(o, "    mov rcx, rax\n");
+    ce::out_str(o, "    lea rax, [rbp - ");
+    ce::out_u64(o, off);
+    ce::out_str(o, "]\n");
+    u64 k = 0;
+    while (k < sz) {
+        ce::out_str(o, "    mov rdx, [rcx + ");
+        ce::out_u64(o, k);
+        ce::out_str(o, "]\n    mov [rax + ");
+        ce::out_u64(o, k);
+        ce::out_str(o, "], rdx\n");
+        k = k + 8;
+    }
+}
+
 void emit_x86_call(ce::Out* o, XLocals* t, byte* name, ast::Expr** args,
                     u64 nargs, u64 nparams) {
     /* sret: if the callee returns a >16-byte struct, the caller passes a
@@ -2924,6 +2973,7 @@ void emit_x86_call(ce::Out* o, XLocals* t, byte* name, ast::Expr** args,
     ce::out_str(o, "], rcx\n");
 
     u64 i = 0;
+    u64 sarg = 0;   /* running count of struct-return args (arg-temp slot index) */
     if (nargs <= cap) {
         /* --- Register-only path (<=6 args, the common case). Evaluate each
          * argument left to right and PUSH it. A nested call inside an argument
@@ -2937,6 +2987,8 @@ void emit_x86_call(ce::Out* o, XLocals* t, byte* name, ast::Expr** args,
          * rdi when sret; every push is undone before our own call. */
         while (i < nargs) {
             emit_x86_expr(o, t, args[i], nparams);
+            u64 ssz = x_struct_ret_call_sz(t, args[i]);
+            if (ssz != 0) { x_argtmp_materialize(o, t, sarg, ssz); sarg = sarg + 1; }
             ce::out_str(o, "    push rax\n");
             t->pending_stack = t->pending_stack + 8;
             i = i + 1;
@@ -2968,6 +3020,8 @@ void emit_x86_call(ce::Out* o, XLocals* t, byte* name, ast::Expr** args,
      * surrounding expression code never relies on across this call. */
     while (i < nargs) {
         emit_x86_expr(o, t, args[i], nparams);
+        u64 ssz = x_struct_ret_call_sz(t, args[i]);
+        if (ssz != 0) { x_argtmp_materialize(o, t, sarg, ssz); sarg = sarg + 1; }
         ce::out_str(o, "    push rax\n");
         t->pending_stack = t->pending_stack + 8;
         i = i + 1;
@@ -3928,6 +3982,13 @@ void emit_x86_func(ce::Out* o, ast::FuncDecl* fd, ast::Program* prog) {
         msi = msi + 1;
     }
     locals.sret_tmp = locals.sret_slot + max_ss;
+    /* Batch 70: per-arg materialization slots sit just past the saved-register
+     * region (sret_tmp+48), one slot per struct-by-value call argument. Sized
+     * to max_ss (>= the largest returnable struct, which is the only kind that
+     * appears as a struct-return-call argument). */
+    locals.argtmp_base = locals.sret_tmp + 48;
+    locals.argtmp_sz = max_ss;
+    u64 argtmp_bytes = 8 * max_ss;
 
     /* Prologue: save the caller's frame pointer, set up ours, store the
      * incoming SysV register args into their parameter slots, then reserve the
@@ -3950,7 +4011,7 @@ void emit_x86_func(ce::Out* o, ast::FuncDecl* fd, ast::Program* prog) {
      * it only "worked" when malloc served from the tcache fast path.) */
     ce::out_str(o, "    push rbp\n");
     ce::out_str(o, "    mov rbp, rsp\n");
-    u64 frame = locals.sret_tmp + 48;
+    u64 frame = locals.argtmp_base + argtmp_bytes;
     u64 frem = frame % 16;
     u64 target = 0;
     if (frem != target) { frame = frame + ((target + 16 - frem) % 16); }

@@ -11814,6 +11814,15 @@ struct XLocals {
     u64 sret_slot;    
     u64 ret_sz;       
     u64 sret_tmp;     
+    
+
+
+
+
+
+
+    u64 argtmp_base;  
+    u64 argtmp_sz;    
     u64 bind_base;    
     u64 maxbind;      
     u64 cur_bind;     
@@ -11891,6 +11900,8 @@ void xloc_init(XLocals* t) {
     t->sret_slot = 0;
     t->ret_sz = 0;
     t->sret_tmp = 0;
+    t->argtmp_base = 0;
+    t->argtmp_sz = 0;
     t->util_base = 0;
     t->bind_base = 0;
     t->maxbind = 0;
@@ -14105,6 +14116,44 @@ void emit_x86_vintrin(Out* o, XLocals* t, byte* name, Expr** args, u64 nargs, u6
     out_str(o, "    movdqu xmm0, [rsi]\n    movdqu [rdi], xmm0\n");
     out_str(o, "    xor eax, eax\n");
 }
+
+
+
+
+u64 x_struct_ret_call_sz(XLocals* t, Expr* e) {
+    if (e == 0) { return 0; }
+    match (*e) {
+        Expr::Call(cn, ca, cnargs) => {
+            byte* rt = xf_ret(&t->tb, cn);
+            if (rt != 0) {
+                if (x_is_struct(&t->tb, rt) != 0) { return x_sizeof(&t->tb, rt); }
+            }
+            return 0;
+        }
+        _ => { return 0; }
+    }
+}
+
+
+
+
+void x_argtmp_materialize(Out* o, XLocals* t, u64 sarg, u64 sz) {
+    u64 off = t->argtmp_base + (sarg + 1) * t->argtmp_sz;
+    out_str(o, "    mov rcx, rax\n");
+    out_str(o, "    lea rax, [rbp - ");
+    out_u64(o, off);
+    out_str(o, "]\n");
+    u64 k = 0;
+    while (k < sz) {
+        out_str(o, "    mov rdx, [rcx + ");
+        out_u64(o, k);
+        out_str(o, "]\n    mov [rax + ");
+        out_u64(o, k);
+        out_str(o, "], rdx\n");
+        k = k + 8;
+    }
+}
+
 void emit_x86_call(Out* o, XLocals* t, byte* name, Expr** args,
                     u64 nargs, u64 nparams) {
     
@@ -14132,6 +14181,7 @@ void emit_x86_call(Out* o, XLocals* t, byte* name, Expr** args,
     out_str(o, "], rcx\n");
 
     u64 i = 0;
+    u64 sarg = 0;   
     if (nargs <= cap) {
         
 
@@ -14145,6 +14195,8 @@ void emit_x86_call(Out* o, XLocals* t, byte* name, Expr** args,
 
         while (i < nargs) {
             emit_x86_expr(o, t, args[i], nparams);
+            u64 ssz = x_struct_ret_call_sz(t, args[i]);
+            if (ssz != 0) { x_argtmp_materialize(o, t, sarg, ssz); sarg = sarg + 1; }
             out_str(o, "    push rax\n");
             t->pending_stack = t->pending_stack + 8;
             i = i + 1;
@@ -14176,6 +14228,8 @@ void emit_x86_call(Out* o, XLocals* t, byte* name, Expr** args,
 
     while (i < nargs) {
         emit_x86_expr(o, t, args[i], nparams);
+        u64 ssz = x_struct_ret_call_sz(t, args[i]);
+        if (ssz != 0) { x_argtmp_materialize(o, t, sarg, ssz); sarg = sarg + 1; }
         out_str(o, "    push rax\n");
         t->pending_stack = t->pending_stack + 8;
         i = i + 1;
@@ -15136,6 +15190,13 @@ void emit_x86_func(Out* o, FuncDecl* fd, Program* prog) {
         msi = msi + 1;
     }
     locals.sret_tmp = locals.sret_slot + max_ss;
+    
+
+
+
+    locals.argtmp_base = locals.sret_tmp + 48;
+    locals.argtmp_sz = max_ss;
+    u64 argtmp_bytes = 8 * max_ss;
 
     
 
@@ -15158,7 +15219,7 @@ void emit_x86_func(Out* o, FuncDecl* fd, Program* prog) {
 
     out_str(o, "    push rbp\n");
     out_str(o, "    mov rbp, rsp\n");
-    u64 frame = locals.sret_tmp + 48;
+    u64 frame = locals.argtmp_base + argtmp_bytes;
     u64 frem = frame % 16;
     u64 target = 0;
     if (frem != target) { frame = frame + ((target + 16 - frem) % 16); }
