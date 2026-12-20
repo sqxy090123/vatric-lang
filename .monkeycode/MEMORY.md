@@ -1107,3 +1107,12 @@ future interactions.
   - **复核结论（重要更正）**：当前工具链（build/vatricc 构建）三后端的 `&&`/`||` **都真短路**且结果为严格 0/1。cemit 发 `&&`/`||`（gcc 天然短路）；x86 `emit_x86_expr` 的 Binary 用 jz/jnz + 标签真短路；VM 在 Binary 处单独处理 OP_AND/OP_OR（op_jz/op_jnz + patch_le32）。用"rhs 解引用空指针"的夹具 `tests/fixtures/shortcircuit_effects.vatr` 验证 native==C==VM==0（不短路会崩）。此前多条"&& 不短路"的记录源于早期 eager 的 LLVM 种子 / Batch 45 前的 VM；现工具链已不成立。嵌套 if 仍作为防御性写法保留（无害）。
   - **真 bug（本次修）**：内联器 copy-propagate 局部初始化 `p = 0` 到 `p[0]` → 生成 `0[0]`（C 语法非法，gcc 报 "subscripted value is neither array nor pointer"），即使该分支被短路、运行时不执行，C 仍类型检查报错。修复：`cemit` 的 `Index`/`Deref` 在基址是 `IntLit` 时发射 `((int64_t*)(<lit>))[...]`（byte* 宽度情形属 UB，忽略）。x86/VM 无此问题（发射地址+stride，不做 C 类型检查）。
   - 测试：`tests/test_shortcircuit.sh`（native==C==VM==0）。
+
+[Project Knowledge Summary]
+- Date: 2026-12-20
+- Context: Batch 79 Task 2 成员调用语法
+- Category: Parser / Backends
+- Instructions:
+  - **成员调用 `o.apply(5)`**：新增通用调用表达式节点 `Expr::CallExpr(callee, args, nargs)`。parser 的 postfix 循环在 member/index/paren 之后遇 `(` 时生成 CallExpr（裸名后跟 `(` 仍在 parse_primary 里成 Call，不受影响）。**Vatric match 不强制穷尽**——加枚举变体后各处 `_ =>` 兜底，不会编译失败；编译器自身源码无成员调用，故 selfhost 惰性不受影响。
+  - cemit：`cemit_expr_type`（Var→cectx_var_type；Member→查 prog->structs 字段类型，去尾 `*`）解析 callee 的 fn 类型，再 `((R(*)(P..))(void*)(callee))(args)` 调用。x86：寄存器路径（≤6 参），先压参→弹进 ABI 寄存器→求值 callee（Var/Member 只碰 rax）→`call rax`；>6 参 x86 暂不支持（发 xor eax,eax + 注释）。VM：CallExpr 直接报错。
+  - 测试：`tests/test_fn_member.sh`（native==C==15，嵌套 member + 2 参函数；VM 拒绝）。CTest 54。
