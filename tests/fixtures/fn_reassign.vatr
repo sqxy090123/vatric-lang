@@ -1,0 +1,5 @@
+/* Batch 78: a fn-typed variable may be reassigned. f starts as dbl, then is
+ * reassigned to inc; f(5) = 6. Expected: 6. */
+i64 dbl(i64 x) { return x + x; }
+i64 inc(i64 x) { return x + 1; }
+i64 main() { fn(i64) -> i64 f = dbl; f = inc; return f(5); }

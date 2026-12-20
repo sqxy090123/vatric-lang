@@ -25,6 +25,8 @@ check_case(){
 }
 check_case fn_indirect "$SRC_ROOT/tests/fixtures/fn_indirect.vatr" 50
 check_case fn_struct "$SRC_ROOT/tests/fixtures/fn_struct.vatr" 10
+check_case fn_reassign "$SRC_ROOT/tests/fixtures/fn_reassign.vatr" 6
+check_case fn_struct_array "$SRC_ROOT/tests/fixtures/fn_struct_array.vatr" 16
 # VM must reject fn values (nonzero compile, clear message).
 set +e
 VATR_IN="$SRC_ROOT/tests/fixtures/fn_indirect.vatr" VATR_OUT="$WORK/vm.vatbc" "$MOTHER" >"$WORK/vm.out" 2>&1
