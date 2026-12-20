@@ -1,0 +1,10 @@
+/* Batch 75: struct-valued field assignment (`o.i = x` must COPY the struct, not
+ * store its address). In{a,b}=10,32; Out{i,z}; o.z=99; o.i=x => 10+32+99=141. */
+struct In { i64 a; i64 b; }
+struct Out { In i; i64 z; }
+i64 main() {
+    In x; x.a = 10; x.b = 32;
+    Out o; o.z = 99;
+    o.i = x;
+    return o.i.a + o.i.b + o.z;
+}

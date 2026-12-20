@@ -293,6 +293,11 @@ add_test(NAME main_args
     COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_main_args.sh
     $<TARGET_FILE:vatricc>)
 
+# Batch 75: VM nested struct-field copy fix.
+add_test(NAME nested_struct
+    COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_nested_struct.sh
+    $<TARGET_FILE:vatricc>)
+
 # Batch 75: stdlib/args.vatr (native+C; VM has no argv).
 add_test(NAME args
     COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_args.sh

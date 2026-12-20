@@ -8716,13 +8716,23 @@ void emit_stmt(VecU8* c, Ctx* ctx, Stmt* s) {
             emit_u64(c, field_offset(ctx, expr_type(ctx, base), field));
             emit_u8(c, op_add());
             emit_expr(c, ctx, value);
-            emit_u8(c, op_storef());
-            emit_u8(c, ptr_size());
             
 
 
 
-            emit_u8(c, op_pop());
+
+            byte* fty = field_type(ctx, expr_type(ctx, base), field);
+            if (is_struct_type(ctx, fty) != 0) {
+                emit_struct_copy(c, ctx, size_of_type(ctx, fty));
+            } else {
+                emit_u8(c, op_storef());
+                emit_u8(c, ptr_size());
+                
+
+
+
+                emit_u8(c, op_pop());
+            }
         }
         Stmt::IndexStore(base, idx, value) => {
             

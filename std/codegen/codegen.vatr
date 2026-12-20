@@ -1998,13 +1998,23 @@ void emit_stmt(VecU8* c, Ctx* ctx, ast::Stmt* s) {
             emit_u64(c, field_offset(ctx, expr_type(ctx, base), field));
             emit_u8(c, op_add());
             emit_expr(c, ctx, value);
-            emit_u8(c, op_storef());
-            emit_u8(c, ptr_size());
-            /* STOREF yields the stored value (the VM's assignment-expression
-             * contract), but a Vatric statement-store discards it. POP it so a
-             * store-heavy loop does not leak one slot per iteration and blow
-             * VM_STACK_CAP. */
-            emit_u8(c, op_pop());
+            /* Batch 75: a struct-valued field (`o.i = x`, o.i is a struct) must
+             * COPY the struct bytes, not STOREF the source's ADDRESS. The
+             * address model makes emit_expr(value) push &value, so the stack is
+             * [dst, src] -- exactly what emit_struct_copy wants. Scalar fields
+             * keep the single-word STOREF. */
+            byte* fty = field_type(ctx, expr_type(ctx, base), field);
+            if (is_struct_type(ctx, fty) != 0) {
+                emit_struct_copy(c, ctx, size_of_type(ctx, fty));
+            } else {
+                emit_u8(c, op_storef());
+                emit_u8(c, ptr_size());
+                /* STOREF yields the stored value (the VM's assignment-expression
+                 * contract), but a Vatric statement-store discards it. POP it so
+                 * a store-heavy loop does not leak one slot per iteration and
+                 * blow VM_STACK_CAP. */
+                emit_u8(c, op_pop());
+            }
         }
         ast::Stmt::IndexStore(base, idx, value) => {
             /* `base[idx] = value`: address = base + idx*stride; STOREF. */
