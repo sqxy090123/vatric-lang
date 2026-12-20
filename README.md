@@ -334,6 +334,37 @@ i64 main() {
 
 `&&`、`||` 三后端（native / C / VM）均为**真短路**：左侧已决定结果时右侧不求值，结果归一化为严格 `0`/`1`（如 `42 && 7 == 1`、`0 || 42 == 1`）。因此 `p != 0 && p[0] == 1` 在 `p` 为空时是安全的（右侧不执行）。
 
+## 并行计算（Batch 80-81）
+
+`stdlib/parallel.vatr`（依赖 `stdlib/thread.vatr` 的 pthread 封装）提供 `parallel_for(threads, arr, n, f)`：把 `arr[0..n)` 静态连续分片给 `threads` 个线程（≤8），每线程对区间元素施加 `f`（`fn(i64)->i64`，写回 `arr`）。仅 **native / C**（pthreads）；VM 后端不支持。
+
+```vatr
+use "../../stdlib/parallel.vatr";
+i64 dbl(i64 x) { return x + x; }
+i64 main() {
+    i64 n = 1000; i64* a = malloc(n * 8);
+    i64 i = 0; while (i < n) { a[i] = i; i = i + 1; }
+    parallel_for(4, a, n, dbl);
+    return serial_sum(a, n) == 999000 ? 0 : 1;
+}
+```
+
+**性能（2 核机器，`scripts/bench81.sh`，CPU 密集，5 次中位）**：
+
+| N | 串行 | p1 | p2 | p4 |
+|---|---|---|---|---|
+| 10000 | 44ms | 39ms | 20ms (2.20x) | 20ms (2.20x) |
+| 100000 | 389ms | 378ms | 191ms (2.04x) | 191ms (2.04x) |
+| 1000000 | 3772ms | 3781ms | 1901ms (1.98x) | 1909ms (1.98x) |
+
+2 线程接近 2 核线性加速（~2x）；4/8 线程受限于 2 物理核，封顶在 ~2x。
+
+**并行 SHA-256d 挖矿示例**（`examples/parallel_sha256d.vatr`，用法 `<s|p> <threads> <n>`）：每个 nonce 构造 64 字节块，算 SHA-256d，把摘要首字写入 `arr`；退出码为 `(校验和 + 7×命中数)&255`，串行/并行一致。N=100000 串行 51ms → 2 线程 26ms（1.96x）。`examples/parallel_sha256d.c` 是等价的 C 参考实现，交叉校验退出码一致（如 n=4000 均为 177）。
+
+**与 C 对比（软件 SHA-256d，N=200000，5 次中位，均 -O3）**：C 串行 101ms / p2 53ms；Vatric x86 串行 396ms / p2 219ms（约为 C 的 4.1x，双方都 ~2x 并行加速）。SHA-NI 变体待补。
+
+**限制**：≤8 线程、静态分片（负载不均时会有拖尾）、仅 native/C、VM 不支持。`[byte;N]` 小元素数组在 C 后端不支持、x86 上不可靠——哈希等按 `u32` 字处理（见示例）。
+
 ## GPU 支持（骨架）
 
 `--emit-cuda` 识别顶层 `kernel` 定义，不做 LLVM IR 代码生成，而是：

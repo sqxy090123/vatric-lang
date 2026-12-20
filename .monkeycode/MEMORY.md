@@ -1126,3 +1126,14 @@ future interactions.
   - **use 行必须带分号**：`use "x.vatr";`。漏分号 → `parse_program` 跳过 `use STRING` 后错位，后续函数体被误解析（局部变量泄漏成全局、函数消失）。这是本次踩坑点。
   - `stdlib/thread.vatr`（ThreadJob{fn,arr,lo,hi} + thread_job_run + extern）、`stdlib/parallel.vatr`（parallel_for：静态连续分片，≤8 线程，`[ThreadJob;8]`+`[i64;8]` 局部数组；serial_sum）。数组元素取址 `&jobs[k]`/`&tids[k]` 作指针实参 OK。
   - 测试：`tests/test_parallel.sh`（4 线程并行翻倍 1000 元素，校验和==串行 999000；native==C；VM 拒绝）。CTest 55。
+
+[Project Knowledge Summary]
+- Date: 2026-12-20
+- Context: Batch 81 parallel_for 性能 + 并行 SHA-256d + C 对比
+- Category: Backends / Perf / Stdlib
+- Instructions:
+  - **x86 循环寄存器提升的 CallExpr 漏洞（重要修复）**：`x_prom_expr_bad` 只把 `Expr::Call` 判为"含调用"（禁止把循环变量提升到 caller-saved r10/r11/r8/r9/rsi/rdi），却漏了新的 `Expr::CallExpr`（成员/间接调用）→ thread_job_run 的循环（含 `j->fn(...)`）被误提升，计数器放进 r10，间接调用把它冲掉 → 死循环/错误校验和。修复：`x_prom_expr_bad` 对 CallExpr 返回 1（`x_prom_scan_expr` 也递归 callee+args）。**教训**：加新 Expr 变体后，凡"是否含调用/纯"之类的 `_ => 0` 兜底检测器都要显式处理，否则语义/优化会错。
+  - **`[byte;N]` 小元素数组**：C 后端不支持（"small-element arrays not supported"），x86 上读取不可靠（byte 可能按有符号读、索引/打印异常）。哈希/字节处理改用 `[u32;N]` 字（见 examples/sha256.vatr、parallel_sha256d.vatr）。打印数字也避 byte 数组 → 用退出码或 u32 方案。
+  - **性能（2 核机器，CPU 密集，5 次中位）**：parallel_for N=100000 串行 389ms→p2 191ms（2.04x）；N=1e6 3772→1901ms（1.98x）；4/8 线程封顶 ~2x（2 物理核）。parallel SHA-256d N=1e5 串行 51ms→p2 26ms（1.96x）。
+  - **C 对比（软件 SHA-256d，N=2e5，均 -O3）**：C p2=53ms vs Vatric x86 p2=219ms → Vatric 约 4.1x 慢（双方都 ~2x 并行）。C 参考实现 examples/parallel_sha256d.c 与 Vatric 校验和一致（n=4000 → 177），验证 SHA-256d 正确。
+  - 测试：test_parallel_bench.sh（serial==parallel 校验和，抓 r10 回归）、test_parallel_sha256d.sh（serial==parallel；native==C；VM 拒绝）。CTest 57。
