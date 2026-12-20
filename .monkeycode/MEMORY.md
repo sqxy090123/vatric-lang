@@ -1027,3 +1027,14 @@ future interactions.
   - **bug③ 真实根因**：≤16 字节结构体返回，callee emit `lea rax,[rbp-32]`——**指向自己已销毁栈帧的悬垂指针**（不是 sret 缓冲重叠）。>16 字节走 sret（caller 缓冲，正确）。d1/d2（make().a / P q=make()）能对，只因在下一帧覆盖前立即读取；`dup(make(7))` 里 dup 序言覆盖后才读 → 垃圾。**修复（方案1，caller 侧物化）**：`emit_x86_call` 对每个「结构体返回调用」实参，调用返回后立刻把 sizeof 字节从 [rax] 拷进**每实参独立帧槽**（XLocals.argtmp_base/argtmp_sz，帧预留 8*max_ss），传该槽地址。同时修了「多个 >16 结构体实参共用 sret_tmp」的隐患。
   - **bug① 指针算术**：`p + n`（typed pointer）不按 sizeof(*p) 缩放。**影响 native + VM 两个后端**（任务原以为只 native）；C 天然正确。**修复（方案2，后端局部，因 AST 无 per-expr resolved type，方案1 的 AST pass 不可行）**：x86 在 Binary ADD/SUB 对指针 lhs 走 `imul rcx,stride`（绕过 imm/mem/general 快路径）；VM 用 expr_type+elem_stride 同理。**坑：VM 的 `expr_type(Index)` 返回 base(指针)类型而非元素类型**，故 VM 侧必须排除 Index/Deref lhs（否则 `p[0]+p[1]` 被错误缩放，shortcircuit/prefetch 回归）。byte*/u8*（stride 1）不缩放。
   - 两修复均：自举 INTACT、CTest 43/43、crypto 内核无回归（Blake2b 102→101、RSA 128→127、SHA 231→231）。commit 11e37d6（③）、09581d6（①）。
+
+[Project Knowledge Summary]
+- Date: 2026-12-20
+- Context: Batch 71 泛型修复（泛型结构体返回 + var 结构体推断）
+- Category: Parser / Mono / Frontend
+- Instructions:
+  - **bug①（泛型函数返回泛型结构体）根因是 PARSER，不是 mono**：`Box<T> make_box<T>(T x)` 顶层声明分派（parser.vatr ~1952 分支）只在 `name` 后是 `(` 时判为函数；泛型函数 name 后是 `<`（自身类型参数）→ 整条声明被 `p_synchronize` 丢弃 → 调用悬空。修复：该分支在 `nk==LT` 时也置 `is_cfunc=1`（`parse_cfunc` 本就能用 `p_typename` 解析 `Box<T>` 返回类型、用 `parse_gparams` 解析 `<T>`）。**mono_instance 的返回类型替换（`fd->ret = mono_type(...)`）本来是对的**。
+  - **泛型实参推断只从参数类型推**（mono_infer）：`T` / `T*` 参数可推；**`Box<T>` 作为参数类型推不出**（→ `cannot infer type parameter`）。字面量实参恒推 `i64`。故 `Box<byte> = make_box(7)` 仍得 i64 实例；要 byte 用 **turbofish `make_box::<byte>(7)`**（注意必须 `::`，裸 `<` 会被解析成比较）。`as byte` 不支持（只 i64/i32/u64/u32/u8/f64）。
+  - **bug②（`var x = 结构体返回调用()` 被推成 i64）**：`var` → `VarDecl` 空类型；三个后端都默认 i64（cemit 仅特判 EnumConstruct）。修复：`ast::infer_var_types`（在 mono 之后、inline 之前跑）——空类型 VarDecl 且 init 是 Call 且返回类型是已注册 struct → 置为该 struct 类型；标量/非 Call init 不动。**Vatric 无前向声明**，故 walker 不能有 `ivt_block` 原型、不能互递归，只能 ivt_stmt 自递归 + 内联循环。枚举变体可直接 `*s = Stmt::VarDecl(...)` 原地改（无需 arena）。
+  - 修复后：g1b/g2/g1t3 三后端一致；`Box<i64>`+`Box<byte>` 两份实例正确；自举 INTACT、CTest 44/44（新增 generic_return）。commit ed17bfb。
+  - **Batch 72 注意**：要 `Slice<T>`/`Vec<T>` 真正好用，还需「从 `Slice<T>` 参数推断 T」（mono_infer 未支持），否则只能 turbofish 或从标量/指针参数推。
