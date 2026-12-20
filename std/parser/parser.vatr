@@ -1967,6 +1967,14 @@ ast::Program* parse_program(Parser* p) {
                         if (jk == lx::TokenKind::IDENT) {
                             lx::TokenKind nk = p_tok_at(p, gj + 1).kind;
                             if (nk == lx::TokenKind::LPAREN) { is_cfunc = 1; }
+                            /* Batch 71: a GENERIC function whose return type is a
+                             * generic-struct application: `Box<T> name<T>(...)`.
+                             * After the name comes '<' (the fn's own type params),
+                             * not '(' -- without this the whole declaration was
+                             * dropped by p_synchronize. parse_cfunc handles both
+                             * the `Box<T>` return type (via p_typename) and the
+                             * `<T>` param list (via parse_gparams). */
+                            if (nk == lx::TokenKind::LT) { is_cfunc = 1; }
                             if (nk == lx::TokenKind::EQUAL || nk == lx::TokenKind::SEMI) { is_global = 1; }
                         }
                     }

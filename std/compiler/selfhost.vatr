@@ -1075,6 +1075,81 @@ Stmt* new_var_decl(Arena* a, byte* name, byte* ty, Expr* init) {
     return s;
 }
 
+
+
+
+
+
+
+byte* ivt_find_ret(Program* p, byte* name) {
+    u64 i = 0;
+    while (i < p->nfuncs) {
+        if (ast_name_eq(p->funcs[i]->name, name) != 0) { return p->funcs[i]->ret; }
+        i = i + 1;
+    }
+    return 0;
+}
+u8 ivt_is_struct(Program* p, byte* ty) {
+    u64 i = 0;
+    while (i < p->nstructs) {
+        if (ast_name_eq(p->structs[i]->name, ty) != 0) { return 1; }
+        i = i + 1;
+    }
+    return 0;
+}
+void ivt_stmt(Program* p, Stmt* s) {
+    if (s == 0) { return; }
+    match (*s) {
+        Stmt::VarDecl(nm, ty, init) => {
+            if (ty[0] == 0 && init != 0) {
+                match (*init) {
+                    Expr::Call(cn, ca, cnargs) => {
+                        byte* rt = ivt_find_ret(p, cn);
+                        if (rt != 0) {
+                            if (ivt_is_struct(p, rt) != 0) { *s = Stmt::VarDecl(nm, rt, init); }
+                        }
+                    }
+                    _ => { }
+                }
+            }
+        }
+        Stmt::IfStmt(cond, tb, ntb, eb, neb) => {
+            u64 i = 0;
+            while (i < ntb) { ivt_stmt(p, tb[i]); i = i + 1; }
+            if (eb != 0) {
+                u64 j = 0;
+                while (j < neb) { ivt_stmt(p, eb[j]); j = j + 1; }
+            }
+        }
+        Stmt::WhileStmt(cond, body, n) => {
+            u64 i = 0;
+            while (i < n) { ivt_stmt(p, body[i]); i = i + 1; }
+        }
+        Stmt::BlockStmt(body, n) => {
+            u64 i = 0;
+            while (i < n) { ivt_stmt(p, body[i]); i = i + 1; }
+        }
+        Stmt::ForContinue(inner) => { ivt_stmt(p, inner); }
+        Stmt::MatchStmt(expr, arms, n) => {
+            u64 i = 0;
+            while (i < n) {
+                u64 j = 0;
+                while (j < arms[i]->nbody) { ivt_stmt(p, arms[i]->body[j]); j = j + 1; }
+                i = i + 1;
+            }
+        }
+        _ => { }
+    }
+}
+void infer_var_types(Program* p) {
+    u64 i = 0;
+    while (i < p->nfuncs) {
+        u64 j = 0;
+        while (j < p->funcs[i]->nbody) { ivt_stmt(p, p->funcs[i]->body[j]); j = j + 1; }
+        i = i + 1;
+    }
+}
+
 Stmt* new_return(Arena* a, Expr* value) {
     Stmt* s = arena_alloc(a, node_sz());
     *s = Stmt::ReturnStmt(value);
@@ -5743,6 +5818,14 @@ Program* parse_program(Parser* p) {
                         if (jk == TokenKind::IDENT) {
                             TokenKind nk = p_tok_at(p, gj + 1).kind;
                             if (nk == TokenKind::LPAREN) { is_cfunc = 1; }
+                            
+
+
+
+
+
+
+                            if (nk == TokenKind::LT) { is_cfunc = 1; }
                             if (nk == TokenKind::EQUAL || nk == TokenKind::SEMI) { is_global = 1; }
                         }
                     }
@@ -16206,6 +16289,11 @@ i32 main() {
         free(toks.data);
         return 1;
     }
+
+    
+
+
+    infer_var_types(prog);
 
     
 

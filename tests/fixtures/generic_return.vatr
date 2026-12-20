@@ -1,0 +1,17 @@
+/* Batch 71: generic fn returns a generic struct + `var` infers a struct return.
+ *   var p = make_p()        -> P{a=1,b=2} = 3        (var struct inference)
+ *   Box<i64> a = make_box(42) -> 42                  (generic-struct return, arg-inferred)
+ *   Box<byte> c = make_box::<byte>(7) -> 7           (turbofish byte instance)
+ * Sum = 3 + 42 + 7 = 52, &0xFF = 52. */
+struct P { i64 a; i64 b; }
+P make_p() { P p; p.a = 1; p.b = 2; return p; }
+
+struct Box<T> { T val; }
+Box<T> make_box<T>(T x) { Box<T> b; b.val = x; return b; }
+
+i64 main() {
+    var p = make_p();
+    Box<i64> a = make_box(42);
+    Box<byte> c = make_box::<byte>(7);
+    return (p.a + p.b) + a.val + c.val;
+}

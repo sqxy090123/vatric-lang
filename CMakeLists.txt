@@ -162,6 +162,11 @@ add_test(NAME generic_struct
     COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_generic_struct.sh
     $<TARGET_FILE:vatricc> $<TARGET_FILE:vatrvm>)
 
+# Batch 71: generic fn returning a generic struct + `var` struct inference.
+add_test(NAME generic_return
+    COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_generic_return.sh
+    $<TARGET_FILE:vatricc>)
+
 # Batch 41: nested generic structs A<B<C>> (`>>` split from SHR in the parser's
 # generic context) + a plain `x >> 2` regression; 42 on C/x86/VM.
 add_test(NAME generic_nested
