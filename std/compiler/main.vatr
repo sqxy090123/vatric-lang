@@ -20,6 +20,7 @@ use "../parser/parser.vatr" as ps;
 use "../codegen/codegen.vatr" as cg;
 use "../cemit/cemit.vatr" as ce;
 use "../backend/x86_64.vatr" as x86;
+use "../backend/ir.vatr" as ir;
 
 extern public byte* getenv(byte* name);
 extern public void* fopen(byte* filename, byte* mode);

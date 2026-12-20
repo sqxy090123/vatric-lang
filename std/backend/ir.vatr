@@ -1,0 +1,72 @@
+/* Batch 90 Task B1: three-address IR scaffold (opt3 RA backend, VATR_RA=1).
+ * NOT wired in: pulled in with an (unused) `use` so it compiles and is
+ * self-host validated, but emits nothing into program output (default output
+ * unchanged). Flat u64 instruction buffer, 7 words per instruction. */
+
+u64 ir_op_imm()    { return 0; }
+u64 ir_op_var()    { return 1; }
+u64 ir_op_setvar() { return 2; }
+u64 ir_op_binop()  { return 3; }
+u64 ir_op_load()   { return 4; }
+u64 ir_op_store()  { return 5; }
+u64 ir_op_label()  { return 6; }
+u64 ir_op_br()     { return 7; }
+u64 ir_op_jmp()    { return 8; }
+u64 ir_op_ret()    { return 9; }
+
+u64 ir_wpi() { return 7; }
+u64 ir_wsz() { return 8; }
+u64 ir_irfunc_sz() { return 64; }
+
+struct IRFunc {
+    u64* insts;   /* flat: ir_wpi() words per instruction */
+    byte** names; /* variable name per instruction (or 0) */
+    u64 n;
+    u64 cap;
+    u64 nvreg;
+    u64 nlabel;
+    byte** vty;   /* vreg -> type string */
+    u64 vcap;
+}
+
+IRFunc* ir_new(u64 cap) {
+    IRFunc* f = malloc(ir_irfunc_sz());
+    f->insts = malloc(cap * ir_wpi() * ir_wsz());
+    f->names = malloc(cap * ir_wsz());
+    f->n = 0;
+    f->cap = cap;
+    f->nvreg = 0;
+    f->nlabel = 0;
+    f->vcap = cap;
+    f->vty = malloc(cap * ir_wsz());
+    return f;
+}
+
+u64 ir_vreg(IRFunc* f, byte* ty) {
+    u64 v = f->nvreg;
+    f->nvreg = f->nvreg + 1;
+    if (v < f->vcap) { f->vty[v] = ty; }
+    return v;
+}
+
+u64 ir_label(IRFunc* f) {
+    u64 l = f->nlabel;
+    f->nlabel = f->nlabel + 1;
+    return l;
+}
+
+u64 ir_emit(IRFunc* f, u64 op, u64 dst, u64 a, u64 b, u64 imm, u64 op2, byte* name) {
+    u64 base = f->n * ir_wpi();
+    f->insts[base] = op;
+    f->insts[base + 1] = dst;
+    f->insts[base + 2] = a;
+    f->insts[base + 3] = b;
+    f->insts[base + 4] = imm;
+    f->insts[base + 5] = op2;
+    f->insts[base + 6] = 0;
+    f->names[f->n] = name;
+    f->n = f->n + 1;
+    return f->n - 1;
+}
+
+u64 ir_f(IRFunc* f, u64 i, u64 field) { return f->insts[i * ir_wpi() + field]; }
