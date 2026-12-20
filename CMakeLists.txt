@@ -115,6 +115,11 @@ add_test(NAME parallel_sha256d
     COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_parallel_sha256d.sh
     $<TARGET_FILE:vatricc>)
 
+# SHA-NI SHA-256d cross-validation (Vatric sw/ni == C sw/ni; serial==parallel).
+add_test(NAME parallel_shani
+    COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_parallel_shani.sh
+    $<TARGET_FILE:vatricc>)
+
 # Top-level named constants (`const NAME = <expr>;`) on the self-hosted
 # compiler: the value is inlined to an IntLit, so consts.vatr must exit 42 on
 # the native, C and VM backends. (The LLVM seed only supports local `const`.)
