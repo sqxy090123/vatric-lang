@@ -20,7 +20,6 @@ u64 ir_irfunc_sz() { return 64; }
 
 struct IRFunc {
     u64* insts;   /* flat: ir_wpi() words per instruction */
-    i64* imms;    /* parallel: i64 immediate per instruction */
     byte** names; /* variable name per instruction (or 0) */
     u64 n;
     u64 cap;
@@ -33,7 +32,6 @@ struct IRFunc {
 IRFunc* ir_new(u64 cap) {
     IRFunc* f = malloc(ir_irfunc_sz());
     f->insts = malloc(cap * ir_wpi() * ir_wsz());
-    f->imms = malloc(cap * ir_wsz());
     f->names = malloc(cap * ir_wsz());
     f->n = 0;
     f->cap = cap;
@@ -57,14 +55,13 @@ u64 ir_label(IRFunc* f) {
     return l;
 }
 
-u64 ir_emit(IRFunc* f, u64 op, u64 dst, u64 a, u64 b, i64 imm, u64 op2, byte* name) {
+u64 ir_emit(IRFunc* f, u64 op, u64 dst, u64 a, u64 b, u64 imm, u64 op2, byte* name) {
     u64 base = f->n * ir_wpi();
     f->insts[base] = op;
     f->insts[base + 1] = dst;
     f->insts[base + 2] = a;
     f->insts[base + 3] = b;
-    f->imms[f->n] = imm;
-    f->insts[base + 4] = 0;
+    f->insts[base + 4] = imm;
     f->insts[base + 5] = op2;
     f->insts[base + 6] = 0;
     f->names[f->n] = name;
@@ -73,218 +70,3 @@ u64 ir_emit(IRFunc* f, u64 op, u64 dst, u64 a, u64 b, i64 imm, u64 op2, byte* na
 }
 
 u64 ir_f(IRFunc* f, u64 i, u64 field) { return f->insts[i * ir_wpi() + field]; }
-
-/* ---- Batch 90 Task B2: AST -> IR lowering (call-free SHA-subset) --------
- * Covers IntLit/Var/Binary/Index and VarDecl/Assign/While/IndexStore/Return.
- * Any other node (call/struct/member/builtin/generic/if/match/...) makes the
- * function inapplicable: ir_lower_func returns 0 and the caller falls back to
- * the old emitter. Read-only (no pipeline wiring yet). */
-use "../parser/ast.vatr" as ast;
-
-u8 ir_streq(byte* a, byte* b) {
-    i64 i = 0;
-    while (a[i] != 0) { if (a[i] != b[i]) { return 0; } i = i + 1; }
-    if (b[i] != 0) { return 0; }
-    return 1;
-}
-u8 ir_is_ptr(byte* ty) {
-    if (ty == 0) { return 0; }
-    u64 n = 0; while (ty[n] != 0) { n = n + 1; }
-    if (n > 0) { if (ty[n - 1] == '*') { return 1; } }
-    return 0;
-}
-u8 ir_has_u32(byte* ty) {
-    if (ty == 0) { return 0; }
-    u64 i = 0;
-    while (ty[i] != 0) {
-        if (ty[i] == 'u') { if (ty[i+1] == '3') { if (ty[i+2] == '2') { return 1; } } }
-        if (ty[i] == 'i') { if (ty[i+1] == '3') { if (ty[i+2] == '2') { return 1; } } }
-        i = i + 1;
-    }
-    return 0;
-}
-i64 ir_elem_size(byte* ty) { if (ir_has_u32(ty) != 0) { return 4; } return 8; }
-byte* ir_elem_ty(byte* ty) { if (ir_has_u32(ty) != 0) { return "u32"; } return "i64"; }
-u64 ir_binop_code(ast::BinOp op) {
-    if (op == ast::BinOp::OP_ADD) { return 1; }
-    if (op == ast::BinOp::OP_SUB) { return 2; }
-    if (op == ast::BinOp::OP_MUL) { return 3; }
-    if (op == ast::BinOp::OP_DIV) { return 4; }
-    if (op == ast::BinOp::OP_MOD) { return 5; }
-    if (op == ast::BinOp::OP_AND) { return 6; }
-    if (op == ast::BinOp::OP_OR) { return 7; }
-    if (op == ast::BinOp::OP_SHL) { return 8; }
-    if (op == ast::BinOp::OP_SHR) { return 9; }
-    if (op == ast::BinOp::OP_BITAND) { return 10; }
-    if (op == ast::BinOp::OP_BITXOR) { return 11; }
-    if (op == ast::BinOp::OP_BITOR) { return 12; }
-    if (op == ast::BinOp::OP_EQ) { return 13; }
-    if (op == ast::BinOp::OP_NE) { return 14; }
-    if (op == ast::BinOp::OP_LT) { return 15; }
-    if (op == ast::BinOp::OP_LE) { return 16; }
-    if (op == ast::BinOp::OP_GT) { return 17; }
-    if (op == ast::BinOp::OP_GE) { return 18; }
-    return 0;
-}
-
-struct TypeEnv { byte** names; byte** tys; u64 n; u64 cap; }
-u64 tenv_sz() { return 32; }
-TypeEnv* tenv_new(u64 cap) {
-    TypeEnv* e = malloc(tenv_sz());
-    e->names = malloc(cap * 8); e->tys = malloc(cap * 8);
-    e->n = 0; e->cap = cap;
-    return e;
-}
-void tenv_add(TypeEnv* e, byte* nm, byte* ty) {
-    if (e->n < e->cap) { e->names[e->n] = nm; e->tys[e->n] = ty; e->n = e->n + 1; }
-}
-byte* tenv_find(TypeEnv* e, byte* nm) {
-    u64 i = 0;
-    while (i < e->n) { if (ir_streq(e->names[i], nm) != 0) { return e->tys[i]; } i = i + 1; }
-    return 0;
-}
-
-u64 ir_bad() { return 0xFFFFFFFFFFFFFFFF; }
-u64 ir_lower_expr(IRFunc* f, TypeEnv* env, ast::Expr* e) {
-    if (e == 0) { return ir_bad(); }
-    match (*e) {
-        ast::Expr::IntLit(v) => { u64 t = ir_vreg(f, "i64"); ir_emit(f, ir_op_imm(), t, 0, 0, v, 0, 0); return t; }
-        ast::Expr::Var(name) => {
-            byte* ty = tenv_find(env, name);
-            if (ty == 0) { ty = "i64"; }
-            u64 t = ir_vreg(f, ty);
-            ir_emit(f, ir_op_var(), t, 0, 0, 0, 0, name);
-            return t;
-        }
-        ast::Expr::Binary(l, op, r) => {
-            u64 vl = ir_lower_expr(f, env, l);
-            if (vl == ir_bad()) { return ir_bad(); }
-            u64 vr = ir_lower_expr(f, env, r);
-            if (vr == ir_bad()) { return ir_bad(); }
-            byte* lt = f->vty[vl]; byte* rt = f->vty[vr];
-            byte* dt = "i64";
-            u64 bc = ir_binop_code(op);
-            if ((bc == 1 || bc == 2) && ir_is_ptr(lt) != 0) { dt = lt; }
-            else if (ir_has_u32(lt) != 0) { dt = "u32"; }
-            else if (ir_has_u32(rt) != 0) { dt = "u32"; }
-            u64 t = ir_vreg(f, dt);
-            ir_emit(f, ir_op_binop(), t, vl, vr, 0, bc, 0);
-            return t;
-        }
-        ast::Expr::Index(b, idx) => {
-            u64 vb = ir_lower_expr(f, env, b);
-            if (vb == ir_bad()) { return ir_bad(); }
-            u64 vi = ir_lower_expr(f, env, idx);
-            if (vi == ir_bad()) { return ir_bad(); }
-            i64 es = ir_elem_size(f->vty[vb]);
-            byte* et = ir_elem_ty(f->vty[vb]);
-            u64 t = ir_vreg(f, et);
-            ir_emit(f, ir_op_load(), t, vb, vi, es, 0, 0);
-            return t;
-        }
-        _ => { return ir_bad(); }
-    }
-}
-
-u64 ir_lower_stmt(IRFunc* f, TypeEnv* env, ast::Stmt* s) {
-    if (s == 0) { return 0; }
-    match (*s) {
-        ast::Stmt::VarDecl(nm, ty, init) => {
-            if (init != 0) {
-                u64 v = ir_lower_expr(f, env, init);
-                if (v == ir_bad()) { return ir_bad(); }
-                ir_emit(f, ir_op_setvar(), 0, v, 0, 0, 0, nm);
-                byte* dt = ty;
-                if (dt[0] == 0) { dt = f->vty[v]; }
-                tenv_add(env, nm, dt);
-            } else {
-                tenv_add(env, nm, ty);
-            }
-            return 0;
-        }
-        ast::Stmt::AssignStmt(nm, val) => {
-            u64 v = ir_lower_expr(f, env, val);
-            if (v == ir_bad()) { return ir_bad(); }
-            ir_emit(f, ir_op_setvar(), 0, v, 0, 0, 0, nm);
-            return 0;
-        }
-        ast::Stmt::IndexStore(base, idx, val) => {
-            u64 vb = ir_lower_expr(f, env, base);
-            if (vb == ir_bad()) { return ir_bad(); }
-            u64 vi = ir_lower_expr(f, env, idx);
-            if (vi == ir_bad()) { return ir_bad(); }
-            u64 vv = ir_lower_expr(f, env, val);
-            if (vv == ir_bad()) { return ir_bad(); }
-            i64 es = ir_elem_size(f->vty[vb]);
-            ir_emit(f, ir_op_store(), 0, vb, vi, es, vv, 0);
-            return 0;
-        }
-        ast::Stmt::WhileStmt(cond, body, n) => {
-            u64 lhead = ir_label(f); u64 lend = ir_label(f);
-            ir_emit(f, ir_op_label(), 0, 0, 0, 0, lhead, 0);
-            u64 c = ir_lower_expr(f, env, cond);
-            if (c == ir_bad()) { return ir_bad(); }
-            ir_emit(f, ir_op_br(), 0, c, 0, 0, lend, 0);
-            u64 i = 0;
-            while (i < n) { if (ir_lower_stmt(f, env, body[i]) == ir_bad()) { return ir_bad(); } i = i + 1; }
-            ir_emit(f, ir_op_jmp(), 0, 0, 0, 0, lhead, 0);
-            ir_emit(f, ir_op_label(), 0, 0, 0, 0, lend, 0);
-            return 0;
-        }
-        ast::Stmt::ReturnStmt(v) => {
-            if (v != 0) { u64 r = ir_lower_expr(f, env, v); if (r == ir_bad()) { return ir_bad(); } ir_emit(f, ir_op_ret(), 0, r, 0, 0, 0, 0); }
-            else { ir_emit(f, ir_op_ret(), 0, 0, 0, 0, 0, 0); }
-            return 0;
-        }
-        ast::Stmt::BlockStmt(body, n) => {
-            u64 i = 0;
-            while (i < n) { if (ir_lower_stmt(f, env, body[i]) == ir_bad()) { return ir_bad(); } i = i + 1; }
-            return 0;
-        }
-        _ => { return ir_bad(); }
-    }
-}
-
-IRFunc* ir_lower_func(ast::FuncDecl* fd) {
-    IRFunc* f = ir_new(4096);
-    TypeEnv* env = tenv_new(256);
-    u64 i = 0;
-    while (i < fd->nparams) { tenv_add(env, fd->params[i].name, fd->params[i].ty); i = i + 1; }
-    i = 0;
-    while (i < fd->nbody) {
-        if (ir_lower_stmt(f, env, fd->body[i]) == ir_bad()) { return 0; }
-        i = i + 1;
-    }
-    return f;
-}
-
-/* Digit printer (no [byte;N] arrays) + compact IR dump for verification. */
-void ir_pd(u64 d) {
-    if (d == 0) { __vatr_print("0"); } else if (d == 1) { __vatr_print("1"); }
-    else if (d == 2) { __vatr_print("2"); } else if (d == 3) { __vatr_print("3"); }
-    else if (d == 4) { __vatr_print("4"); } else if (d == 5) { __vatr_print("5"); }
-    else if (d == 6) { __vatr_print("6"); } else if (d == 7) { __vatr_print("7"); }
-    else if (d == 8) { __vatr_print("8"); } else { __vatr_print("9"); }
-}
-void ir_pn(u64 v) {
-    if (v == 0) { ir_pd(0); return; }
-    u64 p = 1;
-    while (p <= v / 10) { p = p * 10; }
-    while (p > 0) { u64 d = v / p; ir_pd(d); v = v - d * p; p = p / 10; }
-}
-void ir_dump(IRFunc* f) {
-    __vatr_print("  IR n="); ir_pn(f->n); __vatr_print(" vregs="); ir_pn(f->nvreg); __vatr_print("\n");
-    u64 i = 0;
-    while (i < f->n) {
-        u64 b = i * ir_wpi();
-        __vatr_print("  "); ir_pn(i); __vatr_print(": op="); ir_pn(f->insts[b]);
-        __vatr_print(" d="); ir_pn(f->insts[b+1]);
-        __vatr_print(" a="); ir_pn(f->insts[b+2]);
-        __vatr_print(" b="); ir_pn(f->insts[b+3]);
-        __vatr_print(" imm="); ir_pn(f->insts[b+4]);
-        __vatr_print(" op2="); ir_pn(f->insts[b+5]);
-        if (f->names[i] != 0) { __vatr_print(" name="); __vatr_print(f->names[i]); }
-        __vatr_print("\n");
-        i = i + 1;
-    }
-}
