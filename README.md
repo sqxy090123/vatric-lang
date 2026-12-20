@@ -20,6 +20,18 @@ ctest --test-dir build   # 运行全部测试
 bash scripts/test_bootstrap.sh   # build/ 缺失时自动 cmake 构建，输出 SELF-HOSTING FIXED POINT: INTACT
 ```
 
+## v1.0 特性总览
+
+自举系统语言，三个后端（native x86-64 / C / VM 字节码），可运行真实挖矿负载。详见 `CHANGELOG.md`、`ROADMAP.md`。
+
+- **语言**：struct / enum(载荷) / match / 指针 / 数组 `[T;N]` / 泛型(`<T>`, `::<T>`) / 模块(`use`, `::`) / `u32/i32/u64/f64` / 短路 `&&`/`||` / **函数指针**(`fn(A,B)->R`、间接调用、成员调用 `o.f(x)`、比较)。
+- **后端**：native x86-64（直出机器码、SysV、结构体按值/sret、指针缩放、v4/AES-NI/SHA-NI/SSSE3）；C(gcc)；VM 字节码（无线程/函数指针/SHA-NI）。
+- **自举**：三链（C 定点 / native 三阶段 / opt3）；`scripts/dev_relay.sh` ~1s 快循环。
+- **标准库**：`memory/slice/string/vec/file/args/thread/parallel`（含 `parallel_for`）。
+- **内核**：Blake2b、SHA-256、AES-128、RSA/umulhi、Scrypt 风格 ROMix、SHA-NI/AES-NI、并行 SHA-256d、`miner_demo`。
+
+**已知限制（诚实）**：① 软件密码学比 C -O3 慢 ~3.8x（SHA-NI 后 ~2.5x），根因是缺完整 GPR RA + 拷贝合并（55% 冗余 mov）；② VM 不支持线程/函数指针/SHA-NI（需改 `src/`）；③ `[byte;N]` 小元素数组 C 后端不支持；④ 成员调用 >6 参 x86 未支持；⑤ 本机仅 2 核，4+ 核扩展性未验证。何时值得做 RA 见 `ROADMAP.md`。
+
 ## 命令行用法
 
 ```
