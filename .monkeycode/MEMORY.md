@@ -1098,3 +1098,12 @@ future interactions.
   - **致命 Vatric 陷阱**：`&&`/`||` **不短路**！`p != 0 && p[0]` 在 p==0 时仍求值 `p[0]` → NULL 解引用（cemit 段错误就是这么来的）。所有空指针判断必须拆成独立 `if (p != 0) { ... }`。
   - **限制**：成员调用语法 `o.apply(5)` 不支持（postfix 循环没有 member 后的 `(args)`）。结构体字段存 fn 值可用"存后取出再调"：`fn(i64)->i64 h = o.apply; h(5)`。函数指针比较 `f == add` 天然可用（int64 比较）。
   - 测试：`tests/test_fn_type.sh`（声明）、`tests/test_fn_indirect.sh`（值+间接调用 native==C；VM 拒绝）。CTest 53。
+
+[Project Knowledge Summary]
+- Date: 2026-12-20
+- Context: Batch 79 复核 &&/|| 短路语义 + C 后端内联空指针修复
+- Category: Backends / Semantics
+- Instructions:
+  - **复核结论（重要更正）**：当前工具链（build/vatricc 构建）三后端的 `&&`/`||` **都真短路**且结果为严格 0/1。cemit 发 `&&`/`||`（gcc 天然短路）；x86 `emit_x86_expr` 的 Binary 用 jz/jnz + 标签真短路；VM 在 Binary 处单独处理 OP_AND/OP_OR（op_jz/op_jnz + patch_le32）。用"rhs 解引用空指针"的夹具 `tests/fixtures/shortcircuit_effects.vatr` 验证 native==C==VM==0（不短路会崩）。此前多条"&& 不短路"的记录源于早期 eager 的 LLVM 种子 / Batch 45 前的 VM；现工具链已不成立。嵌套 if 仍作为防御性写法保留（无害）。
+  - **真 bug（本次修）**：内联器 copy-propagate 局部初始化 `p = 0` 到 `p[0]` → 生成 `0[0]`（C 语法非法，gcc 报 "subscripted value is neither array nor pointer"），即使该分支被短路、运行时不执行，C 仍类型检查报错。修复：`cemit` 的 `Index`/`Deref` 在基址是 `IntLit` 时发射 `((int64_t*)(<lit>))[...]`（byte* 宽度情形属 UB，忽略）。x86/VM 无此问题（发射地址+stride，不做 C 类型检查）。
+  - 测试：`tests/test_shortcircuit.sh`（native==C==VM==0）。

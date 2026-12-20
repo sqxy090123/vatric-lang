@@ -1,0 +1,13 @@
+/* Batch 79: && / || must short-circuit (the rhs must NOT run) and yield 0/1.
+ * boom() dereferences a null pointer, so any evaluation of it crashes; the
+ * short-circuited calls must be skipped. Returns 0 on success. */
+i64 boom() { i64* p = 0; return p[0]; }
+i64 main() {
+    if (0 && boom() == 1) { return 90; }
+    if (1 || boom() == 1) { } else { return 91; }
+    if ((42 && 7) != 1) { return 93; }
+    if ((0 || 42) != 1) { return 94; }
+    if ((1 && 0) != 0) { return 95; }
+    if ((0 || 1) != 1) { return 96; }
+    return 0;
+}

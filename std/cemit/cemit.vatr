@@ -834,7 +834,13 @@ void emit_c_expr(CEmitCtx* cx, Out* o, ast::Expr* e) {
         }
         ast::Expr::Deref(inner) => {
             out_str(o, "*");
-            emit_c_expr(cx, o, inner);
+            /* A literal base (e.g. `p[0]` after the inliner copy-propagated
+             * `p = 0` -> `0[0]`) is not a valid C pointer expression; cast it
+             * to a pointer so the (dead or UB) deref still compiles. */
+            match (*inner) {
+                ast::Expr::IntLit(_) => { out_str(o, "((int64_t*)("); emit_c_expr(cx, o, inner); out_str(o, "))"); }
+                _ => { emit_c_expr(cx, o, inner); }
+            }
         }
         ast::Expr::Neg(inner) => {
             /* `-(-x)` must not emit as `--x` (C pre-decrement). Wrap the
@@ -875,7 +881,12 @@ void emit_c_expr(CEmitCtx* cx, Out* o, ast::Expr* e) {
             out_str(o, field);
         }
         ast::Expr::Index(base, idx) => {
-            emit_c_expr(cx, o, base);
+            /* A literal base (inliner copy-propagation of a null-pointer local)
+             * must be cast to a pointer: `0[0]` is invalid C. */
+            match (*base) {
+                ast::Expr::IntLit(_) => { out_str(o, "((int64_t*)("); emit_c_expr(cx, o, base); out_str(o, "))"); }
+                _ => { emit_c_expr(cx, o, base); }
+            }
             out_str(o, "[");
             emit_c_expr(cx, o, idx);
             out_str(o, "]");
