@@ -1076,3 +1076,12 @@ future interactions.
   - **stdlib/args.vatr**：`args_get/args_has_flag/args_get_value`（基于 main(argc,argv)）。**仅 native/C**（VM 无 argv，accessor 返回空 slice）。支持 `--key=value` 与 `--key value`。`examples/miner_args.vatr` 演示。
   - **VM 结构体字段赋值 bug（既有、泛型无关）修复**：`MemberAssign`（`o.i = x`，o.i 是结构体字段）原先只做标量 `STOREF`（把 address 模型下 x 的**地址**存进去，而非拷贝结构体）→ 嵌套 struct 读出垃圾（VM 32 vs 42）。修复：字段类型是 struct 时改走 `emit_struct_copy`（栈上已是 [dst,src]）。**注意：IndexStore（`arr[i] = struct`，结构体数组元素赋值）未改，仍是标量 STOREF**——若以后用到结构体数组需同样处理。
   - **同名泛型跨模块 → 现在编译报错**（不是共存）：mangling 无模块前缀，两模块都有 `foo<T>` 会静默 first-wins。`u_merge_all` 增加 gfuncs/gstructs 重名检测 → `duplicate generic function 'foo' (defined in more than one module)`。**真正的"共存+各自解析"需 mono 带模块上下文 + 模块限定调用语法**（语言尚无），已延后；不同名泛型跨模块正常。commit 见 Batch 75。
+
+[Project Knowledge Summary]
+- Date: 2026-12-20
+- Context: Batch 77 开发快循环 + 函数指针类型 T1
+- Category: Tooling / Parser / Backends
+- Instructions:
+  - **scripts/dev_relay.sh（快循环）**：`setup`（C 种子→mother→gen1，~10s）、`step`（gen1→gen2→gen3，原生定点 s1.s==s2.s，~1s，替换 gen1+备份+smoke）、`step --check-only`、`run FILE`。**只验证原生自举定点**（可能"自洽但错误"）；CI 守门 test_bootstrap.sh + test_native_bootstrap.sh 仍权威、合并前必跑。`VATR_TARGET=x86` + `VATR_OUT=X.s` 会自动 as+gcc 产出二进制 X（out 去掉 .s），无需手动 as/gcc。边界：新语法/codegen 语义变化使 gen1 编不了或定点破 → 跑 `setup`。
+  - **踩坑**：dev_relay 的 step/setup 会 `selfhost_merge` 重生成 `std/compiler/selfhost.vatr`。做"改坏 std/ 验证边界"的测试后，必须**同时** `git checkout` 还原 std/ **和** selfhost.vatr（否则把含语法错误的 selfhost 提交上去——曾发生，已用后续 commit 修正）。CI 会自己重生成 selfhost，故坏提交不破坏门禁，但提交产物应保持一致。
+  - **函数指针类型 T1（声明层）**：类型串 `fn(A,B)->R`。`p_typename` 在 IDENT `fn` 后跟 `(` 时解析（形参/返回类型）；`parse_stmt` 在语句首 `fn(` 时解析为本地声明（`fn` 非关键字，靠"语句首 fn(" 启发式）。三后端把它当 **8 字节**：cemit `out_ctype_base` 遇 `fn(` 前缀 emit `int64_t`；x_sizeof/size_of_type 对未知类型默认 8。**仅声明**（param/local/return 均可），调用/赋值/比较是 T2/T3。VM 上 fn 值就是 8 字节整数，真正间接调用需改 `src/vm/vatrvm.c`（延后）。

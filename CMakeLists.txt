@@ -303,6 +303,11 @@ add_test(NAME dup_generic
     COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_dup_generic.sh
     $<TARGET_FILE:vatricc>)
 
+# Batch 77: function-pointer TYPE declarations (parser T1).
+add_test(NAME fn_type
+    COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_fn_type.sh
+    $<TARGET_FILE:vatricc>)
+
 # Batch 75: stdlib/args.vatr (native+C; VM has no argv).
 add_test(NAME args
     COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_args.sh

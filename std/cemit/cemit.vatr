@@ -186,6 +186,10 @@ void out_ctype(CEmitCtx* cx, Out* o, byte* ty) {
 /* Emit the C type for a non-pointer type name of length n. */
 void out_ctype_base(CEmitCtx* cx, Out* o, byte* ty, u64 n) {
     if (n == 0) { out_str(o, "int64_t"); return; }  /* inferred/empty -> int64_t */
+    /* Batch 77 T1: a function-pointer type `fn(...)->...` is an 8-byte value;
+     * declaration-only for now, so lower it to int64_t (real fn-ptr calls are a
+     * later batch). */
+    if (n >= 3 && ty[0] == 'f' && ty[1] == 'n' && ty[2] == '(') { out_str(o, "int64_t"); return; }
     if (n == 3 && ty[0] == 'i' && ty[1] == '6' && ty[2] == '4') { out_str(o, "int64_t"); return; }
     if (n == 3 && ty[0] == 'u' && ty[1] == '6' && ty[2] == '4') { out_str(o, "uint64_t"); return; }
     if (n == 4 && ty[0] == 'b' && ty[1] == 'y' && ty[2] == 't' && ty[3] == 'e') { out_str(o, "uint8_t"); return; }

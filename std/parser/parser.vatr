@@ -1188,6 +1188,19 @@ ast::Stmt* parse_stmt(Parser* p) {
             if (p->failed != 0) { return 0; }
             return ast::new_var_decl(p->a, gname.value, gtyname, ginit);
         }
+        /* Batch 77 T1: function-pointer-typed local decl
+         * `fn(A, B) -> R name [= init];`. `fn` is not a keyword, but `fn (`
+         * at statement start is unambiguous in practice (no one names a
+         * function `fn` and calls it as a bare statement). */
+        if (ast::ast_name_eq(t.value, "fn") != 0 && p_tok_at(p, 1).kind == lx::TokenKind::LPAREN) {
+            byte* ftyname = p_tyref(p);
+            lx::Token fname = p_expect(p, lx::TokenKind::IDENT, "expected variable name");
+            ast::Expr* finit = 0;
+            if (p_check(p, lx::TokenKind::EQUAL) != 0) { p_advance(p); finit = parse_expr(p); }
+            p_expect(p, lx::TokenKind::SEMI, "expected ';' after declaration");
+            if (p->failed != 0) { return 0; }
+            return ast::new_var_decl(p->a, fname.value, ftyname, finit);
+        }
         lx::TokenKind k1 = p_tok_at(p, 1).kind;
         lx::TokenKind k2 = p_tok_at(p, 2).kind;
         lx::TokenKind k3 = p_tok_at(p, 3).kind;
@@ -1447,6 +1460,36 @@ void p_close_generic(Parser* p) {
     p_expect(p, lx::TokenKind::GT, "expected '>' after generic arguments");
 }
 
+/* Build the canonical string "fn(A,B)->R" for a function-pointer type
+ * (Batch 77 T1). Treated as an 8-byte pointer value by the backends; calls are
+ * a later batch. */
+byte* p_join_fn(mem::Arena* a, byte** pts, u64 n, byte* rt) {
+    u64 total = 3; /* 'f','n','(' */
+    u64 i = 0;
+    while (i < n) {
+        u64 j = 0; while (pts[i][j] != 0) { j = j + 1; }
+        total = total + j;
+        if (i + 1 < n) { total = total + 1; }
+        i = i + 1;
+    }
+    total = total + 3; /* ')','-','>' */
+    u64 rn = 0; while (rt[rn] != 0) { rn = rn + 1; }
+    total = total + rn;
+    byte* s = mem::arena_alloc(a, total + 1);
+    u64 k = 0;
+    s[k] = 'f'; k = k + 1; s[k] = 'n'; k = k + 1; s[k] = '('; k = k + 1;
+    i = 0;
+    while (i < n) {
+        u64 j = 0; while (pts[i][j] != 0) { s[k] = pts[i][j]; k = k + 1; j = j + 1; }
+        if (i + 1 < n) { s[k] = ','; k = k + 1; }
+        i = i + 1;
+    }
+    s[k] = ')'; k = k + 1; s[k] = '-'; k = k + 1; s[k] = '>'; k = k + 1;
+    rn = 0; while (rt[rn] != 0) { s[k] = rt[rn]; k = k + 1; rn = rn + 1; }
+    s[k] = 0;
+    return s;
+}
+
 byte* p_typename(Parser* p) {
     lx::Token first = p_expect(p, lx::TokenKind::IDENT, "expected type name");
     if (p->failed != 0) { return 0; }
@@ -1456,6 +1499,31 @@ byte* p_typename(Parser* p) {
         lx::Token seg = p_expect(p, lx::TokenKind::IDENT, "expected type name after '::'");
         if (p->failed != 0) { return 0; }
         base = seg.value;
+    }
+    /* Batch 77 T1: function-pointer type `fn(A, B) -> R`. `fn` is not a
+     * keyword, but in a type position an IDENT `fn` immediately followed by
+     * '(' is unambiguous (no other type syntax has that shape). */
+    if (ast::ast_name_eq(base, "fn") != 0) {
+        if (p_check(p, lx::TokenKind::LPAREN) != 0) {
+            p_advance(p); /* '(' */
+            byte** pts = ast::new_name_array(p->a, 9);
+            u64 np = 0;
+            if (p_check(p, lx::TokenKind::RPAREN) == 0) {
+                while (true) {
+                    pts[np] = p_tyref(p);
+                    if (p->failed != 0) { return 0; }
+                    np = np + 1;
+                    if (p_match(p, lx::TokenKind::COMMA) != 0) { continue; }
+                    break;
+                }
+            }
+            p_expect(p, lx::TokenKind::RPAREN, "expected ')' in fn type");
+            p_expect(p, lx::TokenKind::ARROW, "expected '->' in fn type");
+            if (p->failed != 0) { return 0; }
+            byte* rt = p_tyref(p);
+            if (p->failed != 0) { return 0; }
+            return p_join_fn(p->a, pts, np, rt);
+        }
     }
     /* Batch 40 phase A: generic type application `Base<ty, ty, ...>`. Phase A
      * is single-level only (nested `A<B<C>>` lexes `>>` as SHR and is deferred),
