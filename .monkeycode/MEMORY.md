@@ -1057,3 +1057,13 @@ future interactions.
   - **use+泛型边界：通过**。跨模块泛型函数（add::<i64>）、跨模块泛型结构体（Box<i64>）、重复实例化去重（Box<i64>+Box<byte>+Box<i64>）、use 链（a use b use c 定义泛型）——native==C==VM 全部一致。
   - **限制①：同名泛型函数跨模块 → 静默 first-wins**。mangling 是 `__vatr_g_<base>__<args>`，**不带模块前缀**；两模块都有 `foo<T>` 时 `foo::<i64>` 用先合并进来的那个（11 而非报错），无崩溃但语义歧义。u_merge_all 的冲突检测只查 funcs（非泛型）不查 gfuncs。要真正隔离需模块前缀 mangling。
   - **既有 bug（泛型无关）：VM 嵌套结构体字段赋值/访问错误**。最小复现 `struct In{i64 v;} struct Out{In i;} In x;x.v=42; Out o;o.i=x; return o.i.v;` → C/native=42、**VM=32**。非泛型也复现，故与 Batch 72 泛型无关，是 VM codegen 对嵌套 struct 字段偏移/赋值的问题。未修（out of Task 0 scope，记此备查）。嵌套 `Box<Box<i64>>` 因此 VM 也错（32 vs 42），C/native 正确。
+
+[Project Knowledge Summary]
+- Date: 2026-12-20
+- Context: Batch 74 命令行传参 main(argc, argv)
+- Category: Backends / Entry
+- Instructions:
+  - **C + x86 传参免改 _start**：x86 原生不是自写 `_start`，而是 gcc 链接 crt0（`__libc_start_main`）调 `main`——所以 `main(i64 argc, byte** argv)` 天然从 rdi/rsi 拿到 argc/argv，x86 后端零改动即正确。C 后端原本硬编码 `int main(void)`（忽略形参），Batch 74 改为按实际形参发射 `int main(<params>)`（argc→int64_t、argv→uint8_t**，与 crt0 的 int/char** ABI 兼容）。返回 `int`（退出码取低 8 位）。
+  - **VM 传参不支持（需 src 改动，未做）**：vatrvm 入口把所有 local（含 main 形参槽）零初始化（`src/vm/vatrvm.c` vatr_vm_run），且 vatrvm 的 main() 只解析 `--trace`/`.vatbc` 路径，不把 argc/argv 传给程序 main。要支持需改 `src/vm/vatrvm.c`（在 VM 堆构造 argv 数组+字符串、写入 main 的 slot 0/1）——受"不改 src/"约束，本轮**只支持 C+x86**，VM 上 argc/argv=0。
+  - **main 形参校验**：driver（main.vatr）在 mono 后检查 main 的形参数只能是 0 或 2，否则报 `main must take 0 params or (i64 argc, byte** argv)`。无参 `i64 main()` 向后兼容不变。
+  - `args` stdlib 助手（Batch 75）可在 C/x86 上基于 argv 工作；VM 上退化（argc=0）。commit 见 Batch 74。

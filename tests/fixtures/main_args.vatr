@@ -1,0 +1,6 @@
+/* Batch 74: main(argc, argv). Run with one arg "ab": argc=2, argv[1][0]='a'
+ * (97) => 2 + (97 - 96) = 3. Run with no args => 0. */
+i64 main(i64 argc, byte** argv) {
+    if (argc < 2) { return 0; }
+    return argc + (argv[1][0] - 96);
+}

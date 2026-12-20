@@ -1148,7 +1148,19 @@ void emit_c_stmt(CEmitCtx* cx, Out* o, ast::Stmt* s, u64 ind) {
 /* Emit one function definition. `main` maps to int main(void). */
 void emit_c_func(CEmitCtx* cx, Out* o, ast::FuncDecl* fd) {
     if (streq_eq(fd->name, "main") != 0) {
-        out_str(o, "int main(void) {\n");
+        /* Batch 74: `i64 main(i64 argc, byte** argv)` maps to a C main that
+         * receives argc/argv from crt0. 0-param main stays `int main(void)`. */
+        out_str(o, "int main(");
+        if (fd->nparams == 0) { out_str(o, "void"); }
+        u64 mpi = 0;
+        while (mpi < fd->nparams) {
+            if (mpi > 0) { out_str(o, ", "); }
+            out_ctype(cx, o, fd->params[mpi].ty);
+            out_str(o, " ");
+            out_str(o, fd->params[mpi].name);
+            mpi = mpi + 1;
+        }
+        out_str(o, ") {\n");
     } else {
         out_ctype(cx, o, fd->ret);
         out_str(o, " ");
@@ -1367,7 +1379,17 @@ void emit_c_program(Out* o, ast::Program* prog) {
     while (i < prog->nfuncs) {
         ast::FuncDecl* fd = prog->funcs[i];
         if (streq_eq(fd->name, "main") != 0) {
-            out_str(o, "int main(void);\n");
+            out_str(o, "int main(");
+            if (fd->nparams == 0) { out_str(o, "void"); }
+            u64 mpi = 0;
+            while (mpi < fd->nparams) {
+                if (mpi > 0) { out_str(o, ", "); }
+                out_ctype(&cx, o, fd->params[mpi].ty);
+                out_str(o, " ");
+                out_str(o, fd->params[mpi].name);
+                mpi = mpi + 1;
+            }
+            out_str(o, ");\n");
         } else {
             out_ctype(&cx, o, fd->ret);
             out_str(o, " ");

@@ -288,6 +288,11 @@ add_test(NAME vec_generic
     COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_vec_generic.sh
     $<TARGET_FILE:vatricc>)
 
+# Batch 74: main(argc,argv) on C+native.
+add_test(NAME main_args
+    COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_main_args.sh
+    $<TARGET_FILE:vatricc>)
+
 # Batch 73: use + generics boundary (generic fn/struct used across modules).
 add_test(NAME use_generic
     COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_use_generic.sh

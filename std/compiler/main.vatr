@@ -687,6 +687,24 @@ i32 main() {
      * init is still a Call. No-op when there is no such decl. */
     ast::infer_var_types(prog);
 
+    /* 2c.0c) Batch 74: main is either `i64 main()` or `i64 main(i64 argc,
+     * byte** argv)`. Reject any other arity with a clear error (otherwise the C
+     * backend emits an invalid main and the failure surfaces inside gcc). */
+    u64 mi2 = 0;
+    while (mi2 < prog->nfuncs) {
+        if (streq_lit(prog->funcs[mi2]->name, "main") != 0) {
+            u64 np = prog->funcs[mi2]->nparams;
+            if (np != 0 && np != 2) {
+                __vatr_print("vatc: main must take 0 params or (i64 argc, byte** argv)\n");
+                mem::arena_free(&a);
+                free(src);
+                free(toks.data);
+                return 1;
+            }
+        }
+        mi2 = mi2 + 1;
+    }
+
     /* 2c.1) Optimization level (equivalent of --opt-level=N). Default 0 (off).
      * Read from VATR_OPT; opt>=3 turns on aggressive, bloat-tolerant inlining.
      * Vatric has no u8->u64 widening, so map the leading digit char to the level
