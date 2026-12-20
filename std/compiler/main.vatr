@@ -530,6 +530,37 @@ ast::Program* u_merge_all(UseCtx* c) {
         }
         x = x + 1;
     }
+    /* Batch 75: generic TEMPLATES (gfuncs/gstructs) mangle by bare name
+     * (`__vatr_g_<name>__<args>`), with no module prefix, so two modules each
+     * defining `foo<T>` would silently collide (first-wins in mono). Reject the
+     * ambiguity at merge time with a clear error (coexistence would need
+     * per-module template resolution, which the language has no syntax for). */
+    x = 0;
+    while (x < ngf) {
+        u64 y = x + 1;
+        while (y < ngf) {
+            if (ast::ast_name_eq(gfuncs[x]->name, gfuncs[y]->name) != 0) {
+                c->err = 1;
+                c->errmsg = u_cat(a, u_join(a, "duplicate generic function '", gfuncs[x]->name), "' (defined in more than one module)");
+                return 0;
+            }
+            y = y + 1;
+        }
+        x = x + 1;
+    }
+    x = 0;
+    while (x < ngs) {
+        u64 y = x + 1;
+        while (y < ngs) {
+            if (ast::ast_name_eq(gstructs[x]->name, gstructs[y]->name) != 0) {
+                c->err = 1;
+                c->errmsg = u_cat(a, u_join(a, "duplicate generic struct '", gstructs[x]->name), "' (defined in more than one module)");
+                return 0;
+            }
+            y = y + 1;
+        }
+        x = x + 1;
+    }
     x = 0;
     while (x < nf) {
         u64 y = 0;

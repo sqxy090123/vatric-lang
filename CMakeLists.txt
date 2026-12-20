@@ -298,6 +298,11 @@ add_test(NAME nested_struct
     COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_nested_struct.sh
     $<TARGET_FILE:vatricc>)
 
+# Batch 75: duplicate generic template across modules -> compile error.
+add_test(NAME dup_generic
+    COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_dup_generic.sh
+    $<TARGET_FILE:vatricc>)
+
 # Batch 75: stdlib/args.vatr (native+C; VM has no argv).
 add_test(NAME args
     COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_args.sh

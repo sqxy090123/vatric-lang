@@ -1,0 +1,3 @@
+use "a.vatr";
+use "b.vatr";
+i64 main() { return foo::<i64>(10); }

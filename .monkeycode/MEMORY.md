@@ -1067,3 +1067,12 @@ future interactions.
   - **VM 传参不支持（需 src 改动，未做）**：vatrvm 入口把所有 local（含 main 形参槽）零初始化（`src/vm/vatrvm.c` vatr_vm_run），且 vatrvm 的 main() 只解析 `--trace`/`.vatbc` 路径，不把 argc/argv 传给程序 main。要支持需改 `src/vm/vatrvm.c`（在 VM 堆构造 argv 数组+字符串、写入 main 的 slot 0/1）——受"不改 src/"约束，本轮**只支持 C+x86**，VM 上 argc/argv=0。
   - **main 形参校验**：driver（main.vatr）在 mono 后检查 main 的形参数只能是 0 或 2，否则报 `main must take 0 params or (i64 argc, byte** argv)`。无参 `i64 main()` 向后兼容不变。
   - `args` stdlib 助手（Batch 75）可在 C/x86 上基于 argv 工作；VM 上退化（argc=0）。commit 见 Batch 74。
+
+[Project Knowledge Summary]
+- Date: 2026-12-20
+- Context: Batch 75 args stdlib + VM nested-struct fix + dup-generic detection
+- Category: stdlib / VM codegen / Use-merge
+- Instructions:
+  - **stdlib/args.vatr**：`args_get/args_has_flag/args_get_value`（基于 main(argc,argv)）。**仅 native/C**（VM 无 argv，accessor 返回空 slice）。支持 `--key=value` 与 `--key value`。`examples/miner_args.vatr` 演示。
+  - **VM 结构体字段赋值 bug（既有、泛型无关）修复**：`MemberAssign`（`o.i = x`，o.i 是结构体字段）原先只做标量 `STOREF`（把 address 模型下 x 的**地址**存进去，而非拷贝结构体）→ 嵌套 struct 读出垃圾（VM 32 vs 42）。修复：字段类型是 struct 时改走 `emit_struct_copy`（栈上已是 [dst,src]）。**注意：IndexStore（`arr[i] = struct`，结构体数组元素赋值）未改，仍是标量 STOREF**——若以后用到结构体数组需同样处理。
+  - **同名泛型跨模块 → 现在编译报错**（不是共存）：mangling 无模块前缀，两模块都有 `foo<T>` 会静默 first-wins。`u_merge_all` 增加 gfuncs/gstructs 重名检测 → `duplicate generic function 'foo' (defined in more than one module)`。**真正的"共存+各自解析"需 mono 带模块上下文 + 模块限定调用语法**（语言尚无），已延后；不同名泛型跨模块正常。commit 见 Batch 75。
