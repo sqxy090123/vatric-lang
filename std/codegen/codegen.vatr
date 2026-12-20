@@ -1557,6 +1557,35 @@ void emit_expr(VecU8* c, Ctx* ctx, ast::Expr* e) {
             }
             emit_expr(c, ctx, lhs);
             emit_expr(c, ctx, rhs);
+            /* Batch 70: `p + n` / `p - n` on a pointer scales the integer by the
+             * pointee stride (matching C). byte/u8 pointer (stride 1) needs none. The
+             * rhs is on top of the VM stack, so push stride and MUL scales it. */
+            if (op == ast::BinOp::OP_ADD || op == ast::BinOp::OP_SUB) {
+                /* expr_type(Index/Deref) reports the BASE (pointer) type, but an
+                 * index/deref yields the element VALUE, so exclude those: only a
+                 * genuine pointer-typed lhs (Var/Member/Call/...) is scaled. */
+                u8 lhs_ptr = 1;
+                match (*lhs) {
+                    ast::Expr::Index(ib, ii) => { lhs_ptr = 0; }
+                    ast::Expr::Deref(dx) => { lhs_ptr = 0; }
+                    _ => { }
+                }
+                if (lhs_ptr != 0) {
+                    byte* lt0 = expr_type(ctx, lhs);
+                    if (lt0 != 0) {
+                        u64 ln0 = 0;
+                        while (lt0[ln0] != 0) { ln0 = ln0 + 1; }
+                        if (ln0 > 0 && lt0[ln0 - 1] == '*') {
+                            u64 st0 = elem_stride(ctx, lt0);
+                            if (st0 > 1) {
+                                emit_u8(c, op_push_u64());
+                                emit_u64(c, st0);
+                                emit_u8(c, op_mul());
+                            }
+                        }
+                    }
+                }
+            }
             u8 bop = binop_opcode(op);
             if (op == ast::BinOp::OP_SHR && expr_unsigned(ctx, lhs) != 0) { bop = op_ushr(); }
             emit_u8(c, bop);

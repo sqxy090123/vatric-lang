@@ -2462,6 +2462,31 @@ void emit_x86_expr(ce::Out* o, XLocals* t, ast::Expr* e, u64 nparams) {
                  * A has no side effects. rotl mirrors the shape:
                  *   (A << n) | ((B >> m) & ((1<<n)-1))  ==  rol A, n            */
                 u8 handled = 0;
+                /* Batch 70: `p + n` / `p - n` on a pointer must scale the integer
+                 * operand by the pointee stride (p + n == p + n*sizeof(*p)),
+                 * matching C. byte/u8 pointer (stride 1) needs no scaling and is left
+                 * to the fast paths. Runs before imm/mem/general so the fast
+                 * paths never see an unscaled pointer offset. */
+                if (handled == 0 && (op == ast::BinOp::OP_ADD || op == ast::BinOp::OP_SUB)) {
+                    byte* lt0 = x_type_of(t, lhs);
+                    u64 ln0 = 0;
+                    while (lt0[ln0] != 0) { ln0 = ln0 + 1; }
+                    if (ln0 > 0 && lt0[ln0 - 1] == '*') {
+                        u64 st0 = x_sizeof(&t->tb, x_elem_ty(lt0));
+                        if (st0 > 1) {
+                            emit_x86_expr(o, t, lhs, nparams);
+                            emit_op_save(o, t);
+                            emit_x86_expr(o, t, rhs, nparams);
+                            ce::out_str(o, "    mov rcx, rax\n    imul rcx, ");
+                            ce::out_u64(o, st0);
+                            ce::out_str(o, "\n");
+                            emit_op_restore_rax(o, t);
+                            if (op == ast::BinOp::OP_ADD) { ce::out_str(o, "    add rax, rcx\n"); }
+                            else { ce::out_str(o, "    sub rax, rcx\n"); }
+                            handled = 1;
+                        }
+                    }
+                }
                 if (op == ast::BinOp::OP_BITOR) {
                     match (*lhs) {
                         ast::Expr::Binary(ll, lop, lr) => {

@@ -8192,6 +8192,35 @@ void emit_expr(VecU8* c, Ctx* ctx, Expr* e) {
             }
             emit_expr(c, ctx, lhs);
             emit_expr(c, ctx, rhs);
+            
+
+
+            if (op == BinOp::OP_ADD || op == BinOp::OP_SUB) {
+                
+
+
+                u8 lhs_ptr = 1;
+                match (*lhs) {
+                    Expr::Index(ib, ii) => { lhs_ptr = 0; }
+                    Expr::Deref(dx) => { lhs_ptr = 0; }
+                    _ => { }
+                }
+                if (lhs_ptr != 0) {
+                    byte* lt0 = expr_type(ctx, lhs);
+                    if (lt0 != 0) {
+                        u64 ln0 = 0;
+                        while (lt0[ln0] != 0) { ln0 = ln0 + 1; }
+                        if (ln0 > 0 && lt0[ln0 - 1] == '*') {
+                            u64 st0 = elem_stride(ctx, lt0);
+                            if (st0 > 1) {
+                                emit_u8(c, op_push_u64());
+                                emit_u64(c, st0);
+                                emit_u8(c, op_mul());
+                            }
+                        }
+                    }
+                }
+            }
             u8 bop = binop_opcode(op);
             if (op == BinOp::OP_SHR && expr_unsigned(ctx, lhs) != 0) { bop = op_ushr(); }
             emit_u8(c, bop);
@@ -13670,6 +13699,31 @@ void emit_x86_expr(Out* o, XLocals* t, Expr* e, u64 nparams) {
 
 
                 u8 handled = 0;
+                
+
+
+
+
+                if (handled == 0 && (op == BinOp::OP_ADD || op == BinOp::OP_SUB)) {
+                    byte* lt0 = x_type_of(t, lhs);
+                    u64 ln0 = 0;
+                    while (lt0[ln0] != 0) { ln0 = ln0 + 1; }
+                    if (ln0 > 0 && lt0[ln0 - 1] == '*') {
+                        u64 st0 = x_sizeof(&t->tb, x_elem_ty(lt0));
+                        if (st0 > 1) {
+                            emit_x86_expr(o, t, lhs, nparams);
+                            emit_op_save(o, t);
+                            emit_x86_expr(o, t, rhs, nparams);
+                            out_str(o, "    mov rcx, rax\n    imul rcx, ");
+                            out_u64(o, st0);
+                            out_str(o, "\n");
+                            emit_op_restore_rax(o, t);
+                            if (op == BinOp::OP_ADD) { out_str(o, "    add rax, rcx\n"); }
+                            else { out_str(o, "    sub rax, rcx\n"); }
+                            handled = 1;
+                        }
+                    }
+                }
                 if (op == BinOp::OP_BITOR) {
                     match (*lhs) {
                         Expr::Binary(ll, lop, lr) => {
