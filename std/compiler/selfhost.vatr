@@ -15717,6 +15717,58 @@ void emit_x86_match(Out* o, XLocals* t, Expr* expr,
 
 
 
+
+
+
+
+
+
+void emit_x86_frame_setup(Out* o, u64 frame) {
+    out_str(o, "    push rbp\n");
+    out_str(o, "    mov rbp, rsp\n");
+    out_str(o, "    sub rsp, ");
+    out_u64(o, frame);
+    out_str(o, "\n");
+}
+
+
+
+void emit_x86_store_params(Out* o, XLocals* t, FuncDecl* fd) {
+    u64 areg0 = 0;
+    if (t->ret_sz != 0) {
+        areg0 = 1;
+        out_str(o, "    mov [rbp - ");
+        out_u64(o, t->sret_slot);
+        out_str(o, "], rdi\n");
+    }
+    u64 regcap = xloc_max_args() - areg0;
+    u64 i = 0;
+    while (i < fd->nparams) {
+        if ((i + areg0) < xloc_max_args()) {
+            out_str(o, "    mov [rbp - ");
+            out_u64(o, t->offsets[i]);
+            out_str(o, "], ");
+            out_str(o, X_ARGREG(i + areg0));
+            out_str(o, "\n");
+        } else {
+            out_str(o, "    mov rax, [rbp + ");
+            out_u64(o, 16 + 8 * (i - regcap));
+            out_str(o, "]\n");
+            out_str(o, "    mov [rbp - ");
+            out_u64(o, t->offsets[i]);
+            out_str(o, "], rax\n");
+        }
+        i = i + 1;
+    }
+}
+
+
+void emit_x86_epilogue(Out* o, XLocals* t) {
+    emit_x86_restore_callee(o, t);
+    out_str(o, "    leave\n");
+    out_str(o, "    ret\n");
+}
+
 void emit_x86_func(Out* o, FuncDecl* fd, Program* prog) {
     out_str(o, ".global ");
     out_str(o, fd->name);
@@ -15881,15 +15933,11 @@ void emit_x86_func(Out* o, FuncDecl* fd, Program* prog) {
 
 
 
-    out_str(o, "    push rbp\n");
-    out_str(o, "    mov rbp, rsp\n");
     u64 frame = locals.argtmp_base + argtmp_bytes;
     u64 frem = frame % 16;
     u64 target = 0;
     if (frem != target) { frame = frame + ((target + 16 - frem) % 16); }
-    out_str(o, "    sub rsp, ");
-    out_u64(o, frame);
-    out_str(o, "\n");
+    emit_x86_frame_setup(o, frame);
 
     
 
@@ -15903,35 +15951,8 @@ void emit_x86_func(Out* o, FuncDecl* fd, Program* prog) {
 
 
 
-    u64 areg0 = 0;
-    if (locals.ret_sz != 0) {
-        areg0 = 1;
-        out_str(o, "    mov [rbp - ");
-        out_u64(o, locals.sret_slot);
-        out_str(o, "], rdi\n");
-    }
     
-
-
-    u64 regcap = xloc_max_args() - areg0;
-    i = 0;
-    while (i < fd->nparams) {
-        if ((i + areg0) < xloc_max_args()) {
-            out_str(o, "    mov [rbp - ");
-            out_u64(o, locals.offsets[i]);
-            out_str(o, "], ");
-            out_str(o, X_ARGREG(i + areg0));
-            out_str(o, "\n");
-        } else {
-            out_str(o, "    mov rax, [rbp + ");
-            out_u64(o, 16 + 8 * (i - regcap));
-            out_str(o, "]\n");
-            out_str(o, "    mov [rbp - ");
-            out_u64(o, locals.offsets[i]);
-            out_str(o, "], rax\n");
-        }
-        i = i + 1;
-    }
+    emit_x86_store_params(o, &locals, fd);
 
     
 
@@ -15951,9 +15972,7 @@ void emit_x86_func(Out* o, FuncDecl* fd, Program* prog) {
     }
 
     
-    emit_x86_restore_callee(o, &locals);
-    out_str(o, "    leave\n");
-    out_str(o, "    ret\n");
+    emit_x86_epilogue(o, &locals);
     xloc_free(&locals);
 }
 

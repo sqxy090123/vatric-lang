@@ -3969,6 +3969,58 @@ void emit_x86_match(ce::Out* o, XLocals* t, ast::Expr* expr,
  * frame + call-arg scratch area), emit the body (pass 2), then a fall-through
  * epilogue. Each `return` also emits its own leave/ret inline, so this
  * trailing epilogue is only reached by void / no-explicit-return functions. */
+/* ---- Batch 90 Task A: shared emitter components (pure refactor) ----------
+ * These are extracted verbatim from emit_x86_func so the opt3 IR emitter
+ * (Batch 90 Task B) can reuse the exact prologue/epilogue/param-marshalling
+ * text. The default (opt0/opt3) path emits byte-identical output. */
+
+/* push rbp; mov rbp, rsp; sub rsp, frame */
+void emit_x86_frame_setup(ce::Out* o, u64 frame) {
+    ce::out_str(o, "    push rbp\n");
+    ce::out_str(o, "    mov rbp, rsp\n");
+    ce::out_str(o, "    sub rsp, ");
+    ce::out_u64(o, frame);
+    ce::out_str(o, "\n");
+}
+
+/* Store each incoming SysV register argument into its parameter slot (and the
+ * hidden sret pointer / >6-arg stack args). Params live in slots [0..nparams). */
+void emit_x86_store_params(ce::Out* o, XLocals* t, ast::FuncDecl* fd) {
+    u64 areg0 = 0;
+    if (t->ret_sz != 0) {
+        areg0 = 1;
+        ce::out_str(o, "    mov [rbp - ");
+        ce::out_u64(o, t->sret_slot);
+        ce::out_str(o, "], rdi\n");
+    }
+    u64 regcap = xloc_max_args() - areg0;
+    u64 i = 0;
+    while (i < fd->nparams) {
+        if ((i + areg0) < xloc_max_args()) {
+            ce::out_str(o, "    mov [rbp - ");
+            ce::out_u64(o, t->offsets[i]);
+            ce::out_str(o, "], ");
+            ce::out_str(o, X_ARGREG(i + areg0));
+            ce::out_str(o, "\n");
+        } else {
+            ce::out_str(o, "    mov rax, [rbp + ");
+            ce::out_u64(o, 16 + 8 * (i - regcap));
+            ce::out_str(o, "]\n");
+            ce::out_str(o, "    mov [rbp - ");
+            ce::out_u64(o, t->offsets[i]);
+            ce::out_str(o, "], rax\n");
+        }
+        i = i + 1;
+    }
+}
+
+/* Restore callee-saved registers, leave, ret. */
+void emit_x86_epilogue(ce::Out* o, XLocals* t) {
+    emit_x86_restore_callee(o, t);
+    ce::out_str(o, "    leave\n");
+    ce::out_str(o, "    ret\n");
+}
+
 void emit_x86_func(ce::Out* o, ast::FuncDecl* fd, ast::Program* prog) {
     ce::out_str(o, ".global ");
     ce::out_str(o, fd->name);
@@ -4133,15 +4185,11 @@ void emit_x86_func(ce::Out* o, ast::FuncDecl* fd, ast::Program* prog) {
      * (A previous version used frame % 16 == 8 -- WRONG: that left rsp % 16 == 8
      * at every call, an ABI violation that faults on glibc paths using movaps;
      * it only "worked" when malloc served from the tcache fast path.) */
-    ce::out_str(o, "    push rbp\n");
-    ce::out_str(o, "    mov rbp, rsp\n");
     u64 frame = locals.argtmp_base + argtmp_bytes;
     u64 frem = frame % 16;
     u64 target = 0;
     if (frem != target) { frame = frame + ((target + 16 - frem) % 16); }
-    ce::out_str(o, "    sub rsp, ");
-    ce::out_u64(o, frame);
-    ce::out_str(o, "\n");
+    emit_x86_frame_setup(o, frame);
 
     /* Save the callee-saved operand-stack registers (rbx,r12..r15) into their
      * fixed frame slots, so a callee that clobbers them restores the caller's
@@ -4155,35 +4203,8 @@ void emit_x86_func(ce::Out* o, ast::FuncDecl* fd, ast::Program* prog) {
      * body reads params exactly like locals (mov rax, [rbp - off]). For an
      * sret callee, rdi holds the hidden result pointer (saved separately) and
      * the real arguments are shifted up by one register (rsi, rdx, ...). */
-    u64 areg0 = 0;
-    if (locals.ret_sz != 0) {
-        areg0 = 1;
-        ce::out_str(o, "    mov [rbp - ");
-        ce::out_u64(o, locals.sret_slot);
-        ce::out_str(o, "], rdi\n");
-    }
-    /* The first xloc_max_args()-areg0 args arrive in the integer registers; the
-     * rest are on the stack per SysV: arg[regcap] at [rbp+16], arg[regcap+1] at
-     * [rbp+24], ... (16 = 8 for the pushed return address + 8 for saved rbp). */
-    u64 regcap = xloc_max_args() - areg0;
-    i = 0;
-    while (i < fd->nparams) {
-        if ((i + areg0) < xloc_max_args()) {
-            ce::out_str(o, "    mov [rbp - ");
-            ce::out_u64(o, locals.offsets[i]);
-            ce::out_str(o, "], ");
-            ce::out_str(o, X_ARGREG(i + areg0));
-            ce::out_str(o, "\n");
-        } else {
-            ce::out_str(o, "    mov rax, [rbp + ");
-            ce::out_u64(o, 16 + 8 * (i - regcap));
-            ce::out_str(o, "]\n");
-            ce::out_str(o, "    mov [rbp - ");
-            ce::out_u64(o, locals.offsets[i]);
-            ce::out_str(o, "], rax\n");
-        }
-        i = i + 1;
-    }
+    /* Store each incoming register argument into its parameter slot (shared). */
+    emit_x86_store_params(o, &locals, fd);
 
     /* Pass 2: emit the body. The pass-1 scan above sized the frame (its final
      * cursor sets util_base / frame). Reset the binding table back to just the
@@ -4203,9 +4224,7 @@ void emit_x86_func(ce::Out* o, ast::FuncDecl* fd, ast::Program* prog) {
     }
 
     /* Fall-through epilogue: restore the callee-saved registers and frame. */
-    emit_x86_restore_callee(o, &locals);
-    ce::out_str(o, "    leave\n");
-    ce::out_str(o, "    ret\n");
+    emit_x86_epilogue(o, &locals);
     xloc_free(&locals);
 }
 
