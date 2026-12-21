@@ -129,6 +129,11 @@ add_test(NAME ushr
     COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_ushr.sh
     $<TARGET_FILE:vatricc> $<TARGET_FILE:vatrvm>)
 
+# Batch 94 (#8): the VM addresses >255 local slots (version-2 u16 operand).
+add_test(NAME vm_slots
+    COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_vm_slots.sh
+    $<TARGET_FILE:vatricc> $<TARGET_FILE:vatrvm>)
+
 # parallel_for (stdlib/parallel.vatr, pthreads): parallel checksum == serial.
 add_test(NAME parallel_for
     COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_parallel.sh

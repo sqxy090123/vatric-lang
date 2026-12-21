@@ -1,0 +1,8 @@
+/* Batch 94 (#8): the VM must address >255 local slots (version-2 u16 slot
+ * operand). A 256-element local array pushes later locals past slot 255. */
+i64 main() {
+    [i64;256] a;
+    a[255] = 7;
+    i64 k = 99;
+    return a[255] + k;   /* 106 */
+}
