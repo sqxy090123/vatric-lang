@@ -41,7 +41,7 @@ MODULES = [
 ]
 
 # Qualified-name prefixes to flatten (namespace alias -> nothing).
-PREFIXES = ["mem::", "lx::", "ast::", "ps::", "cg::", "ce::", "x86::"]
+PREFIXES = ["mem::", "lx::", "ast::", "ps::", "cg::", "ce::", "x86::", "ir::"]
 
 USE_RE = re.compile(r'^\s*use\s+"[^"]*"\s+as\s+\w+\s*;\s*$')
 

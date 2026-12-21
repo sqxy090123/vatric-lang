@@ -100,6 +100,13 @@ add_test(NAME fn_member
     COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_fn_member.sh
     $<TARGET_FILE:vatricc>)
 
+# Batch 90 B3: the stack-slot IR emitter (VATR_RA=1) must match the accumulator
+# emitter (VATR_RA unset) and C for the call-free SHA subset, and leave the
+# SHA-256 digest unchanged (unsupported funcs fall back). Opt-in: VATR_RA off.
+add_test(NAME ir_ra
+    COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_ir_ra.sh
+    $<TARGET_FILE:vatricc>)
+
 # parallel_for (stdlib/parallel.vatr, pthreads): parallel checksum == serial.
 add_test(NAME parallel_for
     COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_parallel.sh

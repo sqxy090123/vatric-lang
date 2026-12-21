@@ -11853,7 +11853,15 @@ u8 ir_has_u32(byte* ty) {
     }
     return 0;
 }
-i64 ir_elem_size(byte* ty) { if (ir_has_u32(ty) != 0) { return 4; } return 8; }
+u8 ir_is_byte(byte* ty) {
+    if (ty == 0) { return 0; }
+    if (ty[0] == 'b' && ty[1] == 'y' && ty[2] == 't' && ty[3] == 'e') { return 1; }
+    return 0;
+}
+
+
+
+i64 ir_elem_size(byte* ty) { if (ir_is_byte(ty) != 0) { return 1; } return 8; }
 byte* ir_elem_ty(byte* ty) { if (ir_has_u32(ty) != 0) { return "u32"; } return "i64"; }
 u64 ir_binop_code(BinOp op) {
     if (op == BinOp::OP_ADD) { return 1; }
@@ -16271,11 +16279,243 @@ void emit_x86_func(Out* o, FuncDecl* fd, Program* prog) {
 
 
 
-void emit_x86_program(Out* o, Program* prog) {
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+u8 ir_tu32(byte* ty) {
+    if (ty == 0) { return 0; }
+    u64 n = 0;
+    while (ty[n] != 0) { n = n + 1; }
+    if (n > 0) { if (ty[n - 1] == '*') { return 0; } }
+    u64 k = 0;
+    while (ty[k] != 0) {
+        if (ty[k] == 'u' && ty[k+1] == '3' && ty[k+2] == '2') { return 1; }
+        k = k + 1;
+    }
+    return 0;
+}
+u8 ir_ty_array(byte* ty) {
+    if (ty == 0) { return 0; }
+    u64 k = 0;
+    while (ty[k] != 0) { if (ty[k] == '[') { return 1; } k = k + 1; }
+    return 0;
+}
+u64 ir_slotcap() { u64 c = 256; return c * 8; }
+u64 ir_nam(byte** a, u64 n, byte* nm) {
+    u64 i = 0;
+    while (i < n) { if (ir_streq(a[i], nm) != 0) { return i; } i = i + 1; }
+    return n;
+}
+
+
+
+void ir_collect(Stmt* s, byte** nm, byte** ty, u64* n) {
+    if (s == 0) { return; }
+    match (*s) {
+        Stmt::VarDecl(name, dt, init) => { nm[*n] = name; ty[*n] = dt; *n = *n + 1; }
+        Stmt::BlockStmt(body, k) => { u64 i = 0; while (i < k) { ir_collect(body[i], nm, ty, n); i = i + 1; } }
+        Stmt::WhileStmt(c, body, k) => { u64 i = 0; while (i < k) { ir_collect(body[i], nm, ty, n); i = i + 1; } }
+        _ => { }
+    }
+}
+u8 ir_ra_applicable(IRFunc* f, FuncDecl* fd) {
+    if (f == 0) { return 0; }
+    u64 v = 0;
+    while (v < f->nvreg) {
+        if (ir_ty_array(f->vty[v]) != 0) { return 0; }
+        if (ir_is_byte(f->vty[v]) != 0) { return 0; }
+        v = v + 1;
+    }
+    byte** ln = malloc(ir_slotcap());
+    byte** lt = malloc(ir_slotcap());
+    u64 nl = 0;
+    u64 bi = 0;
+    while (bi < fd->nbody) { ir_collect(fd->body[bi], ln, lt, &nl); bi = bi + 1; }
+    u64 l = 0;
+    while (l < nl) { if (ir_ty_array(lt[l]) != 0) { return 0; } l = l + 1; }
+    byte** vn = malloc(ir_slotcap());
+    u64 nvn = 0;
+    u64 i = 0;
+    while (i < fd->nparams) { vn[nvn] = fd->params[i].name; nvn = nvn + 1; i = i + 1; }
+    i = 0;
+    while (i < f->n) {
+        u64 op = ir_f(f, i, 0);
+        if (op == 2) { byte* n2 = f->names[i]; if (ir_nam(vn, nvn, n2) == nvn) { vn[nvn] = n2; nvn = nvn + 1; } }
+        else if (op == 1) { if (ir_nam(vn, nvn, f->names[i]) == nvn) { return 0; } }
+        else if (op == 3) { u64 o2 = ir_f(f, i, 5); if (o2 == 6 || o2 == 7) { return 0; } }
+        i = i + 1;
+    }
+    return 1;
+}
+
+void ir_ld(Out* o, u64 off, byte* ty, byte* r64, byte* r32) {
+    out_str(o, "    mov ");
+    if (ir_tu32(ty) != 0) { out_str(o, r32); } else { out_str(o, r64); }
+    out_str(o, ", [rbp - ");
+    out_u64(o, off);
+    out_str(o, "]\n");
+}
+
+void ir_st(Out* o, u64 off, byte* ty) {
+    out_str(o, "    mov [rbp - ");
+    out_u64(o, off);
+    out_str(o, "], ");
+    if (ir_tu32(ty) != 0) { out_str(o, "eax"); } else { out_str(o, "rax"); }
+    out_str(o, "\n");
+}
+void ir_emit_binop(Out* o, u64 c, u8 u_shr) {
+    if (c == 1) { out_str(o, "    add rax, rcx\n"); }
+    else if (c == 2) { out_str(o, "    sub rax, rcx\n"); }
+    else if (c == 3) { out_str(o, "    imul rax, rcx\n"); }
+    else if (c == 4) { out_str(o, "    cqo\n    idiv rcx\n"); }
+    else if (c == 5) { out_str(o, "    cqo\n    idiv rcx\n    mov rax, rdx\n"); }
+    else if (c == 8) { out_str(o, "    shl rax, cl\n"); }
+    else if (c == 9) { if (u_shr != 0) { out_str(o, "    shr rax, cl\n"); } else { out_str(o, "    sar rax, cl\n"); } }
+    else if (c == 10) { out_str(o, "    and rax, rcx\n"); }
+    else if (c == 11) { out_str(o, "    xor rax, rcx\n"); }
+    else if (c == 12) { out_str(o, "    or rax, rcx\n"); }
+    else if (c == 13) { out_str(o, "    cmp rax, rcx\n    sete al\n    movzx rax, al\n"); }
+    else if (c == 14) { out_str(o, "    cmp rax, rcx\n    setne al\n    movzx rax, al\n"); }
+    else if (c == 15) { out_str(o, "    cmp rax, rcx\n    setl al\n    movzx rax, al\n"); }
+    else if (c == 16) { out_str(o, "    cmp rax, rcx\n    setle al\n    movzx rax, al\n"); }
+    else if (c == 17) { out_str(o, "    cmp rax, rcx\n    setg al\n    movzx rax, al\n"); }
+    else if (c == 18) { out_str(o, "    cmp rax, rcx\n    setge al\n    movzx rax, al\n"); }
+}
+u64 ir_slot_named(FuncDecl* fd, byte** ln, u64 nl, byte* nm) {
+    u64 i = 0;
+    while (i < fd->nparams) { if (ir_streq(fd->params[i].name, nm) != 0) { return i; } i = i + 1; }
+    i = 0;
+    while (i < nl) { if (ir_streq(ln[i], nm) != 0) { return fd->nparams + i; } i = i + 1; }
+    return 0;
+}
+void ir_lbl(Out* o, FuncDecl* fd, u64 id) {
+    out_str(o, fd->name); out_str(o, "_ir"); out_u64(o, id);
+}
+void emit_x86_ir_func(Out* o, IRFunc* f, FuncDecl* fd) {
+    u64 np = fd->nparams;
+    byte** ln = malloc(ir_slotcap());
+    byte** lt = malloc(ir_slotcap());
+    u64 nl = 0;
+    u64 i = 0;
+    while (i < fd->nbody) { ir_collect(fd->body[i], ln, lt, &nl); i = i + 1; }
+    u64 nv = f->nvreg;
+    u64 nslot = np + nl + nv;
+    u64 frame = nslot * 8;
+    u64 frem = frame % 16;
+    if (frem != 0) { frame = frame + (16 - frem); }
+    byte** st = malloc(nslot * 8);
+    i = 0;
+    while (i < np) { st[i] = fd->params[i].ty; i = i + 1; }
+    i = 0;
+    while (i < nl) { st[np + i] = lt[i]; i = i + 1; }
+    i = 0;
+    while (i < nv) { st[np + nl + i] = f->vty[i]; i = i + 1; }
+
+    out_str(o, ".global "); out_str(o, fd->name); out_str(o, "\n");
+    out_str(o, fd->name); out_str(o, ":\n");
+    emit_x86_frame_setup(o, frame);
+    i = 0;
+    while (i < np) {
+        out_str(o, "    mov [rbp - ");
+        out_u64(o, 8 * (i + 1));
+        out_str(o, "], ");
+        out_str(o, X_ARGREG(i));
+        out_str(o, "\n");
+        i = i + 1;
+    }
+    i = 0;
+    while (i < f->n) {
+        u64 op = ir_f(f, i, 0);
+        u64 d  = ir_f(f, i, 1);
+        u64 a  = ir_f(f, i, 2);
+        u64 b  = ir_f(f, i, 3);
+        u64 o2 = ir_f(f, i, 5);
+        i64 im = f->imms[i];
+        byte* nm = f->names[i];
+        if (op == 0) {
+            out_str(o, "    mov rax, "); out_i64(o, im); out_str(o, "\n");
+            ir_st(o, 8 * (np + nl + d + 1), st[np + nl + d]);
+        } else if (op == 1) {
+            u64 s = ir_slot_named(fd, ln, nl, nm);
+            ir_ld(o, 8 * (s + 1), st[s], "rax", "eax");
+            ir_st(o, 8 * (np + nl + d + 1), st[np + nl + d]);
+        } else if (op == 2) {
+            ir_ld(o, 8 * (np + nl + a + 1), st[np + nl + a], "rax", "eax");
+            u64 s = ir_slot_named(fd, ln, nl, nm);
+            ir_st(o, 8 * (s + 1), st[s]);
+        } else if (op == 3) {
+            ir_ld(o, 8 * (np + nl + a + 1), st[np + nl + a], "rax", "eax");
+            ir_ld(o, 8 * (np + nl + b + 1), st[np + nl + b], "rcx", "ecx");
+            u8 us = 0;
+            if (o2 == 9) { us = x_ty_is_unsigned(st[np + nl + a]); }
+            ir_emit_binop(o, o2, us);
+            ir_st(o, 8 * (np + nl + d + 1), st[np + nl + d]);
+        } else if (op == 4) {
+            ir_ld(o, 8 * (np + nl + a + 1), st[np + nl + a], "rax", "eax");
+            ir_ld(o, 8 * (np + nl + b + 1), st[np + nl + b], "rcx", "ecx");
+            if (im != 1) { out_str(o, "    imul rcx, "); out_i64(o, im); out_str(o, "\n"); }
+            out_str(o, "    add rax, rcx\n");
+            out_str(o, "    mov ");
+            if (ir_tu32(st[np + nl + d]) != 0) { out_str(o, "eax"); } else { out_str(o, "rax"); }
+            out_str(o, ", [rax]\n");
+            ir_st(o, 8 * (np + nl + d + 1), st[np + nl + d]);
+        } else if (op == 5) {
+            ir_ld(o, 8 * (np + nl + a + 1), st[np + nl + a], "rax", "eax");
+            ir_ld(o, 8 * (np + nl + b + 1), st[np + nl + b], "rcx", "ecx");
+            if (im != 1) { out_str(o, "    imul rcx, "); out_i64(o, im); out_str(o, "\n"); }
+            out_str(o, "    add rax, rcx\n");
+            ir_ld(o, 8 * (np + nl + o2 + 1), st[np + nl + o2], "rdx", "edx");
+            out_str(o, "    mov [rax], ");
+            if (ir_tu32(st[np + nl + o2]) != 0) { out_str(o, "edx"); } else { out_str(o, "rdx"); }
+            out_str(o, "\n");
+        } else if (op == 6) {
+            ir_lbl(o, fd, o2); out_str(o, ":\n");
+        } else if (op == 7) {
+            ir_ld(o, 8 * (np + nl + a + 1), st[np + nl + a], "rax", "eax");
+            out_str(o, "    test rax, rax\n    jz ");
+            ir_lbl(o, fd, o2);
+            out_str(o, "\n");
+        } else if (op == 8) {
+            out_str(o, "    jmp "); ir_lbl(o, fd, o2); out_str(o, "\n");
+        } else if (op == 9) {
+            if (a < nv) { ir_ld(o, 8 * (np + nl + a + 1), st[np + nl + a], "rax", "eax"); }
+            out_str(o, "    leave\n    ret\n");
+        }
+        i = i + 1;
+    }
+    out_str(o, "    leave\n    ret\n");
+    free(st); free(ln); free(lt);
+}
+
+
+
+
+
+
+void emit_x86_program(Out* o, Program* prog, u8 ra) {
     emit_start(o);
     u64 i = 0;
     while (i < prog->nfuncs) {
-        emit_x86_func(o, prog->funcs[i], prog);
+        FuncDecl* fd = prog->funcs[i];
+        u8 done = 0;
+        if (ra != 0) {
+            IRFunc* f = ir_lower_func(fd);
+            if (ir_ra_applicable(f, fd) != 0) { emit_x86_ir_func(o, f, fd); done = 1; }
+        }
+        if (done == 0) { emit_x86_func(o, fd, prog); }
         i = i + 1;
     }
     emit_x86_print_runtime(o);
@@ -16648,7 +16888,12 @@ i32 run_x86_target(Program* prog, byte* out_path) {
     out.slens = malloc(strcap);
     out.nstrs = 0;
     out.str_cap = 1024;
-    emit_x86_program(&out, prog);
+    
+
+    byte* ra_flag = getenv("VATR_RA");
+    u8 ra = 0;
+    if (ra_flag != 0) { ra = streq_lit(ra_flag, "1"); }
+    emit_x86_program(&out, prog, ra);
 
     
     void* fo = fopen(out_path, "wb");
@@ -17265,10 +17510,10 @@ i32 main() {
     if (ir2_flag != 0) {
         u64 ir2_i = 0;
         while (ir2_i < prog->nfuncs) {
-            ir::IRFunc* ir2f = ir::ir_lower_func(prog->funcs[ir2_i]);
+            IRFunc* ir2f = ir_lower_func(prog->funcs[ir2_i]);
             if (ir2f != 0) {
                 __vatr_print("func "); __vatr_print(prog->funcs[ir2_i]->name); __vatr_print("\n");
-                ir::ir_dump(ir2f);
+                ir_dump(ir2f);
             }
             ir2_i = ir2_i + 1;
         }

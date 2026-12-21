@@ -103,7 +103,15 @@ u8 ir_has_u32(byte* ty) {
     }
     return 0;
 }
-i64 ir_elem_size(byte* ty) { if (ir_has_u32(ty) != 0) { return 4; } return 8; }
+u8 ir_is_byte(byte* ty) {
+    if (ty == 0) { return 0; }
+    if (ty[0] == 'b' && ty[1] == 'y' && ty[2] == 't' && ty[3] == 'e') { return 1; }
+    return 0;
+}
+/* Native slots are 8 bytes each, so a u32 element also lives in an 8-byte
+ * slot (stride 8), matching the accumulator backend's `[base + idx*8]`. Only
+ * byte elements are packed (stride 1). */
+i64 ir_elem_size(byte* ty) { if (ir_is_byte(ty) != 0) { return 1; } return 8; }
 byte* ir_elem_ty(byte* ty) { if (ir_has_u32(ty) != 0) { return "u32"; } return "i64"; }
 u64 ir_binop_code(ast::BinOp op) {
     if (op == ast::BinOp::OP_ADD) { return 1; }
