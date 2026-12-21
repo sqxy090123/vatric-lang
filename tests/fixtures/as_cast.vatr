@@ -1,0 +1,15 @@
+/* Batch 93: x86 `expr as ty` integer casts must match C/VM (C semantics:
+ * truncate to the target width, extend per target signedness). */
+i64 main() {
+    i64 a = 4294967301;      /* 0x1_0000_0005 -> low 32 bits = 5 */
+    i32 bi = a as i32;       /* 5 */
+    u32 bu = a as u32;       /* 5 */
+    i64 n = 511;
+    u8 su = n as u8;         /* 255 */
+    i32 neg = 4294967295 as i32;   /* 0xFFFFFFFF -> -1 */
+    i64 r = bi as i64;
+    i64 r2 = bu as i64;
+    i64 r3 = su as i64;
+    i64 r4 = neg as i64;
+    return r + r2 + r3 + r4 + 1000;   /* 5+5+255-1+1000 = 1264 -> exit 240 */
+}

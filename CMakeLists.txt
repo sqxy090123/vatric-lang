@@ -119,6 +119,16 @@ add_test(NAME ptr_arith
     COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_ptr_arith.sh
     $<TARGET_FILE:vatricc>)
 
+# Batch 93 (#2): x86 `expr as ty` integer casts match C/VM.
+add_test(NAME as_cast
+    COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_as_cast.sh
+    $<TARGET_FILE:vatricc> $<TARGET_FILE:vatrvm>)
+
+# Batch 93 (#4): `u64 >> n` is a logical shift on all backends (incl. both VM paths).
+add_test(NAME ushr
+    COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_ushr.sh
+    $<TARGET_FILE:vatricc> $<TARGET_FILE:vatrvm>)
+
 # parallel_for (stdlib/parallel.vatr, pthreads): parallel checksum == serial.
 add_test(NAME parallel_for
     COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_parallel.sh

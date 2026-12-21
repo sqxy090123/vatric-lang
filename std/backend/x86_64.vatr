@@ -2265,6 +2265,24 @@ void x_vb_pick(XLocals* t, ast::Program* prog, ast::Stmt** body, u64 n) {
     if (bestn != 0) { t->vbase_name = bestn; t->vbase_active = 1; }
 }
 
+/* Batch 93: `expr as ty` -- truncate rax to the target integer width and
+ * extend it per the target's signedness (C semantics). Pointers and 64-bit
+ * ints are a no-op (the accumulator keeps integers in a 64-bit rax). Float
+ * targets are a no-op: scalar f64/f32 are not supported by this backend. */
+void x_emit_as(ce::Out* o, byte* ty) {
+    u64 n = 0;
+    while (ty[n] != 0) { n = n + 1; }
+    if (n > 0) { if (ty[n - 1] == '*') { return; } }
+    if (lx::streq(ty, "u8") != 0) { ce::out_str(o, "    movzx rax, al\n"); return; }
+    if (lx::streq(ty, "byte") != 0) { ce::out_str(o, "    movzx rax, al\n"); return; }
+    if (lx::streq(ty, "i8") != 0) { ce::out_str(o, "    movsx rax, al\n"); return; }
+    if (lx::streq(ty, "u16") != 0) { ce::out_str(o, "    movzx rax, ax\n"); return; }
+    if (lx::streq(ty, "i16") != 0) { ce::out_str(o, "    movsx rax, ax\n"); return; }
+    if (lx::streq(ty, "u32") != 0) { ce::out_str(o, "    mov eax, eax\n"); return; }
+    if (lx::streq(ty, "i32") != 0) { ce::out_str(o, "    movsxd rax, eax\n"); return; }
+    if (lx::streq(ty, "bool") != 0) { ce::out_str(o, "    test rax, rax\n    setne al\n    movzx rax, al\n"); return; }
+}
+
 void emit_x86_expr(ce::Out* o, XLocals* t, ast::Expr* e, u64 nparams) {
     /* Null-expression guard: statements like `return;` (no value) and some
      * statement forms carry a null Expr*. The C backend guards `if (e == 0)`
@@ -2766,6 +2784,10 @@ void emit_x86_expr(ce::Out* o, XLocals* t, ast::Expr* e, u64 nparams) {
                 }
                 ce::out_str(o, "    mov rax, rcx\n");
             }
+        }
+        ast::Expr::AsCast(inner, ty) => {
+            emit_x86_expr(o, t, inner, nparams);
+            x_emit_as(o, ty);
         }
         _ => {
             ce::out_str(o, "    /* N1: unsupported expr */\n");

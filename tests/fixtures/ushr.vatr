@@ -1,0 +1,7 @@
+/* Batch 93: `u64 >> n` must be a LOGICAL shift on every backend (C/native/VM).
+ * The C-seed VM codegen used to emit arithmetic SHR for unsigned kinds. */
+u64 main() {
+    u64 x = 0x8000000000000000;
+    u64 y = x >> 56;
+    return y;   /* 128 (logical) vs 255 (arithmetic) */
+}

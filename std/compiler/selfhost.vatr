@@ -14383,6 +14383,24 @@ void x_vb_pick(XLocals* t, Program* prog, Stmt** body, u64 n) {
     if (bestn != 0) { t->vbase_name = bestn; t->vbase_active = 1; }
 }
 
+
+
+
+
+void x_emit_as(Out* o, byte* ty) {
+    u64 n = 0;
+    while (ty[n] != 0) { n = n + 1; }
+    if (n > 0) { if (ty[n - 1] == '*') { return; } }
+    if (streq(ty, "u8") != 0) { out_str(o, "    movzx rax, al\n"); return; }
+    if (streq(ty, "byte") != 0) { out_str(o, "    movzx rax, al\n"); return; }
+    if (streq(ty, "i8") != 0) { out_str(o, "    movsx rax, al\n"); return; }
+    if (streq(ty, "u16") != 0) { out_str(o, "    movzx rax, ax\n"); return; }
+    if (streq(ty, "i16") != 0) { out_str(o, "    movsx rax, ax\n"); return; }
+    if (streq(ty, "u32") != 0) { out_str(o, "    mov eax, eax\n"); return; }
+    if (streq(ty, "i32") != 0) { out_str(o, "    movsxd rax, eax\n"); return; }
+    if (streq(ty, "bool") != 0) { out_str(o, "    test rax, rax\n    setne al\n    movzx rax, al\n"); return; }
+}
+
 void emit_x86_expr(Out* o, XLocals* t, Expr* e, u64 nparams) {
     
 
@@ -14884,6 +14902,10 @@ void emit_x86_expr(Out* o, XLocals* t, Expr* e, u64 nparams) {
                 }
                 out_str(o, "    mov rax, rcx\n");
             }
+        }
+        Expr::AsCast(inner, ty) => {
+            emit_x86_expr(o, t, inner, nparams);
+            x_emit_as(o, ty);
         }
         _ => {
             out_str(o, "    \n");

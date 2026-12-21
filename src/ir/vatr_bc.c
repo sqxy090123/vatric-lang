@@ -488,7 +488,12 @@ static void emit_expr(VbcCtx *c, Buf *code, const VatrNode *e) {
             case VATR_TOK_PIPE:  o = VBC_OP_IOR;    break;
             case VATR_TOK_CARET: o = VBC_OP_IXOR;   break;
             case VATR_TOK_SHL:   o = VBC_OP_SHL;    break;
-            case VATR_TOK_SHR:   o = VBC_OP_SHR;    break;
+            case VATR_TOK_SHR:
+                /* logical shift for unsigned kinds, arithmetic for signed,
+                 * matching the C/native backends (and the self-hosted VM
+                 * codegen, which already picks USHR by type). */
+                o = is_unsigned_kind(k) ? VBC_OP_USHR : VBC_OP_SHR;
+                break;
             default: break;
             }
         }
