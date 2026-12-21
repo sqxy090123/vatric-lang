@@ -4498,7 +4498,8 @@ byte* ir_regname(u64 k) {
     if (k == 4) { return "rbx"; } if (k == 5) { return "r12"; }
     if (k == 6) { return "r13"; } if (k == 7) { return "r14"; }
     if (k == 8) { return "r15"; } if (k == 9) { return "rsi"; }
-    return "rdi";
+    if (k == 10) { return "rdi"; } if (k == 11) { return "rax"; }
+    return "rdx";
 }
 byte* ir_regname32(u64 k) {
     if (k == 0) { return "r8d"; } if (k == 1) { return "r9d"; }
@@ -4506,18 +4507,31 @@ byte* ir_regname32(u64 k) {
     if (k == 4) { return "ebx"; } if (k == 5) { return "r12d"; }
     if (k == 6) { return "r13d"; } if (k == 7) { return "r14d"; }
     if (k == 8) { return "r15d"; } if (k == 9) { return "esi"; }
-    return "edi";
+    if (k == 10) { return "edi"; } if (k == 11) { return "eax"; }
+    return "edx";
 }
-/* print an operand: register name, or [rbp - off] when spilled. */
+/* 8-bit form for setcc destinations. */
+byte* ir_regname8(u64 k) {
+    if (k == 0) { return "r8b"; } if (k == 1) { return "r9b"; }
+    if (k == 2) { return "r10b"; } if (k == 3) { return "r11b"; }
+    if (k == 4) { return "bl"; } if (k == 5) { return "r12b"; }
+    if (k == 6) { return "r13b"; } if (k == 7) { return "r14b"; }
+    if (k == 8) { return "r15b"; } if (k == 9) { return "sil"; }
+    if (k == 10) { return "dil"; } if (k == 11) { return "al"; }
+    return "dl";
+}
+/* print an operand: register name, or [rbp - off] when spilled.
+ * 98b-1: pool is 12 regs (indices 0-11, rax added at 11); rcx/rdx stay as
+ * free scratch. loc 12+ (incl. the 100 spill marker) is a spilled slot. */
 void ir_pop(ce::Out* o, u64 loc, u64 off) {
-    if (loc < 11) { ce::out_str(o, ir_regname(loc)); }
+    if (loc < 12) { ce::out_str(o, ir_regname(loc)); }
     else { ce::out_str(o, "[rbp - "); ce::out_u64(o, off); ce::out_str(o, "]"); }
 }
 /* print a u32 operand's register when in a register (32-bit zero-extending
  * form is not needed for spilled operands since they are always stored and
  * loaded as full zero-extended 8-byte slots). */
 void ir_pop32(ce::Out* o, u64 loc) {
-    if (loc < 11) { ce::out_str(o, ir_regname32(loc)); }
+    if (loc < 12) { ce::out_str(o, ir_regname32(loc)); }
     else { ce::out_str(o, "eax"); }
 }
 void emit_x86_ir_func(ce::Out* o, ir::IRFunc* f, ast::FuncDecl* fd) {
@@ -4752,7 +4766,18 @@ void emit_x86_ir_func_ra(ce::Out* o, ir::IRFunc* f, ast::FuncDecl* fd) {
     u64* act_r = malloc(nv * 8);
     u64* act_e = malloc(nv * 8);
     u64 nact = 0;
-    u64 freemask = 2047;   /* bits 0-10 = all 11 regs free */
+    /* 98b-1: pool = 12 regs (indices 0-11; rax added at 11). rcx/rdx stay free
+     * scratch. div/mod use rax:rdx, so a function with div/mod keeps rax out of
+     * the pool (pool 11) to avoid the fixed-register conflict. */
+    u8 has_div = 0;
+    i = 0;
+    while (i < f->n) {
+        u64 opx = ir::ir_f(f, i, 0);
+        if (opx == 3) { u64 o2x = ir::ir_f(f, i, 5); if (o2x == 4 || o2x == 5) { has_div = 1; } }
+        i = i + 1;
+    }
+    u64 freemask = 4095;   /* bits 0-11 = 12 regs free (incl. rax) */
+    if (has_div != 0) { freemask = 2047; }   /* div: rax is fixed scratch -> pool 11 */
     u64 cs_used = 0;
     i = 0;
     while (i < nv) {
@@ -4778,7 +4803,7 @@ void emit_x86_ir_func_ra(ce::Out* o, ir::IRFunc* f, ast::FuncDecl* fd) {
             u64 a = ir::ir_f(f, vdef, 2);
             if (a < nv) {
                 if (lastu[a] == vdef) {
-                    if (locc[a] < 11) {
+                    if (locc[a] < 12) {
                         u64 ar = locc[a];
                         u64 k = 0;
                         while (k < nact) {
@@ -4800,7 +4825,7 @@ void emit_x86_ir_func_ra(ce::Out* o, ir::IRFunc* f, ast::FuncDecl* fd) {
         if (done == 0) {
             if (freemask != 0) {
                 u64 r = 0;
-                while (r < 11) { if ((freemask & (1 << r)) != 0) { break; } r = r + 1; }
+                while (r < 12) { if ((freemask & (1 << r)) != 0) { break; } r = r + 1; }
                 freemask = freemask & ~(1 << r);
                 locc[v] = r;
                 act_v[nact] = v; act_r[nact] = r; act_e[nact] = vend; nact = nact + 1;
@@ -4881,40 +4906,40 @@ void emit_x86_ir_func_ra(ce::Out* o, ir::IRFunc* f, ast::FuncDecl* fd) {
         if (d < nv) { tu = ir_tu32(st[np + nl + d]); }
 
         if (op == 0) {
-            if (rd < 11) {
+            if (rd < 12) {
                 ce::out_str(o, "    mov "); ir_pop(o, rd, 0); ce::out_str(o, ", "); ce::out_i64(o, im); ce::out_str(o, "\n");
                 if (tu != 0) { ce::out_str(o, "    mov "); ce::out_str(o, ir_regname32(rd)); ce::out_str(o, ", "); ce::out_str(o, ir_regname32(rd)); ce::out_str(o, "\n"); }
             } else {
-                ce::out_str(o, "    mov rax, "); ce::out_i64(o, im); ce::out_str(o, "\n");
-                if (tu != 0) { ce::out_str(o, "    mov eax, eax\n"); }
-                ce::out_str(o, "    mov [rbp - "); ce::out_u64(o, doff); ce::out_str(o, "], rax\n");
+                ce::out_str(o, "    mov rcx, "); ce::out_i64(o, im); ce::out_str(o, "\n");
+                if (tu != 0) { ce::out_str(o, "    mov ecx, ecx\n"); }
+                ce::out_str(o, "    mov [rbp - "); ce::out_u64(o, doff); ce::out_str(o, "], rcx\n");
             }
         } else if (op == 1) {
             u64 s = ir_slot_named(fd, ln, nl, nm);
             u8 sarr = ir_ty_array(st[s]);
             if (sarr != 0) {
-                if (rd < 11) { ce::out_str(o, "    lea "); ir_pop(o, rd, 0); ce::out_str(o, ", [rbp - "); ce::out_u64(o, soff[s]); ce::out_str(o, "]\n"); }
-                else { ce::out_str(o, "    lea rax, [rbp - "); ce::out_u64(o, soff[s]); ce::out_str(o, "]\n    mov [rbp - "); ce::out_u64(o, doff); ce::out_str(o, "], rax\n"); }
+                if (rd < 12) { ce::out_str(o, "    lea "); ir_pop(o, rd, 0); ce::out_str(o, ", [rbp - "); ce::out_u64(o, soff[s]); ce::out_str(o, "]\n"); }
+                else { ce::out_str(o, "    lea rcx, [rbp - "); ce::out_u64(o, soff[s]); ce::out_str(o, "]\n    mov [rbp - "); ce::out_u64(o, doff); ce::out_str(o, "], rcx\n"); }
             } else {
                 /* scalar var: load 32-bit for u32 (zero-extends), else 64-bit */
                 u8 su = ir_tu32(st[s]);
-                if (rd < 11) {
+                if (rd < 12) {
                     ce::out_str(o, "    mov ");
                     if (su != 0) { ce::out_str(o, ir_regname32(rd)); } else { ir_pop(o, rd, 0); }
                     ce::out_str(o, ", [rbp - "); ce::out_u64(o, soff[s]); ce::out_str(o, "]\n");
                 } else {
                     ce::out_str(o, "    mov ");
-                    if (su != 0) { ce::out_str(o, "eax"); } else { ce::out_str(o, "rax"); }
-                    ce::out_str(o, ", [rbp - "); ce::out_u64(o, soff[s]); ce::out_str(o, "]\n    mov [rbp - "); ce::out_u64(o, doff); ce::out_str(o, "], rax\n");
+                    if (su != 0) { ce::out_str(o, "ecx"); } else { ce::out_str(o, "rcx"); }
+                    ce::out_str(o, ", [rbp - "); ce::out_u64(o, soff[s]); ce::out_str(o, "]\n    mov [rbp - "); ce::out_u64(o, doff); ce::out_str(o, "], rcx\n");
                 }
             }
         } else if (op == 2) {
             u64 s = ir_slot_named(fd, ln, nl, nm);
             u8 su = ir_tu32(st[s]);
-            ce::out_str(o, "    mov rax, ");
-            if (ra < 11) { ir_pop(o, ra, 0); } else { ce::out_str(o, "[rbp - "); ce::out_u64(o, aoff); ce::out_str(o, "]"); }
+            ce::out_str(o, "    mov rcx, ");
+            if (ra < 12) { ir_pop(o, ra, 0); } else { ce::out_str(o, "[rbp - "); ce::out_u64(o, aoff); ce::out_str(o, "]"); }
             ce::out_str(o, "\n    mov [rbp - "); ce::out_u64(o, soff[s]); ce::out_str(o, "], ");
-            if (su != 0) { ce::out_str(o, "eax"); } else { ce::out_str(o, "rax"); }
+            if (su != 0) { ce::out_str(o, "ecx"); } else { ce::out_str(o, "rcx"); }
             ce::out_str(o, "\n");
         } else if (op == 3) {
             /* arithmetic/bitwise/comparison. Shift needs cl; div/mod use rax:rdx;
@@ -4922,15 +4947,15 @@ void emit_x86_ir_func_ra(ce::Out* o, ir::IRFunc* f, ast::FuncDecl* fd) {
             if (o2 == 8 || o2 == 9) {
                 u8 us = 0;
                 if (o2 == 9) { us = x_ty_is_unsigned(st[np + nl + a]); }
-                ce::out_str(o, "    mov rax, ");
+                ce::out_str(o, "    mov rdx, ");
                 ir_pop(o, ra, aoff);
                 ce::out_str(o, "\n    mov rcx, ");
                 ir_pop(o, rb2, boff);
-                if (o2 == 8) { ce::out_str(o, "\n    shl rax, cl\n"); }
-                else { if (us != 0) { ce::out_str(o, "\n    shr rax, cl\n"); } else { ce::out_str(o, "\n    sar rax, cl\n"); } }
-                if (tu != 0) { ce::out_str(o, "    mov eax, eax\n"); }
-                if (rd < 11) { ce::out_str(o, "    mov "); ir_pop(o, rd, 0); ce::out_str(o, ", rax\n"); }
-                else { ce::out_str(o, "    mov [rbp - "); ce::out_u64(o, doff); ce::out_str(o, "], rax\n"); }
+                if (o2 == 8) { ce::out_str(o, "\n    shl rdx, cl\n"); }
+                else { if (us != 0) { ce::out_str(o, "\n    shr rdx, cl\n"); } else { ce::out_str(o, "\n    sar rdx, cl\n"); } }
+                if (tu != 0) { ce::out_str(o, "    mov edx, edx\n"); }
+                if (rd < 12) { ce::out_str(o, "    mov "); ir_pop(o, rd, 0); ce::out_str(o, ", rdx\n"); }
+                else { ce::out_str(o, "    mov [rbp - "); ce::out_u64(o, doff); ce::out_str(o, "], rdx\n"); }
             } else if (o2 == 4 || o2 == 5) {
                 ce::out_str(o, "    mov rax, "); ir_pop(o, ra, aoff);
                 ce::out_str(o, "\n    mov rcx, "); ir_pop(o, rb2, boff);
@@ -4940,17 +4965,17 @@ void emit_x86_ir_func_ra(ce::Out* o, ir::IRFunc* f, ast::FuncDecl* fd) {
                 if (rd < 11) { ce::out_str(o, "    mov "); ir_pop(o, rd, 0); ce::out_str(o, ", rax\n"); }
                 else { ce::out_str(o, "    mov [rbp - "); ce::out_u64(o, doff); ce::out_str(o, "], rax\n"); }
             } else if (o2 >= 13) {
-                ce::out_str(o, "    mov rax, "); ir_pop(o, ra, aoff);
-                ce::out_str(o, "\n    cmp rax, "); ir_pop(o, rb2, boff);
-                if (o2 == 13) { ce::out_str(o, "\n    sete al\n"); }
-                else if (o2 == 14) { ce::out_str(o, "\n    setne al\n"); }
-                else if (o2 == 15) { ce::out_str(o, "\n    setl al\n"); }
-                else if (o2 == 16) { ce::out_str(o, "\n    setle al\n"); }
-                else if (o2 == 17) { ce::out_str(o, "\n    setg al\n"); }
-                else { ce::out_str(o, "\n    setge al\n"); }
-                ce::out_str(o, "    movzx rax, al\n");
-                if (rd < 11) { ce::out_str(o, "    mov "); ir_pop(o, rd, 0); ce::out_str(o, ", rax\n"); }
-                else { ce::out_str(o, "    mov [rbp - "); ce::out_u64(o, doff); ce::out_str(o, "], rax\n"); }
+                ce::out_str(o, "    mov rdx, "); ir_pop(o, ra, aoff);
+                ce::out_str(o, "\n    cmp rdx, "); ir_pop(o, rb2, boff);
+                if (o2 == 13) { ce::out_str(o, "\n    sete dl\n"); }
+                else if (o2 == 14) { ce::out_str(o, "\n    setne dl\n"); }
+                else if (o2 == 15) { ce::out_str(o, "\n    setl dl\n"); }
+                else if (o2 == 16) { ce::out_str(o, "\n    setle dl\n"); }
+                else if (o2 == 17) { ce::out_str(o, "\n    setg dl\n"); }
+                else { ce::out_str(o, "\n    setge dl\n"); }
+                ce::out_str(o, "    movzx rdx, dl\n");
+                if (rd < 12) { ce::out_str(o, "    mov "); ir_pop(o, rd, 0); ce::out_str(o, ", rdx\n"); }
+                else { ce::out_str(o, "    mov [rbp - "); ce::out_u64(o, doff); ce::out_str(o, "], rdx\n"); }
             } else {
                 /* 2-address: dst reuses a's reg when coalesced (rd == ra). */
                 byte* ins = "add";
@@ -4959,22 +4984,22 @@ void emit_x86_ir_func_ra(ce::Out* o, ir::IRFunc* f, ast::FuncDecl* fd) {
                 else if (o2 == 10) { ins = "and"; }
                 else if (o2 == 11) { ins = "xor"; }
                 else if (o2 == 12) { ins = "or"; }
-                if (rd < 11) {
+                if (rd < 12) {
                     if (rd != ra) {
                         ce::out_str(o, "    mov "); ir_pop(o, rd, 0); ce::out_str(o, ", "); ir_pop(o, ra, aoff); ce::out_str(o, "\n");
                     }
                     ce::out_str(o, "    "); ce::out_str(o, ins); ce::out_str(o, " "); ir_pop(o, rd, 0); ce::out_str(o, ", "); ir_pop(o, rb2, boff); ce::out_str(o, "\n");
                     if (tu != 0) { ce::out_str(o, "    mov "); ce::out_str(o, ir_regname32(rd)); ce::out_str(o, ", "); ce::out_str(o, ir_regname32(rd)); ce::out_str(o, "\n"); }
                 } else {
-                    ce::out_str(o, "    mov rax, "); ir_pop(o, ra, aoff);
-                    ce::out_str(o, "\n    "); ce::out_str(o, ins); ce::out_str(o, " rax, "); ir_pop(o, rb2, boff);
-                    if (tu != 0) { ce::out_str(o, "\n    mov eax, eax"); }
-                    ce::out_str(o, "\n    mov [rbp - "); ce::out_u64(o, doff); ce::out_str(o, "], rax\n");
+                    ce::out_str(o, "    mov rcx, "); ir_pop(o, ra, aoff);
+                    ce::out_str(o, "\n    "); ce::out_str(o, ins); ce::out_str(o, " rcx, "); ir_pop(o, rb2, boff);
+                    if (tu != 0) { ce::out_str(o, "\n    mov ecx, ecx"); }
+                    ce::out_str(o, "\n    mov [rbp - "); ce::out_u64(o, doff); ce::out_str(o, "], rcx\n");
                 }
             }
         } else if (op == 4) {
             /* dst = *(a + b*stride); base a is an address, b the index */
-            ce::out_str(o, "    mov rax, ");
+            ce::out_str(o, "    mov rdx, ");
             ir_pop(o, ra, aoff);
             ce::out_str(o, "\n    mov rcx, ");
             ir_pop(o, rb2, boff);
@@ -4984,51 +5009,52 @@ void emit_x86_ir_func_ra(ce::Out* o, ir::IRFunc* f, ast::FuncDecl* fd) {
                 ce::out_str(o, "\n    imul rcx, "); ce::out_i64(o, im);
             } } } }
             ce::out_str(o, "\n    mov ");
-            if (tu != 0) { ce::out_str(o, "eax"); } else { ce::out_str(o, "rax"); }
-            ce::out_str(o, ", [rax + rcx");
+            if (tu != 0) { ce::out_str(o, "edx"); } else { ce::out_str(o, "rdx"); }
+            ce::out_str(o, ", [rdx + rcx");
             if (im != 1) {
                 if (im == 2 || im == 4 || im == 8) { ce::out_str(o, "*"); ce::out_i64(o, im); }
             }
             ce::out_str(o, "]\n");
-            if (rd < 11) {
+            if (rd < 12) {
                 ce::out_str(o, "    mov ");
                 if (tu != 0) { ce::out_str(o, ir_regname32(rd)); } else { ir_pop(o, rd, 0); }
                 ce::out_str(o, ", ");
-                if (tu != 0) { ce::out_str(o, "eax"); } else { ce::out_str(o, "rax"); }
+                if (tu != 0) { ce::out_str(o, "edx"); } else { ce::out_str(o, "rdx"); }
                 ce::out_str(o, "\n");
             } else {
-                ce::out_str(o, "    mov [rbp - "); ce::out_u64(o, doff); ce::out_str(o, "], rax\n");
+                ce::out_str(o, "    mov [rbp - "); ce::out_u64(o, doff); ce::out_str(o, "], rdx\n");
             }
         } else if (op == 5) {
-            /* *(a + b*stride) = value(o2) */
+            /* *(a + b*stride) = value(o2). Build the address in rdx (rcx free
+             * afterwards), then store the value. rax may be allocated. */
             u64 ro2 = 100;
             u64 o2off = 0;
             if (o2 < nv) { ro2 = locc[o2]; }
             if (o2 < nv) { o2off = soff[np + nl + o2]; }
             u8 vu = 0;
             if (o2 < nv) { vu = ir_tu32(st[np + nl + o2]); }
-            ce::out_str(o, "    mov rax, ");
+            ce::out_str(o, "    mov rdx, ");
             ir_pop(o, ra, aoff);
             ce::out_str(o, "\n    mov rcx, ");
             ir_pop(o, rb2, boff);
-            if (im != 1) { if (im != 2) { if (im != 4) { if (im != 8) {
-                ce::out_str(o, "\n    imul rcx, "); ce::out_i64(o, im);
-            } } } }
-            ce::out_str(o, "\n    mov rdx, ");
-            ir_pop(o, ro2, o2off);
-            ce::out_str(o, "\n    mov [rax + rcx");
-            if (im != 1) {
-                if (im == 2 || im == 4 || im == 8) { ce::out_str(o, "*"); ce::out_i64(o, im); }
+            if (im == 1) { ce::out_str(o, "\n    add rdx, rcx\n"); }
+            else if (im == 2 || im == 4 || im == 8) { ce::out_str(o, "\n    lea rdx, [rdx + rcx*"); ce::out_i64(o, im); ce::out_str(o, "]\n"); }
+            else { ce::out_str(o, "\n    imul rcx, "); ce::out_i64(o, im); ce::out_str(o, "\n    add rdx, rcx\n"); }
+            if (ro2 < 12) {
+                ce::out_str(o, "    mov [rdx], ");
+                if (vu != 0) { ce::out_str(o, ir_regname32(ro2)); } else { ce::out_str(o, ir_regname(ro2)); }
+                ce::out_str(o, "\n");
+            } else {
+                ce::out_str(o, "    mov rcx, [rbp - "); ce::out_u64(o, o2off); ce::out_str(o, "]\n    mov [rdx], ");
+                if (vu != 0) { ce::out_str(o, "ecx"); } else { ce::out_str(o, "rcx"); }
+                ce::out_str(o, "\n");
             }
-            ce::out_str(o, "], ");
-            if (vu != 0) { ce::out_str(o, "edx"); } else { ce::out_str(o, "rdx"); }
-            ce::out_str(o, "\n");
         } else if (op == 6) {
             ir_lbl(o, fd, o2); ce::out_str(o, ":\n");
         } else if (op == 7) {
-            ce::out_str(o, "    mov rax, ");
+            ce::out_str(o, "    mov rcx, ");
             ir_pop(o, ra, aoff);
-            ce::out_str(o, "\n    test rax, rax\n    jz ");
+            ce::out_str(o, "\n    test rcx, rcx\n    jz ");
             ir_lbl(o, fd, o2);
             ce::out_str(o, "\n");
         } else if (op == 8) {
@@ -5041,17 +5067,17 @@ void emit_x86_ir_func_ra(ce::Out* o, ir::IRFunc* f, ast::FuncDecl* fd) {
             }
             ir_ra_epi(o, cs_used, cur);
         } else if (op == 11) {
-            if (rd < 11) {
+            if (rd < 12) {
                 if (rd != ra) {
                     ce::out_str(o, "    mov "); ir_pop(o, rd, 0); ce::out_str(o, ", "); ir_pop(o, ra, aoff); ce::out_str(o, "\n");
                 }
                 ce::out_str(o, "    not "); ir_pop(o, rd, 0); ce::out_str(o, "\n");
                 if (tu != 0) { ce::out_str(o, "    mov "); ce::out_str(o, ir_regname32(rd)); ce::out_str(o, ", "); ce::out_str(o, ir_regname32(rd)); ce::out_str(o, "\n"); }
             } else {
-                ce::out_str(o, "    mov rax, "); ir_pop(o, ra, aoff);
-                ce::out_str(o, "\n    not rax\n");
-                if (tu != 0) { ce::out_str(o, "    mov eax, eax\n"); }
-                ce::out_str(o, "    mov [rbp - "); ce::out_u64(o, doff); ce::out_str(o, "], rax\n");
+                ce::out_str(o, "    mov rcx, "); ir_pop(o, ra, aoff);
+                ce::out_str(o, "\n    not rcx\n");
+                if (tu != 0) { ce::out_str(o, "    mov ecx, ecx\n"); }
+                ce::out_str(o, "    mov [rbp - "); ce::out_u64(o, doff); ce::out_str(o, "], rcx\n");
             }
         }
         i = i + 1;
