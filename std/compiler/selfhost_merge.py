@@ -35,6 +35,7 @@ MODULES = [
     ("std/parser/parser.vatr", "parser"),
     ("std/codegen/codegen.vatr", "codegen"),
     ("std/cemit/cemit.vatr", "cemit"),
+    ("std/backend/ir.vatr", "ir"),
     ("std/backend/x86_64.vatr", "backend"),
     ("std/compiler/main.vatr", "driver"),
 ]
