@@ -113,6 +113,12 @@ add_test(NAME ir_ra_arrays
     COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_ir_ra_arrays.sh
     $<TARGET_FILE:vatricc>)
 
+# Batch 92: native x86-64 pointer arithmetic scaling (p+i, i+p commutative,
+# p-q element difference) must match C. Guards the int+ptr / ptr-ptr gaps.
+add_test(NAME ptr_arith
+    COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_ptr_arith.sh
+    $<TARGET_FILE:vatricc>)
+
 # parallel_for (stdlib/parallel.vatr, pthreads): parallel checksum == serial.
 add_test(NAME parallel_for
     COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_parallel.sh

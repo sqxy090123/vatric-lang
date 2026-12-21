@@ -14643,9 +14643,30 @@ void emit_x86_expr(Out* o, XLocals* t, Expr* e, u64 nparams) {
                     byte* lt0 = x_type_of(t, lhs);
                     u64 ln0 = 0;
                     while (lt0[ln0] != 0) { ln0 = ln0 + 1; }
-                    if (ln0 > 0 && lt0[ln0 - 1] == '*') {
+                    byte* rt0 = x_type_of(t, rhs);
+                    u64 rn0 = 0;
+                    while (rt0[rn0] != 0) { rn0 = rn0 + 1; }
+                    u8 lp0 = 0;
+                    if (ln0 > 0) { if (lt0[ln0 - 1] == '*') { lp0 = 1; } }
+                    u8 rp0 = 0;
+                    if (rn0 > 0) { if (rt0[rn0 - 1] == '*') { rp0 = 1; } }
+                    if (lp0 != 0) {
                         u64 st0 = x_sizeof(&t->tb, x_elem_ty(lt0));
-                        if (st0 > 1) {
+                        if (op == BinOp::OP_SUB && rp0 != 0) {
+                            
+                            emit_x86_expr(o, t, lhs, nparams);
+                            emit_op_save(o, t);
+                            emit_x86_expr(o, t, rhs, nparams);
+                            out_str(o, "    mov rcx, rax\n");
+                            emit_op_restore_rax(o, t);
+                            out_str(o, "    sub rax, rcx\n");
+                            if (st0 > 1) {
+                                out_str(o, "    cqo\n    mov rcx, ");
+                                out_u64(o, st0);
+                                out_str(o, "\n    idiv rcx\n");
+                            }
+                            handled = 1;
+                        } else if (st0 > 1) {
                             emit_x86_expr(o, t, lhs, nparams);
                             emit_op_save(o, t);
                             emit_x86_expr(o, t, rhs, nparams);
@@ -14655,6 +14676,21 @@ void emit_x86_expr(Out* o, XLocals* t, Expr* e, u64 nparams) {
                             emit_op_restore_rax(o, t);
                             if (op == BinOp::OP_ADD) { out_str(o, "    add rax, rcx\n"); }
                             else { out_str(o, "    sub rax, rcx\n"); }
+                            handled = 1;
+                        }
+                    } else if (rp0 != 0 && op == BinOp::OP_ADD) {
+                        
+
+                        u64 st0 = x_sizeof(&t->tb, x_elem_ty(rt0));
+                        if (st0 > 1) {
+                            emit_x86_expr(o, t, lhs, nparams);
+                            emit_op_save(o, t);
+                            emit_x86_expr(o, t, rhs, nparams);
+                            out_str(o, "    mov rcx, rax\n");
+                            emit_op_restore_rax(o, t);
+                            out_str(o, "    imul rax, ");
+                            out_u64(o, st0);
+                            out_str(o, "\n    add rax, rcx\n");
                             handled = 1;
                         }
                     }
@@ -16434,6 +16470,17 @@ u8 ir_ra_applicable(IRFunc* f, FuncDecl* fd) {
     return 1;
 }
 
+
+
+u8 ir_is_call_free(IRFunc* f) {
+    u64 i = 0;
+    while (i < f->n) {
+        if (ir_f(f, i, 0) == 10) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
 void ir_ld(Out* o, u64 off, byte* ty, byte* r64, byte* r32) {
     out_str(o, "    mov ");
     if (ir_tu32(ty) != 0) { out_str(o, r32); } else { out_str(o, r64); }
@@ -16499,6 +16546,41 @@ byte* ir_areg32(u64 k) {
     if (k == 3) { return "ecx"; }
     if (k == 4) { return "r8d"; }
     return "r9d";
+}
+
+
+
+
+
+
+
+byte* ir_regname(u64 k) {
+    if (k == 0) { return "r8"; } if (k == 1) { return "r9"; }
+    if (k == 2) { return "r10"; } if (k == 3) { return "r11"; }
+    if (k == 4) { return "rbx"; } if (k == 5) { return "r12"; }
+    if (k == 6) { return "r13"; } if (k == 7) { return "r14"; }
+    if (k == 8) { return "r15"; } if (k == 9) { return "rsi"; }
+    return "rdi";
+}
+byte* ir_regname32(u64 k) {
+    if (k == 0) { return "r8d"; } if (k == 1) { return "r9d"; }
+    if (k == 2) { return "r10d"; } if (k == 3) { return "r11d"; }
+    if (k == 4) { return "ebx"; } if (k == 5) { return "r12d"; }
+    if (k == 6) { return "r13d"; } if (k == 7) { return "r14d"; }
+    if (k == 8) { return "r15d"; } if (k == 9) { return "esi"; }
+    return "edi";
+}
+
+void ir_pop(Out* o, u64 loc, u64 off) {
+    if (loc < 11) { out_str(o, ir_regname(loc)); }
+    else { out_str(o, "[rbp - "); out_u64(o, off); out_str(o, "]"); }
+}
+
+
+
+void ir_pop32(Out* o, u64 loc) {
+    if (loc < 11) { out_str(o, ir_regname32(loc)); }
+    else { out_str(o, "eax"); }
 }
 void emit_x86_ir_func(Out* o, IRFunc* f, FuncDecl* fd) {
     u64 np = fd->nparams;
@@ -16634,6 +16716,417 @@ void emit_x86_ir_func(Out* o, IRFunc* f, FuncDecl* fd) {
 
 
 
+void ir_ra_epi(Out* o, u64 cs_used, u64 cur) {
+    u64 j = 4;
+    while (j < 9) {
+        u64 bit = 1;
+        u64 s = 0;
+        while (s < j) { bit = bit * 2; s = s + 1; }
+        if ((cs_used & bit) != 0) {
+            out_str(o, "    mov ");
+            out_str(o, ir_regname(j));
+            out_str(o, ", [rbp - ");
+            out_u64(o, cur + 8 * (j - 3));
+            out_str(o, "]\n");
+        }
+        j = j + 1;
+    }
+    out_str(o, "    leave\n    ret\n");
+}
+
+void emit_x86_ir_func_ra(Out* o, IRFunc* f, FuncDecl* fd) {
+    u64 np = fd->nparams;
+    byte** ln = malloc(ir_slotcap());
+    byte** lt = malloc(ir_slotcap());
+    u64 nl = 0;
+    u64 i = 0;
+    while (i < fd->nbody) { ir_collect(fd->body[i], ln, lt, &nl); i = i + 1; }
+    u64 nv = f->nvreg;
+    u64 nslot = np + nl + nv;
+    byte** st = malloc(nslot * 8);
+    u64* soff = malloc(nslot * 8);
+    i = 0;
+    while (i < np) { st[i] = fd->params[i].ty; i = i + 1; }
+    i = 0;
+    while (i < nl) { st[np + i] = lt[i]; i = i + 1; }
+    i = 0;
+    while (i < nv) { st[np + nl + i] = f->vty[i]; i = i + 1; }
+    u64 cur = 0;
+    i = 0;
+    while (i < np) { cur = cur + 8; soff[i] = cur; i = i + 1; }
+    i = 0;
+    while (i < nl) { u64 sz = ir_arr_sz(lt[i]); cur = cur + sz; soff[np + i] = cur; i = i + 1; }
+    i = 0;
+    while (i < nv) { cur = cur + 8; soff[np + nl + i] = cur; i = i + 1; }
+
+    
+    u64 BIG = 1000000;
+    u64* defi = malloc(nv * 8);
+    u64* lastu = malloc(nv * 8);
+    i = 0;
+    while (i < nv) { defi[i] = BIG; lastu[i] = 0; i = i + 1; }
+    i = 0;
+    while (i < f->n) {
+        u64 op = ir_f(f, i, 0);
+        u64 d = ir_f(f, i, 1);
+        u64 a = ir_f(f, i, 2);
+        u64 b = ir_f(f, i, 3);
+        u64 o2 = ir_f(f, i, 5);
+        if (op == 2 || op == 7 || op == 11) { if (a < nv) { if (lastu[a] < i) { lastu[a] = i; } } }
+        if (op == 3 || op == 4) {
+            if (a < nv) { if (lastu[a] < i) { lastu[a] = i; } }
+            if (b < nv) { if (lastu[b] < i) { lastu[b] = i; } }
+        }
+        if (op == 5) {
+            if (a < nv) { if (lastu[a] < i) { lastu[a] = i; } }
+            if (b < nv) { if (lastu[b] < i) { lastu[b] = i; } }
+            if (o2 < nv) { if (lastu[o2] < i) { lastu[o2] = i; } }
+        }
+        if (op == 0 || op == 1 || op == 3 || op == 4 || op == 11 || op == 10) {
+            if (d < nv) { if (defi[d] > i) { defi[d] = i; } }
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while (i < nv) { if (defi[i] == BIG) { defi[i] = 0; } if (lastu[i] < defi[i]) { lastu[i] = defi[i]; } i = i + 1; }
+
+    
+    u64* order = malloc(nv * 8);
+    i = 0;
+    while (i < nv) { order[i] = i; i = i + 1; }
+    i = 1;
+    while (i < nv) {
+        u64 key = order[i];
+        u64 j = i;
+        while (j > 0) {
+            if (defi[order[j - 1]] > defi[key]) { order[j] = order[j - 1]; j = j - 1; }
+            else { break; }
+        }
+        order[j] = key;
+        i = i + 1;
+    }
+
+    
+    u64* locc = malloc(nv * 8);
+    i = 0;
+    while (i < nv) { locc[i] = 100; i = i + 1; }   
+    u64* act_v = malloc(nv * 8);
+    u64* act_r = malloc(nv * 8);
+    u64* act_e = malloc(nv * 8);
+    u64 nact = 0;
+    u64 freemask = 2047;   
+    u64 cs_used = 0;
+    i = 0;
+    while (i < nv) {
+        u64 v = order[i];
+        u64 vdef = defi[v];
+        u64 vend = lastu[v];
+        
+        u64 j = 0;
+        while (j < nact) {
+            if (act_e[j] < vdef) {
+                freemask = freemask | (1 << act_r[j]);
+                act_v[j] = act_v[nact - 1];
+                act_r[j] = act_r[nact - 1];
+                act_e[j] = act_e[nact - 1];
+                nact = nact - 1;
+            } else { j = j + 1; }
+        }
+        
+
+        u64 done = 0;
+        u64 dop = ir_f(f, vdef, 0);
+        if (dop == 3 || dop == 4 || dop == 11) {
+            u64 a = ir_f(f, vdef, 2);
+            if (a < nv) {
+                if (lastu[a] == vdef) {
+                    if (locc[a] < 11) {
+                        u64 ar = locc[a];
+                        u64 k = 0;
+                        while (k < nact) {
+                            if (act_v[k] == a) {
+                                act_v[k] = act_v[nact - 1];
+                                act_r[k] = act_r[nact - 1];
+                                act_e[k] = act_e[nact - 1];
+                                nact = nact - 1;
+                            } else { k = k + 1; }
+                        }
+                        locc[v] = ar;
+                        act_v[nact] = v; act_r[nact] = ar; act_e[nact] = vend; nact = nact + 1;
+                        if (ar >= 4) { if (ar <= 8) { cs_used = cs_used | (1 << ar); } }
+                        done = 1;
+                    }
+                }
+            }
+        }
+        if (done == 0) {
+            if (freemask != 0) {
+                u64 r = 0;
+                while (r < 11) { if ((freemask & (1 << r)) != 0) { break; } r = r + 1; }
+                freemask = freemask & ~(1 << r);
+                locc[v] = r;
+                act_v[nact] = v; act_r[nact] = r; act_e[nact] = vend; nact = nact + 1;
+                if (r >= 4) { if (r <= 8) { cs_used = cs_used | (1 << r); } }
+            } else {
+                
+
+                u64 mi = 0;
+                u64 k = 0;
+                while (k < nact) { if (act_e[k] > act_e[mi]) { mi = k; } k = k + 1; }
+                if (nact > 0) {
+                    if (act_e[mi] > vend) {
+                        u64 sv = act_v[mi];
+                        u64 r2 = act_r[mi];
+                        locc[sv] = 100;
+                        locc[v] = r2;
+                        act_v[mi] = v; act_e[mi] = vend;
+                        if (r2 >= 4) { if (r2 <= 8) { cs_used = cs_used | (1 << r2); } }
+                    } else { locc[v] = 100; }
+                } else { locc[v] = 100; }
+            }
+        }
+        i = i + 1;
+    }
+
+    
+    u64 frame = cur + 40;
+    u64 frem = frame % 16;
+    if (frem != 0) { frame = frame + (16 - frem); }
+
+    out_str(o, ".global "); out_str(o, fd->name); out_str(o, "\n");
+    out_str(o, fd->name); out_str(o, ":\n");
+    emit_x86_frame_setup(o, frame);
+    
+    i = 4;
+    while (i < 9) {
+        if ((cs_used & (1 << i)) != 0) {
+            out_str(o, "    mov [rbp - ");
+            out_u64(o, cur + 8 * (i - 3));
+            out_str(o, "], ");
+            out_str(o, ir_regname(i));
+            out_str(o, "\n");
+        }
+        i = i + 1;
+    }
+    
+    i = 0;
+    while (i < np) {
+        out_str(o, "    mov [rbp - ");
+        out_u64(o, soff[i]);
+        out_str(o, "], ");
+        out_str(o, X_ARGREG(i));
+        out_str(o, "\n");
+        i = i + 1;
+    }
+    i = 0;
+    while (i < f->n) {
+        u64 op = ir_f(f, i, 0);
+        u64 d = ir_f(f, i, 1);
+        u64 a = ir_f(f, i, 2);
+        u64 b = ir_f(f, i, 3);
+        u64 o2 = ir_f(f, i, 5);
+        i64 im = f->imms[i];
+        byte* nm = f->names[i];
+        u64 rd = 100;
+        u64 ra = 100;
+        u64 rb2 = 100;
+        if (d < nv) { rd = locc[d]; }
+        if (a < nv) { ra = locc[a]; }
+        if (b < nv) { rb2 = locc[b]; }
+        u64 doff = 0;
+        u64 aoff = 0;
+        u64 boff = 0;
+        if (d < nv) { doff = soff[np + nl + d]; }
+        if (a < nv) { aoff = soff[np + nl + a]; }
+        if (b < nv) { boff = soff[np + nl + b]; }
+        u8 tu = 0;
+        if (d < nv) { tu = ir_tu32(st[np + nl + d]); }
+
+        if (op == 0) {
+            if (rd < 11) {
+                out_str(o, "    mov "); ir_pop(o, rd, 0); out_str(o, ", "); out_i64(o, im); out_str(o, "\n");
+                if (tu != 0) { out_str(o, "    mov "); out_str(o, ir_regname32(rd)); out_str(o, ", "); out_str(o, ir_regname32(rd)); out_str(o, "\n"); }
+            } else {
+                out_str(o, "    mov rax, "); out_i64(o, im); out_str(o, "\n");
+                if (tu != 0) { out_str(o, "    mov eax, eax\n"); }
+                out_str(o, "    mov [rbp - "); out_u64(o, doff); out_str(o, "], rax\n");
+            }
+        } else if (op == 1) {
+            u64 s = ir_slot_named(fd, ln, nl, nm);
+            u8 sarr = ir_ty_array(st[s]);
+            if (sarr != 0) {
+                if (rd < 11) { out_str(o, "    lea "); ir_pop(o, rd, 0); out_str(o, ", [rbp - "); out_u64(o, soff[s]); out_str(o, "]\n"); }
+                else { out_str(o, "    lea rax, [rbp - "); out_u64(o, soff[s]); out_str(o, "]\n    mov [rbp - "); out_u64(o, doff); out_str(o, "], rax\n"); }
+            } else {
+                
+                u8 su = ir_tu32(st[s]);
+                if (rd < 11) {
+                    out_str(o, "    mov ");
+                    if (su != 0) { out_str(o, ir_regname32(rd)); } else { ir_pop(o, rd, 0); }
+                    out_str(o, ", [rbp - "); out_u64(o, soff[s]); out_str(o, "]\n");
+                } else {
+                    out_str(o, "    mov ");
+                    if (su != 0) { out_str(o, "eax"); } else { out_str(o, "rax"); }
+                    out_str(o, ", [rbp - "); out_u64(o, soff[s]); out_str(o, "]\n    mov [rbp - "); out_u64(o, doff); out_str(o, "], rax\n");
+                }
+            }
+        } else if (op == 2) {
+            u64 s = ir_slot_named(fd, ln, nl, nm);
+            u8 su = ir_tu32(st[s]);
+            out_str(o, "    mov rax, ");
+            if (ra < 11) { ir_pop(o, ra, 0); } else { out_str(o, "[rbp - "); out_u64(o, aoff); out_str(o, "]"); }
+            out_str(o, "\n    mov [rbp - "); out_u64(o, soff[s]); out_str(o, "], ");
+            if (su != 0) { out_str(o, "eax"); } else { out_str(o, "rax"); }
+            out_str(o, "\n");
+        } else if (op == 3) {
+            
+
+            if (o2 == 8 || o2 == 9) {
+                u8 us = 0;
+                if (o2 == 9) { us = x_ty_is_unsigned(st[np + nl + a]); }
+                out_str(o, "    mov rax, ");
+                ir_pop(o, ra, aoff);
+                out_str(o, "\n    mov rcx, ");
+                ir_pop(o, rb2, boff);
+                if (o2 == 8) { out_str(o, "\n    shl rax, cl\n"); }
+                else { if (us != 0) { out_str(o, "\n    shr rax, cl\n"); } else { out_str(o, "\n    sar rax, cl\n"); } }
+                if (tu != 0) { out_str(o, "    mov eax, eax\n"); }
+                if (rd < 11) { out_str(o, "    mov "); ir_pop(o, rd, 0); out_str(o, ", rax\n"); }
+                else { out_str(o, "    mov [rbp - "); out_u64(o, doff); out_str(o, "], rax\n"); }
+            } else if (o2 == 4 || o2 == 5) {
+                out_str(o, "    mov rax, "); ir_pop(o, ra, aoff);
+                out_str(o, "\n    mov rcx, "); ir_pop(o, rb2, boff);
+                out_str(o, "\n    cqo\n    idiv rcx\n");
+                if (o2 == 4) { out_str(o, "    mov rax, rax\n"); } else { out_str(o, "    mov rax, rdx\n"); }
+                if (tu != 0) { out_str(o, "    mov eax, eax\n"); }
+                if (rd < 11) { out_str(o, "    mov "); ir_pop(o, rd, 0); out_str(o, ", rax\n"); }
+                else { out_str(o, "    mov [rbp - "); out_u64(o, doff); out_str(o, "], rax\n"); }
+            } else if (o2 >= 13) {
+                out_str(o, "    mov rax, "); ir_pop(o, ra, aoff);
+                out_str(o, "\n    cmp rax, "); ir_pop(o, rb2, boff);
+                if (o2 == 13) { out_str(o, "\n    sete al\n"); }
+                else if (o2 == 14) { out_str(o, "\n    setne al\n"); }
+                else if (o2 == 15) { out_str(o, "\n    setl al\n"); }
+                else if (o2 == 16) { out_str(o, "\n    setle al\n"); }
+                else if (o2 == 17) { out_str(o, "\n    setg al\n"); }
+                else { out_str(o, "\n    setge al\n"); }
+                out_str(o, "    movzx rax, al\n");
+                if (rd < 11) { out_str(o, "    mov "); ir_pop(o, rd, 0); out_str(o, ", rax\n"); }
+                else { out_str(o, "    mov [rbp - "); out_u64(o, doff); out_str(o, "], rax\n"); }
+            } else {
+                
+                byte* ins = "add";
+                if (o2 == 2) { ins = "sub"; }
+                else if (o2 == 3) { ins = "imul"; }
+                else if (o2 == 10) { ins = "and"; }
+                else if (o2 == 11) { ins = "xor"; }
+                else if (o2 == 12) { ins = "or"; }
+                if (rd < 11) {
+                    if (rd != ra) {
+                        out_str(o, "    mov "); ir_pop(o, rd, 0); out_str(o, ", "); ir_pop(o, ra, aoff); out_str(o, "\n");
+                    }
+                    out_str(o, "    "); out_str(o, ins); out_str(o, " "); ir_pop(o, rd, 0); out_str(o, ", "); ir_pop(o, rb2, boff); out_str(o, "\n");
+                    if (tu != 0) { out_str(o, "    mov "); out_str(o, ir_regname32(rd)); out_str(o, ", "); out_str(o, ir_regname32(rd)); out_str(o, "\n"); }
+                } else {
+                    out_str(o, "    mov rax, "); ir_pop(o, ra, aoff);
+                    out_str(o, "\n    "); out_str(o, ins); out_str(o, " rax, "); ir_pop(o, rb2, boff);
+                    if (tu != 0) { out_str(o, "\n    mov eax, eax"); }
+                    out_str(o, "\n    mov [rbp - "); out_u64(o, doff); out_str(o, "], rax\n");
+                }
+            }
+        } else if (op == 4) {
+            
+            out_str(o, "    mov rax, ");
+            ir_pop(o, ra, aoff);
+            out_str(o, "\n    mov rcx, ");
+            ir_pop(o, rb2, boff);
+            
+
+            if (im != 1) { if (im != 2) { if (im != 4) { if (im != 8) {
+                out_str(o, "\n    imul rcx, "); out_i64(o, im);
+            } } } }
+            out_str(o, "\n    mov ");
+            if (tu != 0) { out_str(o, "eax"); } else { out_str(o, "rax"); }
+            out_str(o, ", [rax + rcx");
+            if (im != 1) {
+                if (im == 2 || im == 4 || im == 8) { out_str(o, "*"); out_i64(o, im); }
+            }
+            out_str(o, "]\n");
+            if (rd < 11) {
+                out_str(o, "    mov ");
+                if (tu != 0) { out_str(o, ir_regname32(rd)); } else { ir_pop(o, rd, 0); }
+                out_str(o, ", ");
+                if (tu != 0) { out_str(o, "eax"); } else { out_str(o, "rax"); }
+                out_str(o, "\n");
+            } else {
+                out_str(o, "    mov [rbp - "); out_u64(o, doff); out_str(o, "], rax\n");
+            }
+        } else if (op == 5) {
+            
+            u64 ro2 = 100;
+            u64 o2off = 0;
+            if (o2 < nv) { ro2 = locc[o2]; }
+            if (o2 < nv) { o2off = soff[np + nl + o2]; }
+            u8 vu = 0;
+            if (o2 < nv) { vu = ir_tu32(st[np + nl + o2]); }
+            out_str(o, "    mov rax, ");
+            ir_pop(o, ra, aoff);
+            out_str(o, "\n    mov rcx, ");
+            ir_pop(o, rb2, boff);
+            if (im != 1) { if (im != 2) { if (im != 4) { if (im != 8) {
+                out_str(o, "\n    imul rcx, "); out_i64(o, im);
+            } } } }
+            out_str(o, "\n    mov rdx, ");
+            ir_pop(o, ro2, o2off);
+            out_str(o, "\n    mov [rax + rcx");
+            if (im != 1) {
+                if (im == 2 || im == 4 || im == 8) { out_str(o, "*"); out_i64(o, im); }
+            }
+            out_str(o, "], ");
+            if (vu != 0) { out_str(o, "edx"); } else { out_str(o, "rdx"); }
+            out_str(o, "\n");
+        } else if (op == 6) {
+            ir_lbl(o, fd, o2); out_str(o, ":\n");
+        } else if (op == 7) {
+            out_str(o, "    mov rax, ");
+            ir_pop(o, ra, aoff);
+            out_str(o, "\n    test rax, rax\n    jz ");
+            ir_lbl(o, fd, o2);
+            out_str(o, "\n");
+        } else if (op == 8) {
+            out_str(o, "    jmp "); ir_lbl(o, fd, o2); out_str(o, "\n");
+        } else if (op == 9) {
+            if (a < nv) {
+                out_str(o, "    mov rax, ");
+                ir_pop(o, ra, aoff);
+                out_str(o, "\n");
+            }
+            ir_ra_epi(o, cs_used, cur);
+        } else if (op == 11) {
+            if (rd < 11) {
+                if (rd != ra) {
+                    out_str(o, "    mov "); ir_pop(o, rd, 0); out_str(o, ", "); ir_pop(o, ra, aoff); out_str(o, "\n");
+                }
+                out_str(o, "    not "); ir_pop(o, rd, 0); out_str(o, "\n");
+                if (tu != 0) { out_str(o, "    mov "); out_str(o, ir_regname32(rd)); out_str(o, ", "); out_str(o, ir_regname32(rd)); out_str(o, "\n"); }
+            } else {
+                out_str(o, "    mov rax, "); ir_pop(o, ra, aoff);
+                out_str(o, "\n    not rax\n");
+                if (tu != 0) { out_str(o, "    mov eax, eax\n"); }
+                out_str(o, "    mov [rbp - "); out_u64(o, doff); out_str(o, "], rax\n");
+            }
+        }
+        i = i + 1;
+    }
+    
+    ir_ra_epi(o, cs_used, cur);
+    free(act_e); free(act_r); free(act_v);
+    free(locc); free(order); free(lastu); free(defi);
+    free(soff); free(st); free(ln); free(lt);
+}
+
+
+
 
 
 
@@ -16645,7 +17138,12 @@ void emit_x86_program(Out* o, Program* prog, u8 ra) {
         u8 done = 0;
         if (ra != 0) {
             IRFunc* f = ir_lower_func(fd, prog);
-            if (ir_ra_applicable(f, fd) != 0) { emit_x86_ir_func(o, f, fd); done = 1; }
+            if (ir_ra_applicable(f, fd) != 0) {
+                
+
+                if (ir_is_call_free(f) != 0) { emit_x86_ir_func_ra(o, f, fd); done = 1; }
+                else { emit_x86_ir_func(o, f, fd); done = 1; }
+            }
         }
         if (done == 0) { emit_x86_func(o, fd, prog); }
         i = i + 1;
