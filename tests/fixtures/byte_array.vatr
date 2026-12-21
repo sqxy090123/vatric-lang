@@ -1,0 +1,9 @@
+/* Batch 95 (#5): [byte;N] small-element arrays on the C backend (x86 already
+ * supported them). Elements lower to uint8_t and C computes the stride. The VM
+ * backend still rejects narrow-element arrays (see TECH_DEBT #14). */
+i64 main() {
+    [byte;16] buf;
+    i64 i = 0;
+    while (i < 16) { buf[i] = i + 60; i = i + 1; }
+    return buf[0] + buf[15];   /* 60 + 75 = 135 */
+}

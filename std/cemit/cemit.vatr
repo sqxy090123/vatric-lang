@@ -1105,10 +1105,10 @@ u8 cemit_narrow_array_elem(byte* ty) {
  * the existing type string, avoiding a local buffer (the VM backend does not
  * yet support local array slots, so cemit must not allocate any). */
 void emit_array_vardecl(CEmitCtx* cx, Out* o, byte* name, byte* ty, ast::Expr* init) {
-    if (cemit_narrow_array_elem(ty) != 0) {
-        o->has_narrow_err = 1;
-        return;
-    }
+    /* Batch 95: small-element arrays (byte/u8/i32/u32) are now supported on the
+     * C backend -- the element lowers to its real C type (uint8_t/int32_t/...)
+     * and C computes the element stride for `base[idx]` itself. (x86 already
+     * supports these since Batch 85; only the VM backend still rejects them.) */
     u64 i = 1; /* skip the leading '[' */
     u64 elem_start = i;
     while (ty[i] != 0 && ty[i] != ';') { i = i + 1; }

@@ -2450,11 +2450,13 @@ void emit_x86_expr(ce::Out* o, XLocals* t, ast::Expr* e, u64 nparams) {
             /* Batch 79: call through a callee expression (e.g. member
              * `o.apply(5)`). Register path (<=6 args): evaluate the args, pop
              * them into the ABI registers, then evaluate the callee (only rax
-             * for a Var/Member callee) and `call rax`. */
-            if (nargs > 6) {
-                ce::out_str(o, "    /* CallExpr: >6 args unsupported on x86 */\n    xor eax, eax\n");
-            } else {
-                ce::out_str(o, "    mov [rbp - "); ce::out_u64(o, t->save_rcx); ce::out_str(o, "], rcx\n");
+             * for a Var/Member callee) and `call rax`.
+             * Batch 95 (#6): >6 args use the SysV stack path, mirroring
+             * emit_x86_call: evaluate all args into a scratch block, load the
+             * first 6 into the ABI registers, push the rest in reverse, then
+             * evaluate the callee into rax and `call rax`. */
+            ce::out_str(o, "    mov [rbp - "); ce::out_u64(o, t->save_rcx); ce::out_str(o, "], rcx\n");
+            if (nargs <= 6) {
                 u64 ci = 0;
                 while (ci < nargs) {
                     emit_x86_expr(o, t, args[ci], nparams);
@@ -2473,8 +2475,40 @@ void emit_x86_expr(ce::Out* o, XLocals* t, ast::Expr* e, u64 nparams) {
                 if ((t->pending_stack % 16) != 0) { cpad = 8; ce::out_str(o, "    sub rsp, 8\n"); t->pending_stack = t->pending_stack + 8; }
                 ce::out_str(o, "    call rax\n");
                 if (cpad != 0) { ce::out_str(o, "    add rsp, 8\n"); t->pending_stack = t->pending_stack - 8; }
-                ce::out_str(o, "    mov rcx, [rbp - "); ce::out_u64(o, t->save_rcx); ce::out_str(o, "]\n");
+            } else {
+                u64 ci = 0;
+                while (ci < nargs) {
+                    emit_x86_expr(o, t, args[ci], nparams);
+                    ce::out_str(o, "    push rax\n");
+                    t->pending_stack = t->pending_stack + 8;
+                    ci = ci + 1;
+                }
+                ce::out_str(o, "    mov r10, rsp\n");
+                ci = 0;
+                while (ci < 6) {
+                    ce::out_str(o, "    mov "); ce::out_str(o, X_ARGREG(ci));
+                    ce::out_str(o, ", [r10 + "); ce::out_u64(o, 8 * (nargs - 1 - ci)); ce::out_str(o, "]\n");
+                    ci = ci + 1;
+                }
+                u64 stack_words = nargs - 6;
+                u64 cpad = 0;
+                if ((t->pending_stack + 8 * stack_words) % 16 != 0) {
+                    cpad = 8; ce::out_str(o, "    sub rsp, 8\n"); t->pending_stack = t->pending_stack + 8;
+                }
+                ci = nargs;
+                while (ci > 6) {
+                    ci = ci - 1;
+                    ce::out_str(o, "    mov rax, [r10 + "); ce::out_u64(o, 8 * (nargs - 1 - ci)); ce::out_str(o, "]\n");
+                    ce::out_str(o, "    push rax\n");
+                    t->pending_stack = t->pending_stack + 8;
+                }
+                emit_x86_expr(o, t, callee, nparams);
+                ce::out_str(o, "    call rax\n");
+                u64 pushed_words = 2 * nargs - 6;
+                ce::out_str(o, "    add rsp, "); ce::out_u64(o, 8 * pushed_words + cpad); ce::out_str(o, "\n");
+                t->pending_stack = t->pending_stack - 8 * pushed_words - cpad;
             }
+            ce::out_str(o, "    mov rcx, [rbp - "); ce::out_u64(o, t->save_rcx); ce::out_str(o, "]\n");
         }
         ast::Expr::Binary(lhs, op, rhs) => {
             /* && and || need SHORT-CIRCUIT evaluation (the rhs must not run

@@ -11164,10 +11164,10 @@ u8 cemit_narrow_array_elem(byte* ty) {
 
 
 void emit_array_vardecl(CEmitCtx* cx, Out* o, byte* name, byte* ty, Expr* init) {
-    if (cemit_narrow_array_elem(ty) != 0) {
-        o->has_narrow_err = 1;
-        return;
-    }
+    
+
+
+
     u64 i = 1; 
     u64 elem_start = i;
     while (ty[i] != 0 && ty[i] != ';') { i = i + 1; }
@@ -14569,10 +14569,12 @@ void emit_x86_expr(Out* o, XLocals* t, Expr* e, u64 nparams) {
 
 
 
-            if (nargs > 6) {
-                out_str(o, "    \n    xor eax, eax\n");
-            } else {
-                out_str(o, "    mov [rbp - "); out_u64(o, t->save_rcx); out_str(o, "], rcx\n");
+
+
+
+
+            out_str(o, "    mov [rbp - "); out_u64(o, t->save_rcx); out_str(o, "], rcx\n");
+            if (nargs <= 6) {
                 u64 ci = 0;
                 while (ci < nargs) {
                     emit_x86_expr(o, t, args[ci], nparams);
@@ -14591,8 +14593,40 @@ void emit_x86_expr(Out* o, XLocals* t, Expr* e, u64 nparams) {
                 if ((t->pending_stack % 16) != 0) { cpad = 8; out_str(o, "    sub rsp, 8\n"); t->pending_stack = t->pending_stack + 8; }
                 out_str(o, "    call rax\n");
                 if (cpad != 0) { out_str(o, "    add rsp, 8\n"); t->pending_stack = t->pending_stack - 8; }
-                out_str(o, "    mov rcx, [rbp - "); out_u64(o, t->save_rcx); out_str(o, "]\n");
+            } else {
+                u64 ci = 0;
+                while (ci < nargs) {
+                    emit_x86_expr(o, t, args[ci], nparams);
+                    out_str(o, "    push rax\n");
+                    t->pending_stack = t->pending_stack + 8;
+                    ci = ci + 1;
+                }
+                out_str(o, "    mov r10, rsp\n");
+                ci = 0;
+                while (ci < 6) {
+                    out_str(o, "    mov "); out_str(o, X_ARGREG(ci));
+                    out_str(o, ", [r10 + "); out_u64(o, 8 * (nargs - 1 - ci)); out_str(o, "]\n");
+                    ci = ci + 1;
+                }
+                u64 stack_words = nargs - 6;
+                u64 cpad = 0;
+                if ((t->pending_stack + 8 * stack_words) % 16 != 0) {
+                    cpad = 8; out_str(o, "    sub rsp, 8\n"); t->pending_stack = t->pending_stack + 8;
+                }
+                ci = nargs;
+                while (ci > 6) {
+                    ci = ci - 1;
+                    out_str(o, "    mov rax, [r10 + "); out_u64(o, 8 * (nargs - 1 - ci)); out_str(o, "]\n");
+                    out_str(o, "    push rax\n");
+                    t->pending_stack = t->pending_stack + 8;
+                }
+                emit_x86_expr(o, t, callee, nparams);
+                out_str(o, "    call rax\n");
+                u64 pushed_words = 2 * nargs - 6;
+                out_str(o, "    add rsp, "); out_u64(o, 8 * pushed_words + cpad); out_str(o, "\n");
+                t->pending_stack = t->pending_stack - 8 * pushed_words - cpad;
             }
+            out_str(o, "    mov rcx, [rbp - "); out_u64(o, t->save_rcx); out_str(o, "]\n");
         }
         Expr::Binary(lhs, op, rhs) => {
             

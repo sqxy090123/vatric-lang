@@ -134,6 +134,16 @@ add_test(NAME vm_slots
     COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_vm_slots.sh
     $<TARGET_FILE:vatricc> $<TARGET_FILE:vatrvm>)
 
+# Batch 95 (#5): [byte;N] small-element arrays on the C backend match x86.
+add_test(NAME byte_array
+    COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_byte_array.sh
+    $<TARGET_FILE:vatricc>)
+
+# Batch 95 (#6): x86 member/indirect call with >6 args matches C.
+add_test(NAME member_call8
+    COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_member_call8.sh
+    $<TARGET_FILE:vatricc>)
+
 # parallel_for (stdlib/parallel.vatr, pthreads): parallel checksum == serial.
 add_test(NAME parallel_for
     COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_parallel.sh

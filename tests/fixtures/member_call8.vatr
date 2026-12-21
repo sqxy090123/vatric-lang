@@ -1,0 +1,11 @@
+/* Batch 95 (#6): x86 indirect/member call with >6 args (SysV stack args).
+ * Weighted sum so every argument position is checked (1*1..8*8 = 204). */
+struct Ops { fn(i64,i64,i64,i64,i64,i64,i64,i64)->i64 apply; }
+i64 w(i64 a, i64 b, i64 c, i64 d, i64 e, i64 f, i64 g, i64 h) {
+    return a*1 + b*2 + c*3 + d*4 + e*5 + f*6 + g*7 + h*8;
+}
+i64 main() {
+    Ops o;
+    o.apply = w;
+    return o.apply(1, 2, 3, 4, 5, 6, 7, 8);
+}
