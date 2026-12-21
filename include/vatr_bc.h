@@ -110,6 +110,10 @@ typedef enum {
                                               net for fixed-size local arrays;
                                               emitted by the Vatric codegen,
                                               never by the C emitter. */
+    VBC_OP_CALL_INDIRECT = 0x41, /* -          args,func_idx -> ret. Pops a
+                                              function-table index (a fn value)
+                                              off the stack top and calls it,
+                                              like CALL but the index is dynamic. */
 } VbcOp;
 
 /* Registered C natives exposed to Vatric FFI. The VM only supports these

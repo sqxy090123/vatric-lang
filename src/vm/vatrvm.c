@@ -281,6 +281,7 @@ static const char *op_name(uint8_t op) {
     case VBC_OP_JZ: return "JZ";
     case VBC_OP_JNZ: return "JNZ";
     case VBC_OP_CALL: return "CALL";
+    case VBC_OP_CALL_INDIRECT: return "CALL_INDIRECT";
     case VBC_OP_RET: return "RET";
     case VBC_OP_RETV: return "RETV";
     case VBC_OP_ADDR: return "ADDR";
@@ -444,7 +445,8 @@ static const VatrNativeFn kNatives[] = {
 };
 #define VATR_NATIVE_COUNT (sizeof(kNatives) / sizeof(kNatives[0]))
 
-int vatr_vm_run(const VatrVm *vm, int trace, int64_t *ret, VatrError *err) {
+int vatr_vm_run(const VatrVm *vm, int trace, int pargc, char **pargv,
+                int64_t *ret, VatrError *err) {
     uint64_t *stack = (uint64_t *)malloc(VM_STACK_CAP * sizeof(uint64_t));
     if (!stack) return load_err(err, "VM: out of memory");
     /* Global-variable segment: fixed capacity (GLOAD/GSTORE use a u8 index, so
@@ -458,6 +460,20 @@ int vatr_vm_run(const VatrVm *vm, int trace, int64_t *ret, VatrError *err) {
 
     const VatrBcFunc *entryf = &vm->funcs[vm->entry];
     for (uint32_t i = 0; i < entryf->n_locals; i++) stack[sp++] = 0;
+    /* Batch 96: pass argc/argv to `main(i64 argc, byte** argv)`. argv is an
+     * array of host pointers to the host C strings (which outlive the run) --
+     * the same address space the VM already uses for malloc'd data. argv[0] is
+     * the module path, matching C/native. */
+    int vargc = (pargc < 0) ? 0 : pargc;
+    uint64_t *argv_arr = NULL;
+    if (entryf->n_params >= 1) { stack[0] = (uint64_t)vargc; }
+    if (entryf->n_params >= 2) {
+        argv_arr = (uint64_t *)malloc(sizeof(uint64_t) * ((size_t)vargc + 1));
+        if (!argv_arr) { free(stack); return 1; }
+        for (int i = 0; i < vargc; i++) argv_arr[i] = (uint64_t)(uintptr_t)pargv[i];
+        argv_arr[vargc] = 0;
+        stack[1] = (uint64_t)(uintptr_t)argv_arr;
+    }
     frames[fc].base = 0;
     frames[fc].func = vm->entry;
     frames[fc].ret_pc = 0;
@@ -478,6 +494,14 @@ int vatr_vm_run(const VatrVm *vm, int trace, int64_t *ret, VatrError *err) {
     ctx.err = err;
     reg_add(&ctx, (uintptr_t)vm->str_blob, vm->str_len, 0);
     reg_add(&ctx, (uintptr_t)stack, VM_STACK_CAP * sizeof(uint64_t), 0);
+    /* Batch 96: register the argv array + its strings so `argv[i][j]` derefs
+     * pass the bounds check. Not heap_owned (the VM must not free() them). */
+    if (argv_arr != NULL) {
+        reg_add(&ctx, (uintptr_t)argv_arr, sizeof(uint64_t) * ((size_t)vargc + 1), 0);
+        for (int i = 0; i < vargc; i++) {
+            reg_add(&ctx, (uintptr_t)pargv[i], strlen(pargv[i]) + 1, 0);
+        }
+    }
 
     /* helper macro: report a runtime error and unwind (never returns) */
 #define VM_FAIL(...) return vm_rt_err(err, stack, ctx.regs, __VA_ARGS__)
@@ -732,6 +756,30 @@ int vatr_vm_run(const VatrVm *vm, int trace, int64_t *ret, VatrError *err) {
             break;
         }
 
+        case VBC_OP_CALL_INDIRECT: {
+            /* A fn value (function-table index) is on the stack top, above the
+             * already-pushed arguments. Pop it, then frame it exactly like CALL;
+             * ret_pc is pc+1 because this opcode has no operand. */
+            uint64_t fidx; POP1(fidx);
+            uint32_t idx = (uint32_t)fidx;
+            if (idx >= vm->n_funcs) VM_FAIL("indirect call to unknown function %u", idx);
+            const VatrBcFunc *f = &vm->funcs[idx];
+            if (sp < f->n_params) VM_FAIL("indirect call %u: stack underflow", idx);
+            uint32_t base = (uint32_t)(sp - f->n_params);
+            if ((uint64_t)base + f->n_locals > VM_STACK_CAP)
+                VM_FAIL("indirect call %u: stack overflow", idx);
+            if (fc + 1 > VM_DEPTH_CAP) VM_FAIL("call depth exceeded (%u)", fc);
+            for (uint32_t i = f->n_params; i < f->n_locals; i++)
+                stack[base + i] = 0;
+            sp = base + f->n_locals;
+            frames[fc].base = base;
+            frames[fc].func = idx;
+            frames[fc].ret_pc = pc + 1;
+            fc++;
+            pc = f->code_offset;
+            break;
+        }
+
         case VBC_OP_RET: {
             uint64_t v; POP1(v);
             if (fc == 1) { if (ret) *ret = (int64_t)v; goto halt; }
@@ -925,7 +973,9 @@ halt:
 int main(int argc, char **argv) {
     const char *path = NULL;
     int trace = 0;
+    int path_i = -1;
     for (int i = 1; i < argc; i++) {
+        if (path_i >= 0) break;   /* once the module path is found, the rest are program args */
         if (strcmp(argv[i], "--trace") == 0 || strcmp(argv[i], "-t") == 0) {
             trace = 1;
         } else if (argv[i][0] == '-' && argv[i][1] != '\0') {
@@ -933,10 +983,11 @@ int main(int argc, char **argv) {
             return 3;
         } else {
             path = argv[i];
+            path_i = i;
         }
     }
     if (!path) {
-        fprintf(stderr, "usage: vatrvm [--trace|-t] module.vatbc\n");
+        fprintf(stderr, "usage: vatrvm [--trace|-t] module.vatbc [program args...]\n");
         return 3;
     }
 
@@ -947,12 +998,23 @@ int main(int argc, char **argv) {
         return 3;
     }
 
+    /* Batch 96: the program's argv = { module path, args after it }, matching
+     * how a native binary sees argv[0]=prog, argv[1..]=extras. */
+    int pargc = 1 + (argc - path_i - 1);
+    char **pargv = (char **)malloc(sizeof(char *) * ((size_t)pargc + 1));
+    if (!pargv) { vatr_vm_free(&vm); return 3; }
+    pargv[0] = argv[path_i];
+    for (int k = 1; k < pargc; k++) pargv[k] = argv[path_i + k];
+    pargv[pargc] = NULL;
+
     int64_t ret = 0;
-    if (vatr_vm_run(&vm, trace, &ret, &err)) {
+    if (vatr_vm_run(&vm, trace, pargc, pargv, &ret, &err)) {
         fprintf(stderr, "error: %s\n", err.message);
+        free(pargv);
         vatr_vm_free(&vm);
         return 2;
     }
+    free(pargv);
     vatr_vm_free(&vm);
     return (int)(ret & 0xFF);
 }

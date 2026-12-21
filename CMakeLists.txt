@@ -98,7 +98,7 @@ add_test(NAME shortcircuit
 # nested member chain). Runs on native+C; the VM backend rejects it.
 add_test(NAME fn_member
     COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_fn_member.sh
-    $<TARGET_FILE:vatricc>)
+    $<TARGET_FILE:vatricc> $<TARGET_FILE:vatrvm>)
 
 # Batch 90 B3: the stack-slot IR emitter (VATR_RA=1) must match the accumulator
 # emitter (VATR_RA unset) and C for the call-free SHA subset, and leave the
@@ -143,6 +143,11 @@ add_test(NAME byte_array
 add_test(NAME member_call8
     COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_member_call8.sh
     $<TARGET_FILE:vatricc>)
+
+# Batch 96: VM indirect calls (CALL_INDIRECT) + argc/argv match C/x86.
+add_test(NAME vm_fnptr
+    COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_vm_fnptr.sh
+    $<TARGET_FILE:vatricc> $<TARGET_FILE:vatrvm>)
 
 # parallel_for (stdlib/parallel.vatr, pthreads): parallel checksum == serial.
 add_test(NAME parallel_for
@@ -381,7 +386,7 @@ add_test(NAME dup_generic
 # Batch 78: function values + indirect calls (fn).
 add_test(NAME fn_indirect
     COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_fn_indirect.sh
-    $<TARGET_FILE:vatricc>)
+    $<TARGET_FILE:vatricc> $<TARGET_FILE:vatrvm>)
 
 # Batch 77: function-pointer TYPE declarations (parser T1).
 add_test(NAME fn_type

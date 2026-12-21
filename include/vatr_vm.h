@@ -53,7 +53,8 @@ int vatr_vm_load(const char *path, VatrVm *vm, VatrError *err);
  * main's return value in *ret (0 if main is void). On a runtime error returns
  * non-zero and fills err.
  */
-int vatr_vm_run(const VatrVm *vm, int trace, int64_t *ret, VatrError *err);
+int vatr_vm_run(const VatrVm *vm, int trace, int pargc, char **pargv,
+                int64_t *ret, VatrError *err);
 
 /* Release everything owned by a loaded module. */
 void vatr_vm_free(VatrVm *vm);

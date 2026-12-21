@@ -1,0 +1,11 @@
+/* Batch 96: VM indirect calls (CALL_INDIRECT). A fn value is the function-table
+ * index; both a fn-typed local and a struct fn field are called indirectly. */
+i64 dbl(i64 x) { return x * 2; }
+struct Ops { fn(i64)->i64 f; }
+i64 main() {
+    fn(i64)->i64 p = dbl;
+    i64 r1 = p(5);       /* 10 - indirect via fn local */
+    Ops o; o.f = dbl;
+    i64 r2 = o.f(6);     /* 12 - indirect via member */
+    return r1 + r2;      /* 22 */
+}

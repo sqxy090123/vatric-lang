@@ -1,0 +1,4 @@
+/* Batch 96: VM passes argc/argv to main (argv[0]=module path, extras after). */
+i64 main(i64 argc, byte** argv) {
+    return argc;
+}

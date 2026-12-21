@@ -22,6 +22,8 @@ cs=$(rc "$WORK/c" s 1 4000); cp2=$(rc "$WORK/c" p 2 4000)
 echo "sha256d n=4000: C serial=$cs p2=$cp2"
 [ "$cs" -eq "$cp2" ] || fail "C serial != p2 ($cs vs $cp2)"
 [ "$s" -eq "$cs" ] || fail "native != C checksum ($s vs $cs)"
+# Batch 96: fn values now compile on the VM (CALL_INDIRECT); the VM still does
+# not run pthreads, so the VM path is not executed here.
 set +e; VATR_IN="$F" VATR_OUT="$WORK/vm.vatbc" "$MOTHER" >/dev/null 2>&1; vrc=$?; set -e
-[ "$vrc" -ne 0 ] || fail "VM compile unexpectedly succeeded"
-echo "PASS: parallel SHA-256d (serial==parallel; native==C; VM rejects)"
+[ "$vrc" -eq 0 ] || fail "VM compile failed (fn values should now compile on the VM)"
+echo "PASS: parallel SHA-256d (serial==parallel; native==C; VM compiles fn ptr)"

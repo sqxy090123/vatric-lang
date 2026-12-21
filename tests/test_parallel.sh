@@ -20,8 +20,10 @@ rc=$(run_rc "$WORK/c")
 echo "parallel_for: native=$rn C=$rc (expect 0)"
 [ "$rn" -eq 0 ] || fail "native != 0 ($rn)"
 [ "$rc" -eq 0 ] || fail "C != 0 ($rc)"
+# Batch 96: fn values now compile on the VM (CALL_INDIRECT); the VM still does
+# not run pthreads, so the VM path is not executed here.
 set +e
 VATR_IN="$F" VATR_OUT="$WORK/vm.vatbc" "$MOTHER" >"$WORK/vm.out" 2>&1; vrc=$?
 set -e
-[ "$vrc" -ne 0 ] || fail "VM compile unexpectedly succeeded"
-echo "PASS: parallel_for checksum (native==C; VM rejects)"
+[ "$vrc" -eq 0 ] || fail "VM compile failed (fn values should now compile on the VM)"
+echo "PASS: parallel_for checksum (native==C; VM compiles fn ptr)"

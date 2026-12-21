@@ -6952,6 +6952,7 @@ u8 op_jmp()      { return 0x23; }
 u8 op_jz()       { return 0x24; }
 u8 op_jnz()      { return 0x25; }
 u8 op_call()     { return 0x26; }
+u8 op_call_indirect() { return 0x41; } 
 u8 op_ret()      { return 0x27; }
 u8 op_retv()     { return 0x28; }
 u8 op_addr()     { return 0x29; }   
@@ -8309,13 +8310,37 @@ void emit_expr(VecU8* c, Ctx* ctx, Expr* e) {
     match (*e) {
         Expr::CallExpr(callee, args, nargs) => {
             
-            if (ctx->has_error == 0) {
-                ctx->has_error = 1;
-                ctx->error_msg = "member/expression calls (CallExpr) are not supported on the VM backend; compile with --target=c or x86";
+
+
+
+            u64 i = 0;
+            while (i < nargs) {
+                byte* aty = expr_type(ctx, args[i]);
+                if (is_struct_type(ctx, aty) != 0) {
+                    emit_expr(c, ctx, args[i]);
+                    emit_u8(c, op_store());
+                    emit_slot(c, ctx->cp_s);
+                    u64 asz = size_of_type(ctx, aty);
+                    u64 ansl = asz / 8;
+                    if (ansl < 1) { ansl = 1; }
+                    u64 ak = 0;
+                    while (ak < ansl) {
+                        emit_u8(c, op_load());
+                        emit_slot(c, ctx->cp_s);
+                        emit_u8(c, op_push_u64());
+                        emit_u64(c, ak * 8);
+                        emit_u8(c, op_add());
+                        emit_u8(c, op_deref());
+                        emit_u8(c, ptr_size());
+                        ak = ak + 1;
+                    }
+                } else {
+                    emit_expr(c, ctx, args[i]);
+                }
+                i = i + 1;
             }
-            emit_u8(c, op_push_u64());
-            emit_u64(c, 0);
-            return;
+            emit_expr(c, ctx, callee);
+            emit_u8(c, op_call_indirect());
         }
         Expr::IntLit(v) => {
             emit_u8(c, op_push_i64());
@@ -8369,14 +8394,11 @@ void emit_expr(VecU8* c, Ctx* ctx, Expr* e) {
                 if (gi == 255) {
                     
 
+
                     u64 ffi = func_lookup(ctx, name);
                     if (ffi != 0xFFFFFFFFFFFFFFFF && ffi < ctx->nfuncs) {
-                        if (ctx->has_error == 0) {
-                            ctx->has_error = 1;
-                            ctx->error_msg = "function values (fn) are not supported on the VM backend; compile with --target=c or x86";
-                        }
                         emit_u8(c, op_push_u64());
-                        emit_u64(c, 0);
+                        emit_u64(c, ffi);
                         return;
                     }
                 }
@@ -8540,16 +8562,40 @@ void emit_expr(VecU8* c, Ctx* ctx, Expr* e) {
             }
             
 
+
             u64 cslot = ctx_lookup(ctx, name);
             if (cslot != 0xFFFFFFFF) {
                 byte* cty = ctx_type_of(ctx, cslot);
                 if (cty[0] == 'f' && cty[1] == 'n' && cty[2] == '(') {
-                    if (ctx->has_error == 0) {
-                        ctx->has_error = 1;
-                        ctx->error_msg = "indirect calls through fn values are not supported on the VM backend; compile with --target=c or x86";
+                    u64 ai = 0;
+                    while (ai < nargs) {
+                        byte* aty = expr_type(ctx, args[ai]);
+                        if (is_struct_type(ctx, aty) != 0) {
+                            emit_expr(c, ctx, args[ai]);
+                            emit_u8(c, op_store());
+                            emit_slot(c, ctx->cp_s);
+                            u64 asz = size_of_type(ctx, aty);
+                            u64 ansl = asz / 8;
+                            if (ansl < 1) { ansl = 1; }
+                            u64 ak = 0;
+                            while (ak < ansl) {
+                                emit_u8(c, op_load());
+                                emit_slot(c, ctx->cp_s);
+                                emit_u8(c, op_push_u64());
+                                emit_u64(c, ak * 8);
+                                emit_u8(c, op_add());
+                                emit_u8(c, op_deref());
+                                emit_u8(c, ptr_size());
+                                ak = ak + 1;
+                            }
+                        } else {
+                            emit_expr(c, ctx, args[ai]);
+                        }
+                        ai = ai + 1;
                     }
-                    emit_u8(c, op_push_u64());
-                    emit_u64(c, 0);
+                    emit_u8(c, op_load());
+                    emit_slot(c, cslot);
+                    emit_u8(c, op_call_indirect());
                     return;
                 }
             }
