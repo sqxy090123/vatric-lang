@@ -107,6 +107,12 @@ add_test(NAME ir_ra
     COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_ir_ra.sh
     $<TARGET_FILE:vatricc>)
 
+# Batch 90 B4: IR emitter local arrays + direct calls (sha256_compress canonical
+# SHA-256("") vector + a non-inlined direct call). Opt-in: VATR_RA=1.
+add_test(NAME ir_ra_arrays
+    COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_ir_ra_arrays.sh
+    $<TARGET_FILE:vatricc>)
+
 # parallel_for (stdlib/parallel.vatr, pthreads): parallel checksum == serial.
 add_test(NAME parallel_for
     COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_parallel.sh

@@ -1,0 +1,3 @@
+i64 helper(i64 x) { i64 s = 0; i64 i = 0; while (i < x) { s = s + i; i = i + 1; } return s; }
+i64 caller(i64 n) { i64 a = helper(n); i64 b = helper(n + 1); return a + b; }
+u32 main() { i64 r = caller(5); return r; }

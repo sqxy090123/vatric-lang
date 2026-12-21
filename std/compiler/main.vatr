@@ -813,7 +813,7 @@ i32 main() {
     if (ir2_flag != 0) {
         u64 ir2_i = 0;
         while (ir2_i < prog->nfuncs) {
-            ir::IRFunc* ir2f = ir::ir_lower_func(prog->funcs[ir2_i]);
+            ir::IRFunc* ir2f = ir::ir_lower_func(prog->funcs[ir2_i], prog);
             if (ir2f != 0) {
                 __vatr_print("func "); __vatr_print(prog->funcs[ir2_i]->name); __vatr_print("\n");
                 ir::ir_dump(ir2f);

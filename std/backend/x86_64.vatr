@@ -4249,6 +4249,7 @@ void emit_x86_func(ce::Out* o, ast::FuncDecl* fd, ast::Program* prog) {
  * Arrays are rejected before we get here. */
 u8 ir_tu32(byte* ty) {
     if (ty == 0) { return 0; }
+    if (ty[0] == '[') { return 0; }  /* array base address is a 64-bit value */
     u64 n = 0;
     while (ty[n] != 0) { n = n + 1; }
     if (n > 0) { if (ty[n - 1] == '*') { return 0; } }
@@ -4287,7 +4288,6 @@ u8 ir_ra_applicable(ir::IRFunc* f, ast::FuncDecl* fd) {
     if (f == 0) { return 0; }
     u64 v = 0;
     while (v < f->nvreg) {
-        if (ir_ty_array(f->vty[v]) != 0) { return 0; }
         if (ir::ir_is_byte(f->vty[v]) != 0) { return 0; }
         v = v + 1;
     }
@@ -4296,12 +4296,15 @@ u8 ir_ra_applicable(ir::IRFunc* f, ast::FuncDecl* fd) {
     u64 nl = 0;
     u64 bi = 0;
     while (bi < fd->nbody) { ir_collect(fd->body[bi], ln, lt, &nl); bi = bi + 1; }
-    u64 l = 0;
-    while (l < nl) { if (ir_ty_array(lt[l]) != 0) { return 0; } l = l + 1; }
+    /* Every variable referenced must be a param or a local declared in this
+     * function (no globals). Arrays are only declared (never setvar'd), so the
+     * name set is seeded with params AND all VarDecl locals up front. */
     byte** vn = malloc(ir_slotcap());
     u64 nvn = 0;
     u64 i = 0;
     while (i < fd->nparams) { vn[nvn] = fd->params[i].name; nvn = nvn + 1; i = i + 1; }
+    i = 0;
+    while (i < nl) { vn[nvn] = ln[i]; nvn = nvn + 1; i = i + 1; }
     i = 0;
     while (i < f->n) {
         u64 op = ir::ir_f(f, i, 0);
@@ -4356,6 +4359,29 @@ u64 ir_slot_named(ast::FuncDecl* fd, byte** ln, u64 nl, byte* nm) {
 void ir_lbl(ce::Out* o, ast::FuncDecl* fd, u64 id) {
     ce::out_str(o, fd->name); ce::out_str(o, "_ir"); ce::out_u64(o, id);
 }
+/* Byte size a slot occupies: N*8 for an array "[elem; N]" (native 8-byte
+ * element slots, stride 8), else 8. */
+u64 ir_arr_sz(byte* ty) {
+    if (ir_ty_array(ty) != 0) { u64 c = x_array_count(ty); return c * 8; }
+    return 8;
+}
+/* SysV integer argument registers (64-bit and 32-bit forms) for direct calls. */
+byte* ir_areg(u64 k) {
+    if (k == 0) { return "rdi"; }
+    if (k == 1) { return "rsi"; }
+    if (k == 2) { return "rdx"; }
+    if (k == 3) { return "rcx"; }
+    if (k == 4) { return "r8"; }
+    return "r9";
+}
+byte* ir_areg32(u64 k) {
+    if (k == 0) { return "edi"; }
+    if (k == 1) { return "esi"; }
+    if (k == 2) { return "edx"; }
+    if (k == 3) { return "ecx"; }
+    if (k == 4) { return "r8d"; }
+    return "r9d";
+}
 void emit_x86_ir_func(ce::Out* o, ir::IRFunc* f, ast::FuncDecl* fd) {
     u64 np = fd->nparams;
     byte** ln = malloc(ir_slotcap());
@@ -4365,16 +4391,27 @@ void emit_x86_ir_func(ce::Out* o, ir::IRFunc* f, ast::FuncDecl* fd) {
     while (i < fd->nbody) { ir_collect(fd->body[i], ln, lt, &nl); i = i + 1; }
     u64 nv = f->nvreg;
     u64 nslot = np + nl + nv;
-    u64 frame = nslot * 8;
-    u64 frem = frame % 16;
-    if (frem != 0) { frame = frame + (16 - frem); }
     byte** st = malloc(nslot * 8);
+    u64* soff = malloc(nslot * 8);
     i = 0;
     while (i < np) { st[i] = fd->params[i].ty; i = i + 1; }
     i = 0;
     while (i < nl) { st[np + i] = lt[i]; i = i + 1; }
     i = 0;
     while (i < nv) { st[np + nl + i] = f->vty[i]; i = i + 1; }
+    /* Variable-size slot layout (cumulative): params and scalars are 8 bytes,
+     * arrays reserve N*8. soff[k] is the slot's rbp offset; for an array it is
+     * the base address ([rbp - off]), element i at [rbp - off + i*8]. */
+    u64 cur = 0;
+    i = 0;
+    while (i < np) { cur = cur + 8; soff[i] = cur; i = i + 1; }
+    i = 0;
+    while (i < nl) { u64 sz = ir_arr_sz(lt[i]); cur = cur + sz; soff[np + i] = cur; i = i + 1; }
+    i = 0;
+    while (i < nv) { cur = cur + 8; soff[np + nl + i] = cur; i = i + 1; }
+    u64 frame = cur;
+    u64 frem = frame % 16;
+    if (frem != 0) { frame = frame + (16 - frem); }
 
     ce::out_str(o, ".global "); ce::out_str(o, fd->name); ce::out_str(o, "\n");
     ce::out_str(o, fd->name); ce::out_str(o, ":\n");
@@ -4382,7 +4419,7 @@ void emit_x86_ir_func(ce::Out* o, ir::IRFunc* f, ast::FuncDecl* fd) {
     i = 0;
     while (i < np) {
         ce::out_str(o, "    mov [rbp - ");
-        ce::out_u64(o, 8 * (i + 1));
+        ce::out_u64(o, soff[i]);
         ce::out_str(o, "], ");
         ce::out_str(o, X_ARGREG(i));
         ce::out_str(o, "\n");
@@ -4399,57 +4436,82 @@ void emit_x86_ir_func(ce::Out* o, ir::IRFunc* f, ast::FuncDecl* fd) {
         byte* nm = f->names[i];
         if (op == 0) {
             ce::out_str(o, "    mov rax, "); ce::out_i64(o, im); ce::out_str(o, "\n");
-            ir_st(o, 8 * (np + nl + d + 1), st[np + nl + d]);
+            ir_st(o, soff[np + nl + d], st[np + nl + d]);
         } else if (op == 1) {
             u64 s = ir_slot_named(fd, ln, nl, nm);
-            ir_ld(o, 8 * (s + 1), st[s], "rax", "eax");
-            ir_st(o, 8 * (np + nl + d + 1), st[np + nl + d]);
+            if (ir_ty_array(st[s]) != 0) {
+                /* array variable: its value is its base address */
+                ce::out_str(o, "    lea rax, [rbp - ");
+                ce::out_u64(o, soff[s]);
+                ce::out_str(o, "]\n");
+            } else {
+                ir_ld(o, soff[s], st[s], "rax", "eax");
+            }
+            ir_st(o, soff[np + nl + d], st[np + nl + d]);
         } else if (op == 2) {
-            ir_ld(o, 8 * (np + nl + a + 1), st[np + nl + a], "rax", "eax");
+            ir_ld(o, soff[np + nl + a], st[np + nl + a], "rax", "eax");
             u64 s = ir_slot_named(fd, ln, nl, nm);
-            ir_st(o, 8 * (s + 1), st[s]);
+            ir_st(o, soff[s], st[s]);
         } else if (op == 3) {
-            ir_ld(o, 8 * (np + nl + a + 1), st[np + nl + a], "rax", "eax");
-            ir_ld(o, 8 * (np + nl + b + 1), st[np + nl + b], "rcx", "ecx");
+            ir_ld(o, soff[np + nl + a], st[np + nl + a], "rax", "eax");
+            ir_ld(o, soff[np + nl + b], st[np + nl + b], "rcx", "ecx");
             u8 us = 0;
             if (o2 == 9) { us = x_ty_is_unsigned(st[np + nl + a]); }
             ir_emit_binop(o, o2, us);
-            ir_st(o, 8 * (np + nl + d + 1), st[np + nl + d]);
+            ir_st(o, soff[np + nl + d], st[np + nl + d]);
         } else if (op == 4) {
-            ir_ld(o, 8 * (np + nl + a + 1), st[np + nl + a], "rax", "eax");
-            ir_ld(o, 8 * (np + nl + b + 1), st[np + nl + b], "rcx", "ecx");
+            ir_ld(o, soff[np + nl + a], st[np + nl + a], "rax", "eax");
+            ir_ld(o, soff[np + nl + b], st[np + nl + b], "rcx", "ecx");
             if (im != 1) { ce::out_str(o, "    imul rcx, "); ce::out_i64(o, im); ce::out_str(o, "\n"); }
             ce::out_str(o, "    add rax, rcx\n");
             ce::out_str(o, "    mov ");
             if (ir_tu32(st[np + nl + d]) != 0) { ce::out_str(o, "eax"); } else { ce::out_str(o, "rax"); }
             ce::out_str(o, ", [rax]\n");
-            ir_st(o, 8 * (np + nl + d + 1), st[np + nl + d]);
+            ir_st(o, soff[np + nl + d], st[np + nl + d]);
         } else if (op == 5) {
-            ir_ld(o, 8 * (np + nl + a + 1), st[np + nl + a], "rax", "eax");
-            ir_ld(o, 8 * (np + nl + b + 1), st[np + nl + b], "rcx", "ecx");
+            ir_ld(o, soff[np + nl + a], st[np + nl + a], "rax", "eax");
+            ir_ld(o, soff[np + nl + b], st[np + nl + b], "rcx", "ecx");
             if (im != 1) { ce::out_str(o, "    imul rcx, "); ce::out_i64(o, im); ce::out_str(o, "\n"); }
             ce::out_str(o, "    add rax, rcx\n");
-            ir_ld(o, 8 * (np + nl + o2 + 1), st[np + nl + o2], "rdx", "edx");
+            ir_ld(o, soff[np + nl + o2], st[np + nl + o2], "rdx", "edx");
             ce::out_str(o, "    mov [rax], ");
             if (ir_tu32(st[np + nl + o2]) != 0) { ce::out_str(o, "edx"); } else { ce::out_str(o, "rdx"); }
             ce::out_str(o, "\n");
         } else if (op == 6) {
             ir_lbl(o, fd, o2); ce::out_str(o, ":\n");
         } else if (op == 7) {
-            ir_ld(o, 8 * (np + nl + a + 1), st[np + nl + a], "rax", "eax");
+            ir_ld(o, soff[np + nl + a], st[np + nl + a], "rax", "eax");
             ce::out_str(o, "    test rax, rax\n    jz ");
             ir_lbl(o, fd, o2);
             ce::out_str(o, "\n");
         } else if (op == 8) {
             ce::out_str(o, "    jmp "); ir_lbl(o, fd, o2); ce::out_str(o, "\n");
         } else if (op == 9) {
-            if (a < nv) { ir_ld(o, 8 * (np + nl + a + 1), st[np + nl + a], "rax", "eax"); }
+            if (a < nv) { ir_ld(o, soff[np + nl + a], st[np + nl + a], "rax", "eax"); }
             ce::out_str(o, "    leave\n    ret\n");
+        } else if (op == 10) {
+            /* direct call: marshal args left-to-right into rdi..r9 (u32 args
+             * use the 32-bit form), call, store rax (truncated for u32) into
+             * the dst vreg slot. The stack-slot model holds no value in a
+             * register across the call, so caller-saved clobbering is safe. */
+            u64 k = 0;
+            while (k < a) {
+                u64 av = f->carg[i * 6 + k];
+                ir_ld(o, soff[np + nl + av], st[np + nl + av], ir_areg(k), ir_areg32(k));
+                k = k + 1;
+            }
+            ce::out_str(o, "    call "); ce::out_str(o, f->cname[i]); ce::out_str(o, "\n");
+            ir_st(o, soff[np + nl + d], st[np + nl + d]);
+        } else if (op == 11) {
+            /* ~a: the u32 store truncates bits 32..63, giving 32-bit NOT. */
+            ir_ld(o, soff[np + nl + a], st[np + nl + a], "rax", "eax");
+            ce::out_str(o, "    not rax\n");
+            ir_st(o, soff[np + nl + d], st[np + nl + d]);
         }
         i = i + 1;
     }
     ce::out_str(o, "    leave\n    ret\n");
-    free(st); free(ln); free(lt);
+    free(soff); free(st); free(ln); free(lt);
 }
 
 /* Emit the whole program: a `_start` trampoline followed by every function.
@@ -4464,7 +4526,7 @@ void emit_x86_program(ce::Out* o, ast::Program* prog, u8 ra) {
         ast::FuncDecl* fd = prog->funcs[i];
         u8 done = 0;
         if (ra != 0) {
-            ir::IRFunc* f = ir::ir_lower_func(fd);
+            ir::IRFunc* f = ir::ir_lower_func(fd, prog);
             if (ir_ra_applicable(f, fd) != 0) { emit_x86_ir_func(o, f, fd); done = 1; }
         }
         if (done == 0) { emit_x86_func(o, fd, prog); }

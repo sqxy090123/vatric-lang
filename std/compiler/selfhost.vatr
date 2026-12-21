@@ -11764,10 +11764,12 @@ u64 ir_op_label()  { return 6; }
 u64 ir_op_br()     { return 7; }
 u64 ir_op_jmp()    { return 8; }
 u64 ir_op_ret()    { return 9; }
+u64 ir_op_call()   { return 10; }
+u64 ir_op_bitnot() { return 11; }
 
 u64 ir_wpi() { return 7; }
 u64 ir_wsz() { return 8; }
-u64 ir_irfunc_sz() { return 64; }
+u64 ir_irfunc_sz() { return 80; }
 
 struct IRFunc {
     u64* insts;   
@@ -11779,6 +11781,11 @@ struct IRFunc {
     u64 nlabel;
     byte** vty;   
     u64 vcap;
+    
+
+
+    byte** cname; 
+    u64* carg;    
 }
 
 IRFunc* ir_new(u64 cap) {
@@ -11792,7 +11799,18 @@ IRFunc* ir_new(u64 cap) {
     f->nlabel = 0;
     f->vcap = cap;
     f->vty = malloc(cap * ir_wsz());
+    f->cname = malloc(cap * ir_wsz());
+    f->carg = malloc(cap * 6 * ir_wsz());
     return f;
+}
+
+
+u64 ir_call(IRFunc* f, u64 dst, byte* nm, u64* args, u64 nargs) {
+    u64 i = ir_emit(f, ir_op_call(), dst, nargs, 0, 0, 0, 0);
+    f->cname[i] = nm;
+    u64 k = 0;
+    while (k < nargs) { f->carg[i * 6 + k] = args[k]; k = k + 1; }
+    return i;
 }
 
 u64 ir_vreg(IRFunc* f, byte* ty) {
@@ -11902,8 +11920,29 @@ byte* tenv_find(TypeEnv* e, byte* nm) {
     return 0;
 }
 
+
+byte* ir_ret_of(Program* prog, byte* name) {
+    u64 i = 0;
+    while (i < prog->nfuncs) {
+        if (ir_streq(prog->funcs[i]->name, name) != 0) { return prog->funcs[i]->ret; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+
+u8 ir_is_struct_ret(Program* prog, byte* ty) {
+    if (ty == 0) { return 0; }
+    u64 i = 0;
+    while (i < prog->nstructs) {
+        if (ir_streq(prog->structs[i]->name, ty) != 0) { return 1; }
+        i = i + 1;
+    }
+    return 0;
+}
+
 u64 ir_bad() { return 0xFFFFFFFFFFFFFFFF; }
-u64 ir_lower_expr(IRFunc* f, TypeEnv* env, Expr* e) {
+u64 ir_lower_expr(IRFunc* f, TypeEnv* env, Expr* e, Program* prog) {
     if (e == 0) { return ir_bad(); }
     match (*e) {
         Expr::IntLit(v) => { u64 t = ir_vreg(f, "i64"); ir_emit(f, ir_op_imm(), t, 0, 0, v, 0, 0); return t; }
@@ -11915,9 +11954,9 @@ u64 ir_lower_expr(IRFunc* f, TypeEnv* env, Expr* e) {
             return t;
         }
         Expr::Binary(l, op, r) => {
-            u64 vl = ir_lower_expr(f, env, l);
+            u64 vl = ir_lower_expr(f, env, l, prog);
             if (vl == ir_bad()) { return ir_bad(); }
-            u64 vr = ir_lower_expr(f, env, r);
+            u64 vr = ir_lower_expr(f, env, r, prog);
             if (vr == ir_bad()) { return ir_bad(); }
             byte* lt = f->vty[vl]; byte* rt = f->vty[vr];
             byte* dt = "i64";
@@ -11930,9 +11969,9 @@ u64 ir_lower_expr(IRFunc* f, TypeEnv* env, Expr* e) {
             return t;
         }
         Expr::Index(b, idx) => {
-            u64 vb = ir_lower_expr(f, env, b);
+            u64 vb = ir_lower_expr(f, env, b, prog);
             if (vb == ir_bad()) { return ir_bad(); }
-            u64 vi = ir_lower_expr(f, env, idx);
+            u64 vi = ir_lower_expr(f, env, idx, prog);
             if (vi == ir_bad()) { return ir_bad(); }
             i64 es = ir_elem_size(f->vty[vb]);
             byte* et = ir_elem_ty(f->vty[vb]);
@@ -11940,16 +11979,47 @@ u64 ir_lower_expr(IRFunc* f, TypeEnv* env, Expr* e) {
             ir_emit(f, ir_op_load(), t, vb, vi, es, 0, 0);
             return t;
         }
+        
+
+
+        Expr::Call(nm, args, nargs) => {
+            if (nargs > 6) { return ir_bad(); }
+            byte* crt = ir_ret_of(prog, nm);
+            if (crt == 0) { return ir_bad(); }
+            if (ir_is_struct_ret(prog, crt) != 0) { return ir_bad(); }
+            u64 avsz = ir_wsz() * 6;
+            u64* av = malloc(avsz);
+            u64 k = 0;
+            u64 bad = 0;
+            while (k < nargs) {
+                av[k] = ir_lower_expr(f, env, args[k], prog);
+                if (av[k] == ir_bad()) { bad = 1; }
+                k = k + 1;
+            }
+            if (bad != 0) { free(av); return ir_bad(); }
+            u64 t = ir_vreg(f, crt);
+            ir_call(f, t, nm, av, nargs);
+            free(av);
+            return t;
+        }
+        
+        Expr::BitNot(inner) => {
+            u64 vi = ir_lower_expr(f, env, inner, prog);
+            if (vi == ir_bad()) { return ir_bad(); }
+            u64 t = ir_vreg(f, f->vty[vi]);
+            ir_emit(f, ir_op_bitnot(), t, vi, 0, 0, 0, 0);
+            return t;
+        }
         _ => { return ir_bad(); }
     }
 }
 
-u64 ir_lower_stmt(IRFunc* f, TypeEnv* env, Stmt* s) {
+u64 ir_lower_stmt(IRFunc* f, TypeEnv* env, Stmt* s, Program* prog) {
     if (s == 0) { return 0; }
     match (*s) {
         Stmt::VarDecl(nm, ty, init) => {
             if (init != 0) {
-                u64 v = ir_lower_expr(f, env, init);
+                u64 v = ir_lower_expr(f, env, init, prog);
                 if (v == ir_bad()) { return ir_bad(); }
                 ir_emit(f, ir_op_setvar(), 0, v, 0, 0, 0, nm);
                 byte* dt = ty;
@@ -11961,17 +12031,17 @@ u64 ir_lower_stmt(IRFunc* f, TypeEnv* env, Stmt* s) {
             return 0;
         }
         Stmt::AssignStmt(nm, val) => {
-            u64 v = ir_lower_expr(f, env, val);
+            u64 v = ir_lower_expr(f, env, val, prog);
             if (v == ir_bad()) { return ir_bad(); }
             ir_emit(f, ir_op_setvar(), 0, v, 0, 0, 0, nm);
             return 0;
         }
         Stmt::IndexStore(base, idx, val) => {
-            u64 vb = ir_lower_expr(f, env, base);
+            u64 vb = ir_lower_expr(f, env, base, prog);
             if (vb == ir_bad()) { return ir_bad(); }
-            u64 vi = ir_lower_expr(f, env, idx);
+            u64 vi = ir_lower_expr(f, env, idx, prog);
             if (vi == ir_bad()) { return ir_bad(); }
-            u64 vv = ir_lower_expr(f, env, val);
+            u64 vv = ir_lower_expr(f, env, val, prog);
             if (vv == ir_bad()) { return ir_bad(); }
             i64 es = ir_elem_size(f->vty[vb]);
             ir_emit(f, ir_op_store(), 0, vb, vi, es, vv, 0);
@@ -11980,37 +12050,37 @@ u64 ir_lower_stmt(IRFunc* f, TypeEnv* env, Stmt* s) {
         Stmt::WhileStmt(cond, body, n) => {
             u64 lhead = ir_label(f); u64 lend = ir_label(f);
             ir_emit(f, ir_op_label(), 0, 0, 0, 0, lhead, 0);
-            u64 c = ir_lower_expr(f, env, cond);
+            u64 c = ir_lower_expr(f, env, cond, prog);
             if (c == ir_bad()) { return ir_bad(); }
             ir_emit(f, ir_op_br(), 0, c, 0, 0, lend, 0);
             u64 i = 0;
-            while (i < n) { if (ir_lower_stmt(f, env, body[i]) == ir_bad()) { return ir_bad(); } i = i + 1; }
+            while (i < n) { if (ir_lower_stmt(f, env, body[i], prog) == ir_bad()) { return ir_bad(); } i = i + 1; }
             ir_emit(f, ir_op_jmp(), 0, 0, 0, 0, lhead, 0);
             ir_emit(f, ir_op_label(), 0, 0, 0, 0, lend, 0);
             return 0;
         }
         Stmt::ReturnStmt(v) => {
-            if (v != 0) { u64 r = ir_lower_expr(f, env, v); if (r == ir_bad()) { return ir_bad(); } ir_emit(f, ir_op_ret(), 0, r, 0, 0, 0, 0); }
+            if (v != 0) { u64 r = ir_lower_expr(f, env, v, prog); if (r == ir_bad()) { return ir_bad(); } ir_emit(f, ir_op_ret(), 0, r, 0, 0, 0, 0); }
             else { ir_emit(f, ir_op_ret(), 0, 0, 0, 0, 0, 0); }
             return 0;
         }
         Stmt::BlockStmt(body, n) => {
             u64 i = 0;
-            while (i < n) { if (ir_lower_stmt(f, env, body[i]) == ir_bad()) { return ir_bad(); } i = i + 1; }
+            while (i < n) { if (ir_lower_stmt(f, env, body[i], prog) == ir_bad()) { return ir_bad(); } i = i + 1; }
             return 0;
         }
         _ => { return ir_bad(); }
     }
 }
 
-IRFunc* ir_lower_func(FuncDecl* fd) {
+IRFunc* ir_lower_func(FuncDecl* fd, Program* prog) {
     IRFunc* f = ir_new(4096);
     TypeEnv* env = tenv_new(256);
     u64 i = 0;
     while (i < fd->nparams) { tenv_add(env, fd->params[i].name, fd->params[i].ty); i = i + 1; }
     i = 0;
     while (i < fd->nbody) {
-        if (ir_lower_stmt(f, env, fd->body[i]) == ir_bad()) { return 0; }
+        if (ir_lower_stmt(f, env, fd->body[i], prog) == ir_bad()) { return 0; }
         i = i + 1;
     }
     return f;
@@ -16297,6 +16367,7 @@ void emit_x86_func(Out* o, FuncDecl* fd, Program* prog) {
 
 u8 ir_tu32(byte* ty) {
     if (ty == 0) { return 0; }
+    if (ty[0] == '[') { return 0; }  
     u64 n = 0;
     while (ty[n] != 0) { n = n + 1; }
     if (n > 0) { if (ty[n - 1] == '*') { return 0; } }
@@ -16335,7 +16406,6 @@ u8 ir_ra_applicable(IRFunc* f, FuncDecl* fd) {
     if (f == 0) { return 0; }
     u64 v = 0;
     while (v < f->nvreg) {
-        if (ir_ty_array(f->vty[v]) != 0) { return 0; }
         if (ir_is_byte(f->vty[v]) != 0) { return 0; }
         v = v + 1;
     }
@@ -16344,12 +16414,15 @@ u8 ir_ra_applicable(IRFunc* f, FuncDecl* fd) {
     u64 nl = 0;
     u64 bi = 0;
     while (bi < fd->nbody) { ir_collect(fd->body[bi], ln, lt, &nl); bi = bi + 1; }
-    u64 l = 0;
-    while (l < nl) { if (ir_ty_array(lt[l]) != 0) { return 0; } l = l + 1; }
+    
+
+
     byte** vn = malloc(ir_slotcap());
     u64 nvn = 0;
     u64 i = 0;
     while (i < fd->nparams) { vn[nvn] = fd->params[i].name; nvn = nvn + 1; i = i + 1; }
+    i = 0;
+    while (i < nl) { vn[nvn] = ln[i]; nvn = nvn + 1; i = i + 1; }
     i = 0;
     while (i < f->n) {
         u64 op = ir_f(f, i, 0);
@@ -16404,6 +16477,29 @@ u64 ir_slot_named(FuncDecl* fd, byte** ln, u64 nl, byte* nm) {
 void ir_lbl(Out* o, FuncDecl* fd, u64 id) {
     out_str(o, fd->name); out_str(o, "_ir"); out_u64(o, id);
 }
+
+
+u64 ir_arr_sz(byte* ty) {
+    if (ir_ty_array(ty) != 0) { u64 c = x_array_count(ty); return c * 8; }
+    return 8;
+}
+
+byte* ir_areg(u64 k) {
+    if (k == 0) { return "rdi"; }
+    if (k == 1) { return "rsi"; }
+    if (k == 2) { return "rdx"; }
+    if (k == 3) { return "rcx"; }
+    if (k == 4) { return "r8"; }
+    return "r9";
+}
+byte* ir_areg32(u64 k) {
+    if (k == 0) { return "edi"; }
+    if (k == 1) { return "esi"; }
+    if (k == 2) { return "edx"; }
+    if (k == 3) { return "ecx"; }
+    if (k == 4) { return "r8d"; }
+    return "r9d";
+}
 void emit_x86_ir_func(Out* o, IRFunc* f, FuncDecl* fd) {
     u64 np = fd->nparams;
     byte** ln = malloc(ir_slotcap());
@@ -16413,16 +16509,27 @@ void emit_x86_ir_func(Out* o, IRFunc* f, FuncDecl* fd) {
     while (i < fd->nbody) { ir_collect(fd->body[i], ln, lt, &nl); i = i + 1; }
     u64 nv = f->nvreg;
     u64 nslot = np + nl + nv;
-    u64 frame = nslot * 8;
-    u64 frem = frame % 16;
-    if (frem != 0) { frame = frame + (16 - frem); }
     byte** st = malloc(nslot * 8);
+    u64* soff = malloc(nslot * 8);
     i = 0;
     while (i < np) { st[i] = fd->params[i].ty; i = i + 1; }
     i = 0;
     while (i < nl) { st[np + i] = lt[i]; i = i + 1; }
     i = 0;
     while (i < nv) { st[np + nl + i] = f->vty[i]; i = i + 1; }
+    
+
+
+    u64 cur = 0;
+    i = 0;
+    while (i < np) { cur = cur + 8; soff[i] = cur; i = i + 1; }
+    i = 0;
+    while (i < nl) { u64 sz = ir_arr_sz(lt[i]); cur = cur + sz; soff[np + i] = cur; i = i + 1; }
+    i = 0;
+    while (i < nv) { cur = cur + 8; soff[np + nl + i] = cur; i = i + 1; }
+    u64 frame = cur;
+    u64 frem = frame % 16;
+    if (frem != 0) { frame = frame + (16 - frem); }
 
     out_str(o, ".global "); out_str(o, fd->name); out_str(o, "\n");
     out_str(o, fd->name); out_str(o, ":\n");
@@ -16430,7 +16537,7 @@ void emit_x86_ir_func(Out* o, IRFunc* f, FuncDecl* fd) {
     i = 0;
     while (i < np) {
         out_str(o, "    mov [rbp - ");
-        out_u64(o, 8 * (i + 1));
+        out_u64(o, soff[i]);
         out_str(o, "], ");
         out_str(o, X_ARGREG(i));
         out_str(o, "\n");
@@ -16447,57 +16554,82 @@ void emit_x86_ir_func(Out* o, IRFunc* f, FuncDecl* fd) {
         byte* nm = f->names[i];
         if (op == 0) {
             out_str(o, "    mov rax, "); out_i64(o, im); out_str(o, "\n");
-            ir_st(o, 8 * (np + nl + d + 1), st[np + nl + d]);
+            ir_st(o, soff[np + nl + d], st[np + nl + d]);
         } else if (op == 1) {
             u64 s = ir_slot_named(fd, ln, nl, nm);
-            ir_ld(o, 8 * (s + 1), st[s], "rax", "eax");
-            ir_st(o, 8 * (np + nl + d + 1), st[np + nl + d]);
+            if (ir_ty_array(st[s]) != 0) {
+                
+                out_str(o, "    lea rax, [rbp - ");
+                out_u64(o, soff[s]);
+                out_str(o, "]\n");
+            } else {
+                ir_ld(o, soff[s], st[s], "rax", "eax");
+            }
+            ir_st(o, soff[np + nl + d], st[np + nl + d]);
         } else if (op == 2) {
-            ir_ld(o, 8 * (np + nl + a + 1), st[np + nl + a], "rax", "eax");
+            ir_ld(o, soff[np + nl + a], st[np + nl + a], "rax", "eax");
             u64 s = ir_slot_named(fd, ln, nl, nm);
-            ir_st(o, 8 * (s + 1), st[s]);
+            ir_st(o, soff[s], st[s]);
         } else if (op == 3) {
-            ir_ld(o, 8 * (np + nl + a + 1), st[np + nl + a], "rax", "eax");
-            ir_ld(o, 8 * (np + nl + b + 1), st[np + nl + b], "rcx", "ecx");
+            ir_ld(o, soff[np + nl + a], st[np + nl + a], "rax", "eax");
+            ir_ld(o, soff[np + nl + b], st[np + nl + b], "rcx", "ecx");
             u8 us = 0;
             if (o2 == 9) { us = x_ty_is_unsigned(st[np + nl + a]); }
             ir_emit_binop(o, o2, us);
-            ir_st(o, 8 * (np + nl + d + 1), st[np + nl + d]);
+            ir_st(o, soff[np + nl + d], st[np + nl + d]);
         } else if (op == 4) {
-            ir_ld(o, 8 * (np + nl + a + 1), st[np + nl + a], "rax", "eax");
-            ir_ld(o, 8 * (np + nl + b + 1), st[np + nl + b], "rcx", "ecx");
+            ir_ld(o, soff[np + nl + a], st[np + nl + a], "rax", "eax");
+            ir_ld(o, soff[np + nl + b], st[np + nl + b], "rcx", "ecx");
             if (im != 1) { out_str(o, "    imul rcx, "); out_i64(o, im); out_str(o, "\n"); }
             out_str(o, "    add rax, rcx\n");
             out_str(o, "    mov ");
             if (ir_tu32(st[np + nl + d]) != 0) { out_str(o, "eax"); } else { out_str(o, "rax"); }
             out_str(o, ", [rax]\n");
-            ir_st(o, 8 * (np + nl + d + 1), st[np + nl + d]);
+            ir_st(o, soff[np + nl + d], st[np + nl + d]);
         } else if (op == 5) {
-            ir_ld(o, 8 * (np + nl + a + 1), st[np + nl + a], "rax", "eax");
-            ir_ld(o, 8 * (np + nl + b + 1), st[np + nl + b], "rcx", "ecx");
+            ir_ld(o, soff[np + nl + a], st[np + nl + a], "rax", "eax");
+            ir_ld(o, soff[np + nl + b], st[np + nl + b], "rcx", "ecx");
             if (im != 1) { out_str(o, "    imul rcx, "); out_i64(o, im); out_str(o, "\n"); }
             out_str(o, "    add rax, rcx\n");
-            ir_ld(o, 8 * (np + nl + o2 + 1), st[np + nl + o2], "rdx", "edx");
+            ir_ld(o, soff[np + nl + o2], st[np + nl + o2], "rdx", "edx");
             out_str(o, "    mov [rax], ");
             if (ir_tu32(st[np + nl + o2]) != 0) { out_str(o, "edx"); } else { out_str(o, "rdx"); }
             out_str(o, "\n");
         } else if (op == 6) {
             ir_lbl(o, fd, o2); out_str(o, ":\n");
         } else if (op == 7) {
-            ir_ld(o, 8 * (np + nl + a + 1), st[np + nl + a], "rax", "eax");
+            ir_ld(o, soff[np + nl + a], st[np + nl + a], "rax", "eax");
             out_str(o, "    test rax, rax\n    jz ");
             ir_lbl(o, fd, o2);
             out_str(o, "\n");
         } else if (op == 8) {
             out_str(o, "    jmp "); ir_lbl(o, fd, o2); out_str(o, "\n");
         } else if (op == 9) {
-            if (a < nv) { ir_ld(o, 8 * (np + nl + a + 1), st[np + nl + a], "rax", "eax"); }
+            if (a < nv) { ir_ld(o, soff[np + nl + a], st[np + nl + a], "rax", "eax"); }
             out_str(o, "    leave\n    ret\n");
+        } else if (op == 10) {
+            
+
+
+
+            u64 k = 0;
+            while (k < a) {
+                u64 av = f->carg[i * 6 + k];
+                ir_ld(o, soff[np + nl + av], st[np + nl + av], ir_areg(k), ir_areg32(k));
+                k = k + 1;
+            }
+            out_str(o, "    call "); out_str(o, f->cname[i]); out_str(o, "\n");
+            ir_st(o, soff[np + nl + d], st[np + nl + d]);
+        } else if (op == 11) {
+            
+            ir_ld(o, soff[np + nl + a], st[np + nl + a], "rax", "eax");
+            out_str(o, "    not rax\n");
+            ir_st(o, soff[np + nl + d], st[np + nl + d]);
         }
         i = i + 1;
     }
     out_str(o, "    leave\n    ret\n");
-    free(st); free(ln); free(lt);
+    free(soff); free(st); free(ln); free(lt);
 }
 
 
@@ -16512,7 +16644,7 @@ void emit_x86_program(Out* o, Program* prog, u8 ra) {
         FuncDecl* fd = prog->funcs[i];
         u8 done = 0;
         if (ra != 0) {
-            IRFunc* f = ir_lower_func(fd);
+            IRFunc* f = ir_lower_func(fd, prog);
             if (ir_ra_applicable(f, fd) != 0) { emit_x86_ir_func(o, f, fd); done = 1; }
         }
         if (done == 0) { emit_x86_func(o, fd, prog); }
@@ -17510,7 +17642,7 @@ i32 main() {
     if (ir2_flag != 0) {
         u64 ir2_i = 0;
         while (ir2_i < prog->nfuncs) {
-            IRFunc* ir2f = ir_lower_func(prog->funcs[ir2_i]);
+            IRFunc* ir2f = ir_lower_func(prog->funcs[ir2_i], prog);
             if (ir2f != 0) {
                 __vatr_print("func "); __vatr_print(prog->funcs[ir2_i]->name); __vatr_print("\n");
                 ir_dump(ir2f);
