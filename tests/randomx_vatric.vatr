@@ -1,0 +1,210 @@
+/* randomx_vatric.vatr -- RandomX-like random-instruction-set benchmark.
+ *
+ * Bit-identical with tests/randomx_c.c. seed (argv[1]) -> SHA256 -> 32 bytes;
+ * first 8 bytes seed a SplitMix64 PRNG generating 512 fixed-format instructions
+ * on 8 registers r0..r7; run K rounds (argv[2], default 1024); each round folds
+ * r0..r7 into acc. checksum = acc printed as 16 hex digits; argv[3]=="dump"
+ * prints the first 10 instruction words.
+ *
+ * Build (native): VATR_TARGET=x86 VATR_OPT=3 ... ; the VM cannot read argv.
+ */
+u32 rotr(u32 x, i64 n) { return (x >> n) | (x << (32 - n)); }
+
+u32 rotl(u32 x, i64 n) { return (x << n) | (x >> (32 - n)); }
+
+void salsa20_8(u32* B) {
+    u32 x0=B[0]; u32 x1=B[1]; u32 x2=B[2]; u32 x3=B[3];
+    u32 x4=B[4]; u32 x5=B[5]; u32 x6=B[6]; u32 x7=B[7];
+    u32 x8=B[8]; u32 x9=B[9]; u32 x10=B[10]; u32 x11=B[11];
+    u32 x12=B[12]; u32 x13=B[13]; u32 x14=B[14]; u32 x15=B[15];
+    i64 r = 0;
+    while (r < 4) {
+        x4 = x4 ^ rotl(x0 + x12, 7);  x8 = x8 ^ rotl(x4 + x0, 9);
+        x12 = x12 ^ rotl(x8 + x4, 13); x0 = x0 ^ rotl(x12 + x8, 18);
+        x9 = x9 ^ rotl(x5 + x1, 7);   x13 = x13 ^ rotl(x9 + x5, 9);
+        x1 = x1 ^ rotl(x13 + x9, 13); x5 = x5 ^ rotl(x1 + x13, 18);
+        x14 = x14 ^ rotl(x10 + x6, 7); x2 = x2 ^ rotl(x14 + x10, 9);
+        x6 = x6 ^ rotl(x2 + x14, 13); x10 = x10 ^ rotl(x6 + x2, 18);
+        x3 = x3 ^ rotl(x15 + x11, 7); x7 = x7 ^ rotl(x3 + x15, 9);
+        x11 = x11 ^ rotl(x7 + x3, 13); x15 = x15 ^ rotl(x11 + x7, 18);
+        x1 = x1 ^ rotl(x0 + x3, 7);   x2 = x2 ^ rotl(x1 + x0, 9);
+        x3 = x3 ^ rotl(x2 + x1, 13);  x0 = x0 ^ rotl(x3 + x2, 18);
+        x6 = x6 ^ rotl(x5 + x4, 7);   x7 = x7 ^ rotl(x6 + x5, 9);
+        x4 = x4 ^ rotl(x7 + x6, 13);  x5 = x5 ^ rotl(x4 + x7, 18);
+        x11 = x11 ^ rotl(x10 + x9, 7); x8 = x8 ^ rotl(x11 + x10, 9);
+        x9 = x9 ^ rotl(x8 + x11, 13); x10 = x10 ^ rotl(x9 + x8, 18);
+        x12 = x12 ^ rotl(x15 + x14, 7); x13 = x13 ^ rotl(x12 + x15, 9);
+        x14 = x14 ^ rotl(x13 + x12, 13); x15 = x15 ^ rotl(x14 + x13, 18);
+        r = r + 1;
+    }
+    B[0]=B[0]+x0; B[1]=B[1]+x1; B[2]=B[2]+x2; B[3]=B[3]+x3;
+    B[4]=B[4]+x4; B[5]=B[5]+x5; B[6]=B[6]+x6; B[7]=B[7]+x7;
+    B[8]=B[8]+x8; B[9]=B[9]+x9; B[10]=B[10]+x10; B[11]=B[11]+x11;
+    B[12]=B[12]+x12; B[13]=B[13]+x13; B[14]=B[14]+x14; B[15]=B[15]+x15;
+}
+
+void sha256(byte* msg, i64 len, byte* out) {
+    [u32; 64] K;
+    K[0]=0x428a2f98;K[1]=0x71374491;K[2]=0xb5c0fbcf;K[3]=0xe9b5dba5;
+    K[4]=0x3956c25b;K[5]=0x59f111f1;K[6]=0x923f82a4;K[7]=0xab1c5ed5;
+    K[8]=0xd807aa98;K[9]=0x12835b01;K[10]=0x243185be;K[11]=0x550c7dc3;
+    K[12]=0x72be5d74;K[13]=0x80deb1fe;K[14]=0x9bdc06a7;K[15]=0xc19bf174;
+    K[16]=0xe49b69c1;K[17]=0xefbe4786;K[18]=0x0fc19dc6;K[19]=0x240ca1cc;
+    K[20]=0x2de92c6f;K[21]=0x4a7484aa;K[22]=0x5cb0a9dc;K[23]=0x76f988da;
+    K[24]=0x983e5152;K[25]=0xa831c66d;K[26]=0xb00327c8;K[27]=0xbf597fc7;
+    K[28]=0xc6e00bf3;K[29]=0xd5a79147;K[30]=0x06ca6351;K[31]=0x14292967;
+    K[32]=0x27b70a85;K[33]=0x2e1b2138;K[34]=0x4d2c6dfc;K[35]=0x53380d13;
+    K[36]=0x650a7354;K[37]=0x766a0abb;K[38]=0x81c2c92e;K[39]=0x92722c85;
+    K[40]=0xa2bfe8a1;K[41]=0xa81a664b;K[42]=0xc24b8b70;K[43]=0xc76c51a3;
+    K[44]=0xd192e819;K[45]=0xd6990624;K[46]=0xf40e3585;K[47]=0x106aa070;
+    K[48]=0x19a4c116;K[49]=0x1e376c08;K[50]=0x2748774c;K[51]=0x34b0bcb5;
+    K[52]=0x391c0cb3;K[53]=0x4ed8aa4a;K[54]=0x5b9cca4f;K[55]=0x682e6ff3;
+    K[56]=0x748f82ee;K[57]=0x78a5636f;K[58]=0x84c87814;K[59]=0x8cc70208;
+    K[60]=0x90befffa;K[61]=0xa4506ceb;K[62]=0xbef9a3f7;K[63]=0xc67178f2;
+    u32 h0=0x6a09e667;u32 h1=0xbb67ae85;u32 h2=0x3c6ef372;u32 h3=0xa54ff53a;
+    u32 h4=0x510e527f;u32 h5=0x9b05688c;u32 h6=0x1f83d9ab;u32 h7=0x5be0cd19;
+    i64 nblocks = (len + 9 + 63) / 64;
+    i64 total = nblocks * 64;
+    byte* m = malloc(total);
+    i64 i = 0;
+    while (i < len) { m[i] = msg[i]; i = i + 1; }
+    m[len] = 0x80;
+    i = len + 1;
+    while (i < total - 8) { m[i] = 0; i = i + 1; }
+    i64 bits = len * 8;
+    i64 bi = 0;
+    while (bi < 8) { m[total - 8 + bi] = (bits >> (8 * (7 - bi))) & 0xFF; bi = bi + 1; }
+    i64 blk = 0;
+    while (blk < nblocks) {
+        [u32; 64] W;
+        i64 w = 0;
+        while (w < 16) {
+            i64 o = blk * 64 + w * 4;
+            W[w] = (m[o] << 24) | (m[o+1] << 16) | (m[o+2] << 8) | m[o+3];
+            w = w + 1;
+        }
+        w = 16;
+        while (w < 64) {
+            u32 w15 = W[w-15]; u32 w2 = W[w-2];
+            u32 s0 = rotr(w15,7) ^ rotr(w15,18) ^ (w15 >> 3);
+            u32 s1 = rotr(w2,17) ^ rotr(w2,19) ^ (w2 >> 10);
+            W[w] = W[w-16] + s0 + W[w-7] + s1;
+            w = w + 1;
+        }
+        u32 a=h0;u32 b=h1;u32 c=h2;u32 d=h3;u32 e=h4;u32 f=h5;u32 g=h6;u32 hh=h7;
+        i64 ri = 0;
+        while (ri < 64) {
+            u32 S1 = rotr(e,6) ^ rotr(e,11) ^ rotr(e,25);
+            u32 ch = (e & f) ^ (~e & g);
+            u32 t1 = hh + S1 + ch + K[ri] + W[ri];
+            u32 S0 = rotr(a,2) ^ rotr(a,13) ^ rotr(a,22);
+            u32 maj = (a & b) ^ (a & c) ^ (b & c);
+            u32 t2 = S0 + maj;
+            hh=g;g=f;f=e;e=d+t1;d=c;c=b;b=a;a=t1+t2;
+            ri = ri + 1;
+        }
+        h0=h0+a;h1=h1+b;h2=h2+c;h3=h3+d;h4=h4+e;h5=h5+f;h6=h6+g;h7=h7+hh;
+        blk = blk + 1;
+    }
+    i64 ow = 0;
+    while (ow < 8) {
+        u32 hv = h0;
+        if (ow == 1) { hv = h1; } else { if (ow == 2) { hv = h2; } else { if (ow == 3) { hv = h3; } } }
+        if (ow == 4) { hv = h4; } else { if (ow == 5) { hv = h5; } else { if (ow == 6) { hv = h6; } } }
+        if (ow == 7) { hv = h7; }
+        out[ow*4] = (hv >> 24) & 0xFF; out[ow*4+1] = (hv >> 16) & 0xFF;
+        out[ow*4+2] = (hv >> 8) & 0xFF; out[ow*4+3] = hv & 0xFF;
+        ow = ow + 1;
+    }
+    free(m);
+}
+
+u64 rotl64(u64 x, u64 n) { return (x << n) | (x >> ((64 - n) & 63)); }
+u64 rotr64(u64 x, u64 n) { return (x >> n) | (x << ((64 - n) & 63)); }
+
+u64 sm_next(u64* st) {
+    *st = *st + 0x9E3779B97F4A7C15;
+    u64 z = *st;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EB;
+    return z ^ (z >> 31);
+}
+
+u64 le64(byte* h, i64 off) {
+    u64 v = 0; i64 j = 0;
+    while (j < 8) { u64 b = h[off + j]; v = v | (b << (8 * j)); j = j + 1; }
+    return v;
+}
+i64 vatoi(byte* s) {
+    i64 n = 0; i64 i = 0;
+    while (s[i] != 0) { if (s[i] >= 48) { if (s[i] <= 57) { n = n * 10 + (s[i] - 48); } } i = i + 1; }
+    return n;
+}
+void print_hex(u64 v) {
+    byte* buf = malloc(18);
+    i64 i = 0;
+    while (i < 16) {
+        u64 nib = (v >> (4 * (15 - i))) & 0xF;
+        if (nib < 10) { buf[i] = 48 + nib; } else { buf[i] = 87 + nib; }
+        i = i + 1;
+    }
+    buf[16] = 10; buf[17] = 0;
+    __vatr_print(buf);
+}
+
+i64 main(i64 argc, byte** argv) {
+    if (argc < 2) { __vatr_print("usage: seed [K] [dump]\n"); return 2; }
+    byte* seed = argv[1];
+    i64 slen = 0; while (seed[slen] != 0) { slen = slen + 1; }
+    i64 K = 1024; if (argc >= 3) { K = vatoi(argv[2]); }
+    i64 dump = 0;
+    if (argc >= 4) { byte* d = argv[3]; if (d[0] == 100 && d[1] == 117 && d[2] == 109 && d[3] == 112 && d[4] == 0) { dump = 1; } }
+
+    byte* h = malloc(32);
+    sha256(seed, slen, h);
+    u64 w0 = le64(h, 0); u64 w1 = le64(h, 8); u64 w2 = le64(h, 16); u64 w3 = le64(h, 24);
+    [u64; 8] R;
+    R[0]=w0; R[1]=w1; R[2]=w2; R[3]=w3; R[4]=w0^w1; R[5]=w1^w2; R[6]=w2^w3; R[7]=w3^w0;
+    u64 acc = w0 ^ w1 ^ w2 ^ w3;
+    u64 st = w0;
+
+    [u64; 512] iw;
+    [u64; 512] iop; [u64; 512] idst; [u64; 512] is1; [u64; 512] is2; [u64; 512] iimm;
+    i64 i = 0;
+    while (i < 512) {
+        u64 x = sm_next(&st);
+        iw[i] = x;
+        iop[i] = (x & 0xFF) % 12;
+        idst[i] = (x >> 8) & 7;
+        is1[i] = (x >> 11) & 7;
+        is2[i] = (x >> 14) & 7;
+        iimm[i] = (x >> 17) & 0xFFFFFFFF;
+        i = i + 1;
+    }
+    if (dump != 0) { i = 0; while (i < 10) { print_hex(iw[i]); i = i + 1; } }
+
+    i64 round = 0;
+    while (round < K) {
+        i = 0;
+        while (i < 512) {
+            u64 d = idst[i]; u64 a = is1[i]; u64 b = is2[i]; u64 im = iimm[i]; u64 o = iop[i];
+            if (o == 0) { R[d] = R[d] + R[a]; }
+            else if (o == 1) { R[d] = R[d] - R[a]; }
+            else if (o == 2) { R[d] = R[d] ^ R[a]; }
+            else if (o == 3) { R[d] = R[d] & R[a]; }
+            else if (o == 4) { R[d] = R[d] | R[a]; }
+            else if (o == 5) { R[d] = R[d] << (R[a] & 63); }
+            else if (o == 6) { R[d] = R[d] >> (R[a] & 63); }
+            else if (o == 7) { R[d] = rotl64(R[d], R[a] & 63); }
+            else if (o == 8) { R[d] = rotr64(R[d], R[a] & 63); }
+            else if (o == 9) { R[d] = R[d] * R[a]; }
+            else if (o == 10) { R[d] = R[d] + im; }
+            else { R[d] = R[d] ^ (R[b] + im); }
+            i = i + 1;
+        }
+        acc = acc ^ R[0] ^ R[1] ^ R[2] ^ R[3] ^ R[4] ^ R[5] ^ R[6] ^ R[7];
+        round = round + 1;
+    }
+    print_hex(acc);
+    return (acc & 0xFF);
+}

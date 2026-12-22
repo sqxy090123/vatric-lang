@@ -158,6 +158,10 @@ add_test(NAME u32_slot
 add_test(NAME stratum
     COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_stratum.sh
     $<TARGET_FILE:vatricc> $<TARGET_FILE:vatrvm>)
+# Batch 112: RandomX-like random-instruction-set benchmark; Vatric == C (2 seeds).
+add_test(NAME randomx
+    COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_randomx.sh
+    $<TARGET_FILE:vatricc> $<TARGET_FILE:vatrvm>)
 
 # Batch 95 (#5): [byte;N] small-element arrays on the C backend match x86.
 add_test(NAME byte_array
