@@ -140,6 +140,11 @@ add_test(NAME unroll
     COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_unroll.sh
     $<TARGET_FILE:vatricc> $<TARGET_FILE:vatrvm>)
 
+# Batch 106: pure-Vatric scrypt matches the RFC 7914 section-12 KAT on C/x86/VM.
+add_test(NAME scrypt
+    COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_scrypt.sh
+    $<TARGET_FILE:vatricc> $<TARGET_FILE:vatrvm>)
+
 # Batch 95 (#5): [byte;N] small-element arrays on the C backend match x86.
 add_test(NAME byte_array
     COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_byte_array.sh
