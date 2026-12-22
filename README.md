@@ -108,6 +108,29 @@ const float PI = 3.14;
 - `for (init; cond; step) { }` —— C 风格三段式 for 循环
 - `break;` / `continue;` —— 在 `while` / `for` 循环体内跳出或跳到下一轮（任务 12）
 
+### 循环展开（`#unroll(N)`，Batch 105）
+
+`#unroll(N)` 是写在循环前的一行指令，把紧随其后的 `while` 循环体复制 N 份，供用户显式控制
+循环展开（对齐 Zig / Odin 的做法）：
+
+```
+#unroll(4)
+while (i < 64) {                 // 展开成 4 份循环体，每份之间插守卫
+    round(i);                    // 等价于 while 连续执行 4 次 round
+    i = i + 1;
+}
+```
+
+- **语义**：每份副本之间插入 `if (cond) {} else { break; }` 守卫，因此对**任意** trip count
+  都正确——余数由守卫处理，不要求 N 整除循环次数。副本各包一层块，循环体内的局部声明不会重名。
+- **break / continue / 嵌套**：语义与不展开完全一致（守卫在副本间重判条件）；外层展开、内层
+  不展开（或各自带 `#unroll`）都成立。
+- **限制**：目前只展开 `while`（`for` 由 `while` 脱糖而来，暂不展开）；`N` 必须是正整数字面量；
+  **仅自举编译器支持**——C 引导种子（bootstrap seed）遇到 `#` 会明确报错（不误编译）。
+- **收益**：对循环控制占比高的简单循环有潜力，并可作为未来 SIMD/向量化的 hint；但对
+  crypto 这类循环体本身占主导的内核收益很小（SHA-256 64 轮 `#unroll(4)` 实测约中性，
+  校验和一致）。crypto 性能仍应走 SHA-NI / AES-NI 硬件路径。
+
 ### 并行原语（CPU，pthread）
 
 - `parallel_for i in 0..N { ... }` —— 降级为 M 个 pthread（M = clamp(CPU 核数, 1, 16)，按 N 封顶），
