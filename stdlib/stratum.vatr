@@ -1,0 +1,107 @@
+/* stratum.vatr -- minimal stratum (JSON-RPC 2.0) client helpers.
+ *
+ * Only what a mining client needs: build the subscribe/authorize requests and
+ * pull a few fields out of the server's replies / mining.notify params. JSON
+ * parsing is delegated to json.vatr (raw-byte field query, no full tree).
+ *
+ * Note: Vatric string literals do not decode `\"`, so JSON quotes are emitted
+ * with the numeric code 34 via sb_qs / sb_c rather than embedded in literals.
+ *
+ * Stratum field layout used here (standard):
+ *   subscribe reply: result[2] = extranonce1
+ *   notify params:   [job_id, prevhash, coinb1, coinb2, merkle[], version,
+ *                     nbits, ntime, clean_jobs]
+ */
+use "json.vatr" as json;
+
+/* ---- tiny string builders (append to `o` at offset n, return new n) ---- */
+i64 sb_c(byte* o, i64 n, byte c) { o[n] = c; return n + 1; }
+i64 sb_s(byte* o, i64 n, byte* s) {
+    i64 i = 0;
+    while (s[i] != 0) { o[n] = s[i]; n = n + 1; i = i + 1; }
+    return n;
+}
+i64 sb_len(byte* o, i64 n, byte* s, i64 len) {
+    i64 i = 0;
+    while (i < len) { o[n] = s[i]; n = n + 1; i = i + 1; }
+    return n;
+}
+/* Append a double-quoted string: " s ". */
+i64 sb_qs(byte* o, i64 n, byte* s) {
+    o[n] = 34; n = n + 1;
+    n = sb_s(o, n, s);
+    o[n] = 34; n = n + 1;
+    return n;
+}
+i64 sb_int(byte* o, i64 n, i64 v) {
+    if (v < 0) { o[n] = 45; n = n + 1; v = 0 - v; }
+    if (v == 0) { o[n] = 48; return n + 1; }
+    /* emit most-significant digit first without a scratch array (the VM rejects
+     * narrow-element arrays, and we want the VM to reach the network layer). */
+    i64 p = 1;
+    while (p <= 1000000000000000000) { if (p > v / 10) { break; } p = p * 10; }
+    while (p > 0) { o[n] = 48 + ((v / p) % 10); n = n + 1; p = p / 10; }
+    return n;
+}
+
+/* {"id":<id>,"method":"mining.subscribe","params":[]} */
+i64 stratum_subscribe_json(byte* out, i64 id) {
+    i64 n = 0;
+    n = sb_c(out, n, 123);
+    n = sb_qs(out, n, "id"); n = sb_c(out, n, 58); n = sb_int(out, n, id);
+    n = sb_c(out, n, 44);
+    n = sb_qs(out, n, "method"); n = sb_c(out, n, 58); n = sb_qs(out, n, "mining.subscribe");
+    n = sb_c(out, n, 44);
+    n = sb_qs(out, n, "params"); n = sb_c(out, n, 58); n = sb_c(out, n, 91); n = sb_c(out, n, 93);
+    n = sb_c(out, n, 125);
+    return n;
+}
+
+/* {"id":<id>,"method":"mining.authorize","params":["<user>","<pass>"]} */
+i64 stratum_authorize_json(byte* out, i64 id, byte* user, i64 ulen, byte* pass, i64 plen) {
+    i64 n = 0;
+    n = sb_c(out, n, 123);
+    n = sb_qs(out, n, "id"); n = sb_c(out, n, 58); n = sb_int(out, n, id);
+    n = sb_c(out, n, 44);
+    n = sb_qs(out, n, "method"); n = sb_c(out, n, 58); n = sb_qs(out, n, "mining.authorize");
+    n = sb_c(out, n, 44);
+    n = sb_qs(out, n, "params"); n = sb_c(out, n, 58);
+    n = sb_c(out, n, 91);                       /* [ */
+    n = sb_c(out, n, 34); n = sb_len(out, n, user, ulen); n = sb_c(out, n, 34); /* "user" */
+    n = sb_c(out, n, 44);
+    n = sb_c(out, n, 34); n = sb_len(out, n, pass, plen); n = sb_c(out, n, 34); /* "pass" */
+    n = sb_c(out, n, 93);                       /* ] */
+    n = sb_c(out, n, 125);
+    return n;
+}
+
+/* ---- response / notification field extraction ---- */
+
+/* subscribe reply: extranonce1 = result[2] (string) -> out, return length. */
+i64 stratum_extranonce1(byte* js, i64 jl, byte* out) {
+    i64 rvs = json::json_find_field(js, jl, "result", 6);
+    if (rvs < 0) { return -1; }
+    if (rvs >= jl) { return -1; }
+    if (js[rvs] != 91) { return -1; }
+    i64 e = json::json_array_get(js, jl, rvs, 2);
+    return json::json_str_at(js, jl, e, out);
+}
+
+/* notify params[<idx>] as a string -> out, return length (or -1). */
+i64 stratum_notify_field(byte* js, i64 jl, i64 idx, byte* out) {
+    i64 pvs = json::json_find_field(js, jl, "params", 6);
+    if (pvs < 0) { return -1; }
+    if (pvs >= jl) { return -1; }
+    if (js[pvs] != 91) { return -1; }
+    i64 e = json::json_array_get(js, jl, pvs, idx);
+    return json::json_str_at(js, jl, e, out);
+}
+
+/* authorize reply: result == true ? 1 : 0. */
+i64 stratum_authorized(byte* js, i64 jl) {
+    i64 rvs = json::json_find_field(js, jl, "result", 6);
+    if (rvs < 0) { return 0; }
+    if (rvs + 4 > jl) { return 0; }
+    if (js[rvs] == 116) { return 1; } /* 't' of true */
+    return 0;
+}

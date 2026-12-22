@@ -1,0 +1,192 @@
+/* json.vatr -- minimal JSON query helpers (not a full parser).
+ *
+ * Stratum only needs to read a few fields out of a small JSON-RPC message, so
+ * instead of building a generic JSON tree we scan the raw bytes for a top-level
+ * object key and return the byte span of its value. Object keys are matched at
+ * brace depth 1 only (so a key that appears inside a nested array/object does
+ * not match), and string contents are skipped when tracking depth.
+ *
+ * Works on raw (byte*, len) so it is allocation-free and VM-friendly.
+ */
+
+/* Skip ASCII whitespace at i (bounds-checked against jl). */
+i64 json_skip_ws(byte* js, i64 jl, i64 i) {
+    while (i < jl) {
+        i64 c = js[i];
+        if (c == 32) { i = i + 1; }
+        else { if (c == 9) { i = i + 1; } else { if (c == 10) { i = i + 1; } else { if (c == 13) { i = i + 1; } else { return i; } } } }
+    }
+    return i;
+}
+
+/* Index just past the value that starts at v0: a string ends at its closing
+ * quote; an object/array ends when its bracket nesting returns to 0; a number
+ * or literal ends at the next , } ] or whitespace. */
+i64 json_value_end(byte* js, i64 jl, i64 v0) {
+    if (v0 >= jl) { return v0; }
+    i64 c = js[v0];
+    i64 j = v0;
+    if (c == 34) {
+        j = v0 + 1;
+        while (j < jl) {
+            i64 x = js[j];
+            if (x == 92) { j = j + 2; }
+            else { if (x == 34) { return j + 1; } else { j = j + 1; } }
+        }
+        return jl;
+    }
+    if (c == 123) { return json_nest_end(js, jl, v0); }
+    if (c == 91) { return json_nest_end(js, jl, v0); }
+    while (j < jl) {
+        i64 x = js[j];
+        if (x == 44) { return j; }
+        if (x == 125) { return j; }
+        if (x == 93) { return j; }
+        if (x == 32) { return j; }
+        if (x == 9) { return j; }
+        if (x == 10) { return j; }
+        if (x == 13) { return j; }
+        j = j + 1;
+    }
+    return jl;
+}
+
+/* Index just past a bracketed value (object or array) starting at v0, tracking
+ * nesting depth and skipping string contents. */
+i64 json_nest_end(byte* js, i64 jl, i64 v0) {
+    i64 d = 0;
+    i64 j = v0;
+    while (j < jl) {
+        i64 x = js[j];
+        if (x == 34) {
+            j = j + 1;
+            while (j < jl) {
+                i64 y = js[j];
+                if (y == 92) { j = j + 2; }
+                else { if (y == 34) { j = j + 1; break; } else { j = j + 1; } }
+            }
+        } else {
+            if (x == 123) { d = d + 1; j = j + 1; }
+            else { if (x == 91) { d = d + 1; j = j + 1; } else {
+                if (x == 125) { d = d - 1; j = j + 1; if (d == 0) { return j; } }
+                else { if (x == 93) { d = d - 1; j = j + 1; if (d == 0) { return j; } } else { j = j + 1; } }
+            } }
+        }
+    }
+    return jl;
+}
+
+/* Find top-level object key `key` and return the start index of its value, or
+ * -1 if not found. */
+i64 json_find_field(byte* js, i64 jl, byte* key, i64 kl) {
+    i64 i = 0;
+    i64 depth = 0;
+    while (i < jl) {
+        i64 c = js[i];
+        if (c == 34) {
+            i64 s0 = i + 1;
+            i64 j = i + 1;
+            while (j < jl) {
+                i64 x = js[j];
+                if (x == 92) { j = j + 2; }
+                else { if (x == 34) { break; } else { j = j + 1; } }
+            }
+            if (depth == 1) {
+                i64 k = json_skip_ws(js, jl, j + 1);
+                if (k < jl) {
+                    if (js[k] == 58) {
+                        if (j - s0 == kl) {
+                            i64 m = 0; i64 same = 1;
+                            while (m < kl) { if (js[s0 + m] != key[m]) { same = 0; } m = m + 1; }
+                            if (same != 0) { return json_skip_ws(js, jl, k + 1); }
+                        }
+                    }
+                }
+            }
+            i = j + 1;
+        } else {
+            if (c == 123) { depth = depth + 1; }
+            else { if (c == 91) { depth = depth + 1; } else {
+                if (c == 125) { depth = depth - 1; }
+                else { if (c == 93) { depth = depth - 1; } }
+            } }
+            i = i + 1;
+        }
+    }
+    return -1;
+}
+
+/* Start index of element `idx` inside the array whose '[' is at arr_vs, or -1. */
+i64 json_array_get(byte* js, i64 jl, i64 arr_vs, i64 idx) {
+    i64 i = arr_vs;
+    while (i < jl) {
+        i64 c = js[i];
+        if (c == 91) { i = i + 1; break; }
+        i = i + 1;
+    }
+    i = json_skip_ws(js, jl, i);
+    i64 cur = 0;
+    while (i < jl) {
+        if (js[i] == 93) { return -1; }
+        if (cur == idx) { return i; }
+        i = json_value_end(js, jl, i);
+        i = json_skip_ws(js, jl, i);
+        if (i < jl) { if (js[i] == 44) { i = i + 1; } }
+        i = json_skip_ws(js, jl, i);
+        cur = cur + 1;
+    }
+    return -1;
+}
+
+/* If field `key` is a string, copy its (unescaped) contents into out and return
+ * the length; otherwise return -1. */
+i64 json_field_str(byte* js, i64 jl, byte* key, i64 kl, byte* out) {
+    i64 vs = json_find_field(js, jl, key, kl);
+    if (vs < 0) { return -1; }
+    if (js[vs] != 34) { return -1; }
+    i64 i = vs + 1;
+    i64 o = 0;
+    while (i < jl) {
+        i64 c = js[i];
+        if (c == 92) { i = i + 1; if (i < jl) { out[o] = js[i]; o = o + 1; } }
+        else { if (c == 34) { break; } else { out[o] = c; o = o + 1; } }
+        i = i + 1;
+    }
+    return o;
+}
+
+/* If field `key` is an integer, return it; otherwise return -1. */
+i64 json_field_int(byte* js, i64 jl, byte* key, i64 kl) {
+    i64 vs = json_find_field(js, jl, key, kl);
+    if (vs < 0) { return -1; }
+    i64 i = vs;
+    i64 neg = 0;
+    if (js[i] == 45) { neg = 1; i = i + 1; }
+    i64 n = 0;
+    while (i < jl) {
+        i64 c = js[i];
+        if (c < 48) { break; }
+        if (c > 57) { break; }
+        n = n * 10 + (c - 48);
+        i = i + 1;
+    }
+    if (neg != 0) { n = 0 - n; }
+    return n;
+}
+
+/* If the value at vs is a string, copy its (unescaped) contents into out and
+ * return the length; otherwise return -1. */
+i64 json_str_at(byte* js, i64 jl, i64 vs, byte* out) {
+    if (vs < 0) { return -1; }
+    if (vs >= jl) { return -1; }
+    if (js[vs] != 34) { return -1; }
+    i64 i = vs + 1;
+    i64 o = 0;
+    while (i < jl) {
+        i64 c = js[i];
+        if (c == 92) { i = i + 1; if (i < jl) { out[o] = js[i]; o = o + 1; } }
+        else { if (c == 34) { break; } else { out[o] = c; o = o + 1; } }
+        i = i + 1;
+    }
+    return o;
+}

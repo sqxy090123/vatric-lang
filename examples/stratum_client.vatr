@@ -1,0 +1,67 @@
+/* stratum_client.vatr -- minimal stratum client: subscribe -> authorize ->
+ * mining.notify parse, against a mock pool at 127.0.0.1:<port> (port argv[1]).
+ *
+ * It does NOT compute real work (no job hashing/submit) -- that is a later
+ * application-layer Batch. This proves the protocol flow + JSON field
+ * extraction end to end on C/x86; the VM rejects it (network externs).
+ *
+ * Checksum on exit (see tests/test_stratum.sh): extranonce1 len + job_id len +
+ * their first bytes + authorized flag. With the mock pool's fixed replies this
+ * is 189.
+ */
+use "../stdlib/net.vatr" as net;
+use "../stdlib/stratum.vatr" as strat;
+
+i64 vatr_atoi(byte* s) {
+    i64 n = 0; i64 i = 0;
+    while (s[i] != 0) { if (s[i] > 47) { if (s[i] < 58) { n = n * 10 + (s[i] - 48); } } i = i + 1; }
+    return n;
+}
+
+/* Read one '\n'-terminated line. Reading one byte at a time keeps any extra
+ * buffered bytes in the kernel socket buffer, so coalesced replies still split
+ * correctly across successive calls. */
+i64 recv_line(i64 fd, byte* buf, i64 maxlen) {
+    i64 n = 0;
+    while (n < maxlen - 1) {
+        byte c;
+        i64 r = net::sock_recv(fd, &c, 1);
+        if (r <= 0) { break; }
+        if (c == 10) { break; }
+        if (c != 13) { buf[n] = c; n = n + 1; }
+    }
+    buf[n] = 0;
+    return n;
+}
+
+i64 main(i64 argc, byte** argv) {
+    i64 port = 0;
+    if (argc >= 2) { port = vatr_atoi(argv[1]); }
+    byte* host = "127.0.0.1";
+    i64 fd = net::tcp_connect(host, 9, port);
+    if (fd < 0) { return 250; }
+
+    byte* req = malloc(512);
+    byte* resp = malloc(4096);
+    byte* en = malloc(64);
+    byte* jid = malloc(64);
+
+    i64 n = strat::stratum_subscribe_json(req, 1);
+    net::sock_send(fd, req, n);
+    i64 r = recv_line(fd, resp, 4096);
+    i64 enl = strat::stratum_extranonce1(resp, r, en);
+
+    byte* user = "wallet";
+    n = strat::stratum_authorize_json(req, 2, user, 6, "", 0);
+    net::sock_send(fd, req, n);
+    r = recv_line(fd, resp, 4096);
+    i64 ok = strat::stratum_authorized(resp, r);
+
+    r = recv_line(fd, resp, 4096);
+    i64 jidl = strat::stratum_notify_field(resp, r, 0, jid);
+
+    net::sock_close(fd);
+    if (enl < 0) { return 252; }
+    if (jidl < 0) { return 253; }
+    return (enl + jidl + en[0] + jid[0] + ok) & 0xFF;
+}

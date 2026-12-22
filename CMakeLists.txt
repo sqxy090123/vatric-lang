@@ -154,6 +154,10 @@ add_test(NAME net
 add_test(NAME u32_slot
     COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_u32_slot.sh
     $<TARGET_FILE:vatricc> $<TARGET_FILE:vatrvm>)
+# Batch 109: stratum client (subscribe/authorize/notify JSON parse) on C/x86; VM rejects.
+add_test(NAME stratum
+    COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_stratum.sh
+    $<TARGET_FILE:vatricc> $<TARGET_FILE:vatrvm>)
 
 # Batch 95 (#5): [byte;N] small-element arrays on the C backend match x86.
 add_test(NAME byte_array
