@@ -134,6 +134,12 @@ add_test(NAME vm_slots
     COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_vm_slots.sh
     $<TARGET_FILE:vatricc> $<TARGET_FILE:vatrvm>)
 
+# Batch 105: `#unroll(N)` guarded unroll (remainder/break/continue) on C/x86/VM;
+# the C bootstrap seed must reject the directive rather than miscompile it.
+add_test(NAME unroll
+    COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_unroll.sh
+    $<TARGET_FILE:vatricc> $<TARGET_FILE:vatrvm>)
+
 # Batch 95 (#5): [byte;N] small-element arrays on the C backend match x86.
 add_test(NAME byte_array
     COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_byte_array.sh

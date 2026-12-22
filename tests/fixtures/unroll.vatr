@@ -1,0 +1,23 @@
+/* #unroll(N) semantics: the guarded unroll must be equivalent to the plain
+ * loop for a divisible trip count, a remainder, `break`, and `continue`.
+ *   - 0..9 sum                         = 45   (#unroll(4), 10 = 2*4 + 2 rem)
+ *   - 0..4 sum then break at i==5      = 10
+ *   - odd 1..15 sum (continue evens)   = 64
+ * total = 119 -> exit code 119.
+ */
+u32 main() {
+    i64 s = 0;
+    i64 i = 0;
+    #unroll(4)
+    while (i < 10) { s = s + i; i = i + 1; }
+
+    i64 j = 0;
+    #unroll(4)
+    while (j < 16) { if (j == 5) { break; } s = s + j; j = j + 1; }
+
+    i64 k = 0;
+    #unroll(4)
+    while (k < 16) { k = k + 1; if (k % 2 == 0) { continue; } s = s + k; }
+
+    return s as u32;
+}
