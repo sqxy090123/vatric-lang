@@ -150,6 +150,11 @@ add_test(NAME net
     COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_net.sh
     $<TARGET_FILE:vatricc> $<TARGET_FILE:vatrvm>)
 
+# Batch 108 (#16): portable idiom for non-byte scalar heap arrays (malloc count*8).
+add_test(NAME u32_slot
+    COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_u32_slot.sh
+    $<TARGET_FILE:vatricc> $<TARGET_FILE:vatrvm>)
+
 # Batch 95 (#5): [byte;N] small-element arrays on the C backend match x86.
 add_test(NAME byte_array
     COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_byte_array.sh

@@ -1,0 +1,14 @@
+/* TECH_DEBT #16 portable idiom: a non-byte scalar heap array must be sized
+ * `count * 8` (native/VM use 8-byte slots; C packs 4 and over-allocates).
+ * Sum of (3*i+1) for i in 0..99 = 14950 -> & 0xFF = 102. */
+u32 main() {
+    i64 n = 100;
+    u32* a = malloc(n * 8);
+    i64 i = 0;
+    while (i < n) { a[i] = i * 3 + 1; i = i + 1; }
+    i64 s = 0;
+    i = 0;
+    while (i < n) { s = s + a[i]; i = i + 1; }
+    free(a);
+    return (s & 0xFF);
+}
