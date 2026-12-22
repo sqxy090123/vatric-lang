@@ -17111,15 +17111,21 @@ void emit_x86_ir_func_ra(Out* o, IRFunc* f, FuncDecl* fd) {
             if (o2 == 8 || o2 == 9) {
                 u8 us = 0;
                 if (o2 == 9) { us = x_ty_is_unsigned(st[np + nl + a]); }
-                out_str(o, "    mov rdx, ");
-                ir_pop(o, ra, aoff);
-                out_str(o, "\n    mov rcx, ");
-                ir_pop(o, rb2, boff);
-                if (o2 == 8) { out_str(o, "\n    shl rdx, cl\n"); }
-                else { if (us != 0) { out_str(o, "\n    shr rdx, cl\n"); } else { out_str(o, "\n    sar rdx, cl\n"); } }
-                if (tu != 0) { out_str(o, "    mov edx, edx\n"); }
-                if (rd < 12) { out_str(o, "    mov "); ir_pop(o, rd, 0); out_str(o, ", rdx\n"); }
-                else { out_str(o, "    mov [rbp - "); out_u64(o, doff); out_str(o, "], rdx\n"); }
+                if (rd < 12) {
+                    
+
+                    out_str(o, "    mov rcx, "); ir_pop(o, rb2, boff);
+                    if (rd != ra) { out_str(o, "\n    mov "); ir_pop(o, rd, 0); out_str(o, ", "); ir_pop(o, ra, aoff); }
+                    if (o2 == 8) { out_str(o, "\n    shl "); } else { if (us != 0) { out_str(o, "\n    shr "); } else { out_str(o, "\n    sar "); } }
+                    ir_pop(o, rd, 0); out_str(o, ", cl\n");
+                    if (tu != 0) { out_str(o, "    mov "); out_str(o, ir_regname32(rd)); out_str(o, ", "); out_str(o, ir_regname32(rd)); out_str(o, "\n"); }
+                } else {
+                    out_str(o, "    mov rcx, "); ir_pop(o, rb2, boff);
+                    out_str(o, "\n    mov rdx, "); ir_pop(o, ra, aoff);
+                    if (o2 == 8) { out_str(o, "\n    shl rdx, cl\n"); } else { if (us != 0) { out_str(o, "\n    shr rdx, cl\n"); } else { out_str(o, "\n    sar rdx, cl\n"); } }
+                    if (tu != 0) { out_str(o, "    mov edx, edx\n"); }
+                    out_str(o, "    mov [rbp - "); out_u64(o, doff); out_str(o, "], rdx\n");
+                }
             } else if (o2 == 4 || o2 == 5) {
                 out_str(o, "    mov rax, "); ir_pop(o, ra, aoff);
                 out_str(o, "\n    mov rcx, "); ir_pop(o, rb2, boff);
@@ -17129,17 +17135,27 @@ void emit_x86_ir_func_ra(Out* o, IRFunc* f, FuncDecl* fd) {
                 if (rd < 11) { out_str(o, "    mov "); ir_pop(o, rd, 0); out_str(o, ", rax\n"); }
                 else { out_str(o, "    mov [rbp - "); out_u64(o, doff); out_str(o, "], rax\n"); }
             } else if (o2 >= 13) {
-                out_str(o, "    mov rdx, "); ir_pop(o, ra, aoff);
-                out_str(o, "\n    cmp rdx, "); ir_pop(o, rb2, boff);
-                if (o2 == 13) { out_str(o, "\n    sete dl\n"); }
-                else if (o2 == 14) { out_str(o, "\n    setne dl\n"); }
-                else if (o2 == 15) { out_str(o, "\n    setl dl\n"); }
-                else if (o2 == 16) { out_str(o, "\n    setle dl\n"); }
-                else if (o2 == 17) { out_str(o, "\n    setg dl\n"); }
-                else { out_str(o, "\n    setge dl\n"); }
-                out_str(o, "    movzx rdx, dl\n");
-                if (rd < 12) { out_str(o, "    mov "); ir_pop(o, rd, 0); out_str(o, ", rdx\n"); }
-                else { out_str(o, "    mov [rbp - "); out_u64(o, doff); out_str(o, "], rdx\n"); }
+                
+
+                if (ra < 12) {
+                    out_str(o, "    cmp "); ir_pop(o, ra, 0); out_str(o, ", "); ir_pop(o, rb2, boff); out_str(o, "\n");
+                } else {
+                    out_str(o, "    mov rcx, [rbp - "); out_u64(o, aoff);
+                    out_str(o, "]\n    cmp rcx, "); ir_pop(o, rb2, boff); out_str(o, "\n");
+                }
+                byte* cc = "sete";
+                if (o2 == 14) { cc = "setne"; }
+                else if (o2 == 15) { cc = "setl"; }
+                else if (o2 == 16) { cc = "setle"; }
+                else if (o2 == 17) { cc = "setg"; }
+                else if (o2 >= 18) { cc = "setge"; }
+                if (rd < 12) {
+                    out_str(o, "    "); out_str(o, cc); out_str(o, " "); out_str(o, ir_regname8(rd)); out_str(o, "\n");
+                    out_str(o, "    movzx "); out_str(o, ir_regname(rd)); out_str(o, ", "); out_str(o, ir_regname8(rd)); out_str(o, "\n");
+                } else {
+                    out_str(o, "    "); out_str(o, cc); out_str(o, " cl\n    movzx rcx, cl\n");
+                    out_str(o, "    mov [rbp - "); out_u64(o, doff); out_str(o, "], rcx\n");
+                }
             } else {
                 
                 byte* ins = "add";
@@ -17163,6 +17179,23 @@ void emit_x86_ir_func_ra(Out* o, IRFunc* f, FuncDecl* fd) {
             }
         } else if (op == 4) {
             
+            u8 direct = 0;
+            if (rd < 12) {
+                if (ra < 12) {
+                    if (rb2 < 12) {
+                        if (im == 1 || im == 2 || im == 4 || im == 8) { direct = 1; }
+                    }
+                }
+            }
+            if (direct != 0) {
+                
+
+                out_str(o, "    mov ");
+                if (tu != 0) { out_str(o, ir_regname32(rd)); } else { out_str(o, ir_regname(rd)); }
+                out_str(o, ", ["); ir_pop(o, ra, 0); out_str(o, " + "); ir_pop(o, rb2, 0);
+                if (im != 1) { out_str(o, "*"); out_i64(o, im); }
+                out_str(o, "]\n");
+            } else {
             out_str(o, "    mov rdx, ");
             ir_pop(o, ra, aoff);
             out_str(o, "\n    mov rcx, ");
@@ -17188,6 +17221,7 @@ void emit_x86_ir_func_ra(Out* o, IRFunc* f, FuncDecl* fd) {
             } else {
                 out_str(o, "    mov [rbp - "); out_u64(o, doff); out_str(o, "], rdx\n");
             }
+            }
         } else if (op == 5) {
             
 
@@ -17197,6 +17231,18 @@ void emit_x86_ir_func_ra(Out* o, IRFunc* f, FuncDecl* fd) {
             if (o2 < nv) { o2off = soff[np + nl + o2]; }
             u8 vu = 0;
             if (o2 < nv) { vu = ir_tu32(st[np + nl + o2]); }
+            u8 sdirect = 0;
+            if (ra < 12) { if (rb2 < 12) { if (ro2 < 12) {
+                if (im == 1 || im == 2 || im == 4 || im == 8) { sdirect = 1; }
+            } } }
+            if (sdirect != 0) {
+                
+                out_str(o, "    mov ["); ir_pop(o, ra, 0); out_str(o, " + "); ir_pop(o, rb2, 0);
+                if (im != 1) { out_str(o, "*"); out_i64(o, im); }
+                out_str(o, "], ");
+                if (vu != 0) { out_str(o, ir_regname32(ro2)); } else { out_str(o, ir_regname(ro2)); }
+                out_str(o, "\n");
+            } else {
             out_str(o, "    mov rdx, ");
             ir_pop(o, ra, aoff);
             out_str(o, "\n    mov rcx, ");
@@ -17212,6 +17258,7 @@ void emit_x86_ir_func_ra(Out* o, IRFunc* f, FuncDecl* fd) {
                 out_str(o, "    mov rcx, [rbp - "); out_u64(o, o2off); out_str(o, "]\n    mov [rdx], ");
                 if (vu != 0) { out_str(o, "ecx"); } else { out_str(o, "rcx"); }
                 out_str(o, "\n");
+            }
             }
         } else if (op == 6) {
             ir_lbl(o, fd, o2); out_str(o, ":\n");
