@@ -1,0 +1,64 @@
+# FEATURE_AUDIT — Vatric 优化/特性有效性审计 (Batch 114)
+
+本审计对编译器与后端中的每个优化/特性，在**适用负载**上做「启用 vs 禁用」对照，
+判定其状态：**有效 / 摆设 / 帮倒忙 / TBD / 无法独立审计**。
+
+## 方法
+
+- 工具链：用 `build/vatricc` 构建 mother 自举编译器一次，之后用同一 mother 生成各变体。
+- 后端：x86-64 native（`VATR_TARGET=x86`）+ C（`VATR_TARGET=c` → `gcc -O3`）作参照。
+- 开关：`VATR_OPT=0|3|4`、`VATR_RA=1`（其余隐式特性见各项说明）。
+- 计时：同机 Release，`date +%s%N`，**中位 5 次**；校验和用进程 exit code 校验一致。
+- 机器：2 核；CPU 支持 `aes/sha_ni/avx2/avx512f`；gcc 12.2。
+
+## 核心矩阵（x86 native，ms，中位 5）
+
+| 负载 | opt0 | opt3 | opt4 | RA(opt3) | C-O3 | calls(opt0→opt3) | s_lines(opt0→opt3→RA) |
+|---|---|---|---|---|---|---|---|
+| sha256_bench (200k) | 231 | 234 | 231 | 231 | 78 | 6→6 | 1450→1450→1437 |
+| aes_bench (100k) | 355 | 312 | 312 | 312 | 65 | 21→13 | 1688→1742→1742 |
+| blake2b_bench (100k) | 102 | 51 | 51 | 51 | 19 | 11→2 | 1206→1496→1482 |
+| randomx (K=65536) | 175 | 175 | 175 | 175 | 53 | 15→14 | 7219→7193→7048 |
+
+关键观察：**opt0→opt3 只在含可内联小函数的负载上有效（blake2b/aes）；opt4==opt3（不动点）；RA 对所有负载 perf 无变化。**
+
+## 状态总表
+
+| # | Feature | 状态 | 关键数据 |
+|---|---|---|---|
+| 1 | opt3 内联（single-use / 小函数） | **有效（blake2b/aes）/ 摆设（randomx/sha256）** | blake2b 102→51ms(-50%,calls 11→2)；aes 355→312(-12%,calls 21→13)；randomx 175→175；sha256 231→231（rotr 在 opt0 已内联） |
+| 2 | opt3 常量折叠 / DCE | **有效（始终生效）** | `2+3*4-1` → `mov rax,13`（opt0 即折叠）；`optimize_program` 所有 opt 级都跑，无法关闭对照 |
+| 3 | opt3 CTFE（pure function） | **摆设（本批负载未触发）** | 仅 `opt>=3 && 程序含 pure fn`；四个 bench 均无 pure fn → 不触发 |
+| 4 | opt3 branch-leaf 内联 | **有效（blake2b/aes，与#1合并）** | 仅 `opt>=3`；收益计入 opt0→opt3 差异，无法与#1单独隔离 |
+| 5 | -O4 迭代优化 | **摆设** | opt4==opt3 全负载（51/312/231/175）；opt3 已不动点，无交叉 pass 机会 |
+| 6 | #unroll(N) | **有效但极小** | 短体微基准 19→18ms(-5%)；SHA(Batch105) 231→234 中性——循环开销非瓶颈 |
+| 7 | VATR_RA=1 线性扫描 RA | **摆设（这些负载）** | ra==opt3 全负载（231/312/51/175）；仅 s_lines 略减；randomx 动态 `r[d]` 无法分配寄存器 |
+| 8 | RA memory operand folding | **有效（sha256d,Batch100）/ 摆设（randomx）** | randomx ra mov 5953→5848(-105) 但 perf 175 不变，folding mem-op 形式=0（动态索引无折叠机会）；Batch100 sha256d 516→433ms |
+| 9 | RA coalescing | **摆设（size↓ perf flat）** | ra s_lines 略减（sha256 1450→1437），perf 不变 |
+| 10 | xmm 循环驻留 / SHA-NI（v4） | **有效** | 软件 40ms → SHA-NI 27ms（**1.48x**，sha256rnds2 命中）；Batch55 49→22 方向一致 |
+| 11 | 常量下标折叠（Batch 59） | **有效（始终生效）/ 无法独立关闭** | K 表 init 折叠为 imm 直接存储（`mov rax,1116352408`） |
+| 12 | 循环变量提升（Batch 61 caller-saved） | **有效（fires）/ 收益无法独立测量** | sha256 opt3 提升循环变量到 `r10`（r10×22）；始终开启，无对照 |
+| 13 | 指针算术缩放（Batch 70） | **摆设 / 负载不匹配** | 未发出融合 scaled 寻址（`idx_scale=0` 全负载）；元素缩放走 `imul×8`（sha256 2 处） |
+| 14 | 跳转表 | **TBD** | Batch113 实测仅值 ~9ms（55 vs 64ms），未实现 |
+| 15 | SHA-NI 内建 | **有效** | 见#10；fixture rc=191，native==C，VM 拒绝 |
+| 16 | AES-NI 内建 | **有效（路径确认）** | `aesenc×2 + aeskeygenassist×1` 发射；fixture rc=29；无专用 AES perf bench |
+| 17 | prefetch / alloc_huge | **有效（正确发射）/ perf 中性** | prefetch `prefetcht×4`（rc=0 语义保持）；alloc_huge `mov r10,0x40022`(=MAP_PRIVATE\|MAP_ANON\|MAP_HUGETLB)+回退 |
+| 18 | parallel_for | **有效** | serial 40ms → p2 21ms（**1.90x**）→ p4 20ms（2 核上限） |
+
+## 摆设 / 待办项：原因 + 修复建议
+
+- **#3 CTFE 未触发**：四个 bench 无 `pure` 函数，pass 直接跳过。→ 需构造含 pure fn 的负载（如编译期可求值的常量表）单独验证；否则维持现状。
+- **#5 -O4 摆设**：opt3 已到不动点（`ast_hash` 一轮即不变），迭代无新增机会。→ 无修复必要；保留作保险。
+- **#7 RA 摆设**：randomx 热循环 `R[d]/R[a]` 为**运行期动态索引**，无法分配寄存器；sha256/aes/blake2b 多数函数含数组/调用，RA 回退累加器（s_lines 仅微降）。Batch100 的「RA 帮倒忙（433>400）」现已持平（folding 后不再更差），仍未反超。→ 根治需消除动态索引（如按寄存器号展开，代价是分发开销，Task2 已判定不划算）或提升 RA 对数组的处理。
+- **#8 folding 对 randomx 无效**：动态索引下无 `[base+idx*scale]`/setcc 折叠机会（实测 mem-op folding 形式=0）。→ 与#7 同源；静态可展开的索引才有机会。
+- **#9 coalescing 摆设**：仅减少少量 mov/行数，perf 由内存访问而非指令数决定。→ 保留，无独立收益。
+- **#13 指针缩放未触发**：这些负载的数组元素缩放走 `imul×8 + add`，未融合进寻址。→ 检查 x86 后端 `arr[i]`（i 为循环变量）为何不降为 `[base+idx*8]`；可能是后续 lowering 覆盖或条件过严。
+- **#14 跳转表 TBD**：Batch113 已证收益 ≤15%，且 randomx 瓶颈在栈式 codegen（Vatric 178ms > gcc -O0 105ms），非分发链。→ 低优先级。
+
+## 结论
+
+- **真正有效且收益可观**：#1 内联（crypto 多小函数负载，最高 -50%）、#10/#15/#16 NI 硬件加速（1.5x）、#18 parallel_for（2 核 1.9x）。
+- **有效但收益微小/始终生效无法对照**：#2/#11/#12 常量折叠/下标折叠/循环提升、#6 #unroll。
+- **摆设**：#3 CTFE（无负载）、#5 -O4（不动点）、#7/#8/#9 RA 系（动态索引/内存受限）。
+- **帮倒忙**：本批未发现（RA 已从历史 -8% 翻正为持平）。
+- **最大机会**：randomx/sha256 的 x86 native 落后 C 达 3~3.6x，根因是**栈式 accumulator codegen**（比 gcc -O0 还慢），非任何单点优化。这是下一个真正的大杠杆（需 RA/寄存器分配质量提升，属独立大批次）。
