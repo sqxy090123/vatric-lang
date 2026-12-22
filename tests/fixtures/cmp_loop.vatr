@@ -1,0 +1,9 @@
+/* Batch 116: the only comparison is the while condition, so after the
+ * comparison-to-branch peephole the emitted code must contain NO setcc (the
+ * 0/1 materialization is fused away) and an inverse conditional jump. */
+i64 main() {
+    i64 s = 0;
+    i64 i = 0;
+    while (i < 1000) { s = s + i; i = i + 1; }
+    return s & 255;
+}

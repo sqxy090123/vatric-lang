@@ -5141,6 +5141,96 @@ void emit_x86_ir_func_ra(ce::Out* o, ir::IRFunc* f, ast::FuncDecl* fd) {
  * Batch 90 B3: with `ra` set (VATR_RA=1), a function whose IR is applicable is
  * emitted by the stack-slot IR emitter; every other function still uses the
  * accumulator emitter, so unsupported functions are unaffected. */
+/* ---- Batch 116: comparison-to-branch peephole --------------------------
+ * The accumulator emitter materializes every comparison as a 0/1 in rax
+ * (`cmp; set<cc> al; movzx rax, al`) and, when that comparison is an if/while
+ * (or `&&` lhs) condition, appends `test rax, rax; jz .L<n>`. rax is dead after
+ * that branch (the branch target / fall-through body always writes rax first),
+ * so the five-line sequence fuses into one conditional jump on the INVERSE
+ * condition:
+ *     cmp rax, X            cmp rax, X
+ *     set<cc> al            j<inv> .L<n>      (rax left undefined = dead here)
+ *     movzx rax, al   ->
+ *     test rax, rax
+ *     jz .L<n>
+ * Pure, semantics-preserving text rewrite of the finished .text; saves ~3
+ * instructions per loop/branch condition. Only fires on the exact sequence, so
+ * a comparison whose 0/1 result is stored (not branched) is left untouched. */
+u64 x_pe_nl(byte* d, u64 len, u64 p) {
+    while (p < len) { if (d[p] == 10) { return p + 1; } p = p + 1; }
+    return len;
+}
+/* 1 iff bytes [s, e) are exactly `lit` + '\n'. */
+u8 x_pe_line(byte* d, u64 s, u64 e, byte* lit) {
+    u64 n = 0; while (lit[n] != 0) { n = n + 1; }
+    if (e - s != n + 1) { return 0; }
+    u64 k = 0; while (k < n) { if (d[s + k] != lit[k]) { return 0; } k = k + 1; }
+    if (d[s + n] != 10) { return 0; }
+    return 1;
+}
+/* 1 iff bytes [s, e) start with `lit`. */
+u8 x_pe_pre(byte* d, u64 s, u64 e, byte* lit) {
+    u64 n = 0; while (lit[n] != 0) { n = n + 1; }
+    if (e - s < n) { return 0; }
+    u64 k = 0; while (k < n) { if (d[s + k] != lit[k]) { return 0; } k = k + 1; }
+    return 1;
+}
+/* Map a `    set<cc> al\n` line [s,e) to the inverse jump mnemonic (jump when
+ * the comparison is FALSE). "" if it is not a recognized setcc line. */
+byte* x_pe_inverse(byte* d, u64 s, u64 e) {
+    u64 cc0 = s + 7;          /* after "    set" */
+    u64 l = (e - 4) - cc0;    /* e-4 strips "\n" and " al" */
+    if (l == 1) {
+        if (d[cc0] == 'e') { return "jne"; }
+        if (d[cc0] == 'l') { return "jge"; }
+        if (d[cc0] == 'g') { return "jle"; }
+    } else if (l == 2) {
+        if (d[cc0] == 'n' && d[cc0 + 1] == 'e') { return "je"; }
+        if (d[cc0] == 'l' && d[cc0 + 1] == 'e') { return "jg"; }
+        if (d[cc0] == 'g' && d[cc0 + 1] == 'e') { return "jl"; }
+    }
+    return "";
+}
+void emit_x86_peephole(ce::Out* o) {
+    byte* d = o->data;
+    u64 len = o->len;
+    byte* nd = malloc(len + 8);
+    u64 nl = 0;
+    u64 i = 0;
+    while (i < len) {
+        u8 fused = 0;
+        if (x_pe_pre(d, i, len, "    cmp rax, ") != 0) {
+            u64 e0 = x_pe_nl(d, len, i);
+            u64 e1 = x_pe_nl(d, len, e0);
+            u64 e2 = x_pe_nl(d, len, e1);
+            u64 e3 = x_pe_nl(d, len, e2);
+            u64 e4 = x_pe_nl(d, len, e3);
+            byte* inv = "";
+            if (x_pe_pre(d, e0, e1, "    set") != 0) { inv = x_pe_inverse(d, e0, e1); }
+            if (inv[0] != 0
+                && x_pe_line(d, e1, e2, "    movzx rax, al") != 0
+                && x_pe_line(d, e2, e3, "    test rax, rax") != 0
+                && x_pe_pre(d, e3, e4, "    jz .L") != 0) {
+                u64 k = i; while (k < e0) { nd[nl] = d[k]; nl = nl + 1; k = k + 1; }
+                nd[nl] = 32; nd[nl + 1] = 32; nd[nl + 2] = 32; nd[nl + 3] = 32; nl = nl + 4;
+                u64 m = 0; while (inv[m] != 0) { nd[nl] = inv[m]; nl = nl + 1; m = m + 1; }
+                nd[nl] = 32; nl = nl + 1;
+                k = e3 + 7; while (k < e4) { nd[nl] = d[k]; nl = nl + 1; k = k + 1; }
+                fused = 1;
+                i = e4;
+            }
+        }
+        if (fused == 0) {
+            u64 e = x_pe_nl(d, len, i);
+            u64 k = i; while (k < e) { nd[nl] = d[k]; nl = nl + 1; k = k + 1; }
+            i = e;
+        }
+    }
+    o->data = nd;
+    o->len = nl;
+    o->cap = len + 8;
+}
+
 void emit_x86_program(ce::Out* o, ast::Program* prog, u8 ra) {
     emit_start(o);
     u64 i = 0;
@@ -5162,6 +5252,7 @@ void emit_x86_program(ce::Out* o, ast::Program* prog, u8 ra) {
     emit_x86_print_runtime(o);
     emit_x86_rodata(o);
     emit_x86_data(o, prog);
+    emit_x86_peephole(o);
 }
 
 /* A global goes in .data when it has a CONSTANT initializer (an integer

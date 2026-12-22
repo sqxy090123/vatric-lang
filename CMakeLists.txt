@@ -162,6 +162,10 @@ add_test(NAME stratum
 add_test(NAME randomx
     COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_randomx.sh
     $<TARGET_FILE:vatricc> $<TARGET_FILE:vatrvm>)
+# Batch 116: comparison-to-branch peephole fires (no setcc for a loop condition).
+add_test(NAME cmp_branch
+    COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_cmp_branch.sh
+    $<TARGET_FILE:vatricc> $<TARGET_FILE:vatrvm>)
 
 # Batch 95 (#5): [byte;N] small-element arrays on the C backend match x86.
 add_test(NAME byte_array
