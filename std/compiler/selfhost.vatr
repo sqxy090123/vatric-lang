@@ -3906,6 +3906,52 @@ void ir_program(Arena* a, Program* p) {
     free(obuf);
 }
 
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+Stmt* unroll_expand_while(Arena* a, Expr* cond, Stmt** body, u64 nbody, i64 nfac) {
+    if (nfac < 2) { return new_while(a, cond, body, nbody); }
+    u64 unfac = 0;
+    i64 tc = 0;
+    while (tc < nfac) { unfac = unfac + 1; tc = tc + 1; }
+    u64 cap = nbody * 2 * unfac + 8;
+    Stmt** out = arena_alloc(a, cap * 8);
+    u64 n = 0;
+    i64 copy = 1;
+    while (copy <= nfac) {
+        if (copy > 1) {
+            Stmt** eb = arena_alloc(a, 8);
+            eb[0] = new_break(a);
+            out[n] = new_if(a, cond, 0, 0, eb, 1);
+            n = n + 1;
+        }
+        out[n] = new_block(a, body, nbody);
+        n = n + 1;
+        copy = copy + 1;
+    }
+    return new_while(a, cond, out, n);
+}
+
 /* ==== end ast ==== */
 
 /* ==== begin parser (std/parser/parser.vatr) ==== */
@@ -3952,19 +3998,11 @@ struct Parser {
     i64 pending_gt;  
 
     u64 pending_pure; 
-    
-
-
-    Stmt** unroll_stmt;
-    i64* unroll_factor;
-    u64 nunroll;
-    u64 unroll_cap;
 }
 
 Parser* parser_new(Arena* a, VecToken* toks) {
     
-
-    Parser* p = arena_alloc(a, 192);
+    Parser* p = arena_alloc(a, 128);
     p->toks = toks;
     p->pos = 0;
     p->a = a;
@@ -3977,11 +4015,6 @@ Parser* parser_new(Arena* a, VecToken* toks) {
     p->cvals = arena_alloc(a, ccap0 * 8);
     p->nc = 0;
     p->ccap = ccap0;
-    u64 ucap0 = 256;
-    p->unroll_stmt = arena_alloc(a, ucap0 * 8);
-    p->unroll_factor = arena_alloc(a, ucap0 * 8);
-    p->nunroll = 0;
-    p->unroll_cap = ucap0;
     p->used_sizeof = 0;
     p->pending_gt = 0;
     p->err = "";
@@ -5031,10 +5064,12 @@ Stmt* parse_stmt(Parser* p) {
         if (factor == 0) { p_error(p, "#unroll factor must be a positive integer literal", dn); return 0; }
         Stmt* loop = parse_stmt(p);
         if (p->failed != 0 || loop == 0) { return 0; }
-        if (p->nunroll < p->unroll_cap) {
-            p->unroll_stmt[p->nunroll] = loop;
-            p->unroll_factor[p->nunroll] = factor;
-            p->nunroll = p->nunroll + 1;
+        
+
+
+        match (*loop) {
+            Stmt::WhileStmt(c, wb, wnb) => { return unroll_expand_while(p->a, c, wb, wnb, factor); }
+            _ => { }
         }
         return loop;
     }
@@ -18271,6 +18306,10 @@ i32 main() {
 
 
     infer_var_types(&a, prog);
+
+    
+
+
 
     
 

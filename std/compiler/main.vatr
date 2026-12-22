@@ -724,6 +724,10 @@ i32 main() {
      * init is still a Call. No-op when there is no such decl. */
     ast::infer_var_types(&a, prog);
 
+    /* 2c.0b2) Batch 105: #unroll(N) loops are expanded by the parser at the
+     * point of the directive (see parse_stmt), so no post-parse pass is needed
+     * here. */
+
     /* 2c.0c) Batch 74: main is either `i64 main()` or `i64 main(i64 argc,
      * byte** argv)`. Reject any other arity with a clear error (otherwise the C
      * backend emits an invalid main and the failure surfaces inside gcc). */

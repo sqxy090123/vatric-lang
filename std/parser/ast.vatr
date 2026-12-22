@@ -3294,3 +3294,49 @@ void ir_program(mem::Arena* a, Program* p) {
     __vatr_print(obuf);
     free(obuf);
 }
+
+/* ====================================================================
+ * Batch 105: #unroll(N) expansion.
+ *
+ * Called from the parser right after it parses a `#unroll(N)` loop, so the
+ * expansion happens at the point of the directive (no pointer side-table, no
+ * separate pass). A `while(cond){ body }` becomes:
+ *
+ *   while(cond){ {body} if(cond){}else{break} {body} ... {body} }   (N copies)
+ *
+ * Each copy is wrapped in its own block so local declarations inside the body
+ * are scoped per copy (no redeclaration in the shared loop scope). The guard
+ * `if(cond){}else{break}` between copies (except after the last) stops the
+ * batch as soon as cond turns false, so the unrolled loop is correct for ANY
+ * trip count -- the remainder is handled by the guard, not by requiring
+ * N | trip_count. The body must not contain a user `break`/`continue` (step 2
+ * scope); the only break is the added guard's.
+ *
+ * Sub-trees are SHARED, not deep-copied: infer_var_types runs later and only
+ * mutates VarDecl in place (idempotently), and every backend only reads the
+ * AST, so aliasing a body statement into several block copies is safe.
+ * ==================================================================== */
+
+/* Expand one `#unroll(N)` while loop into its guarded, block-wrapped form. */
+Stmt* unroll_expand_while(mem::Arena* a, Expr* cond, Stmt** body, u64 nbody, i64 nfac) {
+    if (nfac < 2) { return new_while(a, cond, body, nbody); }
+    u64 unfac = 0;
+    i64 tc = 0;
+    while (tc < nfac) { unfac = unfac + 1; tc = tc + 1; }
+    u64 cap = nbody * 2 * unfac + 8;
+    Stmt** out = mem::arena_alloc(a, cap * 8);
+    u64 n = 0;
+    i64 copy = 1;
+    while (copy <= nfac) {
+        if (copy > 1) {
+            Stmt** eb = mem::arena_alloc(a, 8);
+            eb[0] = new_break(a);
+            out[n] = new_if(a, cond, 0, 0, eb, 1);
+            n = n + 1;
+        }
+        out[n] = new_block(a, body, nbody);
+        n = n + 1;
+        copy = copy + 1;
+    }
+    return new_while(a, cond, out, n);
+}
