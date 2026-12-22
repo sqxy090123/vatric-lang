@@ -1,0 +1,32 @@
+/* stratum_demo.vatr -- minimal TCP client exercising stdlib/net.vatr.
+ *
+ * Connects to 127.0.0.1:<port> (port from argv[1]), sends "hello\n", reads one
+ * response chunk, and returns its first byte as the exit code. The full stratum
+ * JSON protocol is an application-layer concern left for later; this only
+ * proves tcp_connect / sock_send / sock_recv work end to end.
+ *
+ * Build (native): VATR_TARGET=x86 ... ; run with the port of a listening server.
+ * The VM rejects this program (network `extern`s are outside its sandbox).
+ */
+use "../stdlib/net.vatr" as net;
+
+i64 vatr_atoi(byte* s) {
+    i64 n = 0; i64 i = 0;
+    while (s[i] != 0) { if (s[i] > 47) { if (s[i] < 58) { n = n * 10 + (s[i] - 48); } } i = i + 1; }
+    return n;
+}
+
+i64 main(i64 argc, byte** argv) {
+    i64 port = 0;
+    if (argc >= 2) { port = vatr_atoi(argv[1]); }
+    byte* host = "127.0.0.1";
+    i64 fd = net::tcp_connect(host, 9, port);
+    if (fd < 0) { return 250; }
+    byte* msg = "hello\n";
+    net::sock_send(fd, msg, 6);
+    byte* buf = malloc(64);
+    i64 n = net::sock_recv(fd, buf, 64);
+    net::sock_close(fd);
+    if (n <= 0) { return 251; }
+    return buf[0] & 0xFF;
+}
