@@ -53,3 +53,35 @@ then performance. Items blocked by the "don't touch `src/`" policy are marked
   slots). No src/ change was needed; this batch only added the `vm_slots` guard
   for >255 slots. The genuine remaining gap is the C-seed `--backend=vm` path
   (#13: no structs / no local arrays).
+
+## Feature 适用范围 / 已知失效场景 (Batch 115)
+
+Batch 114 审计（`FEATURE_AUDIT.md`）后的冻结决策。原则：每个 feature 必须有
+"能证明生效"的测试；摆设项标注适用范围，无适用价值的计划直接 DROP。**本批
+无代码删除**——5 项"摆设"均非死代码（各有正确性/生效测试；RA 被 selfhost 引用
+且为 opt-in）。
+
+| Feature | 状态 | 适用范围 | 已知失效 / 无效场景 | 生效证明 |
+|---|---|---|---|---|
+| CTFE (`pure`) | 保留 | 含 pure fn 的程序，opt>=3 | 无 pure fn 的程序不触发（多数 benchmark） | `test_ctfe.sh`：fold 成常量、main 内无调用 |
+| -O4 迭代 | 保留（安全网） | 有交叉 pass 机会的大程序 | opt3 已不动点时 `-O4==-O3`（当前全部负载） | `test_o4.sh`：-O3==-O4 幂等、收敛 |
+| VATR_RA=1 / folding / coalescing | 保留（opt-in，默认关） | 静态可展开索引的标量循环 | 运行期动态索引（randomx `R[d]`）无法分配寄存器→持平；动态索引无 folding 机会 | `test_ir_ra.sh` / `test_ir_ra_arrays.sh`：off==on==C |
+| 跳转表 (#14) | **DROP** | — | dispatch 仅占 ~9ms（Batch113：55 vs 64ms）；randomx 瓶颈是栈式 codegen 非分发链 | 不实现（无收益） |
+
+RA 删除与否存在分歧：见 Batch 115 报告。当前建议**保留**（正确性已测、opt-in、
+folding 在 sha256d 上 496→357 mov 有效），删除由用户拍板。
+
+## Feature 准入规则 (Batch 115)
+
+防止"下一个摆设"的制度化门槛：
+
+1. **新 feature 合并前必须同时附带**：(a) 正确性测试（三后端校验和一致 / KAT）；
+   (b) **生效证明**——能证明"启用后确实做了事"的测试。例如 CTFE 断言 fold 成
+   常量且无调用、-O4 断言 `-O3==-O4` 幂等、RA 断言 `off==on==C`（若声称提速则
+   再断言指令/mov 数下降）。**仅"结果正确"不足以证明 feature 生效。**
+2. **无生效证明的 feature 不得合并**；默认关的 opt-in 试验性 feature 例外，但须
+   在此登记"试验性 / 无性能收益"。
+3. **已有 feature 每个大版本 review 一次**（重跑 `FEATURE_AUDIT` 矩阵）；在声称
+   负载上无收益的摆设降级为 opt-in 或 DROP，并在上表登记。
+4. **删除纪律**：删除前先 `grep` 确认无依赖、移除其测试、跑全门禁（三自举 +
+   CTest）。
