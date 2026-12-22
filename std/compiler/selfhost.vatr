@@ -129,7 +129,7 @@ enum TokenKind {
     PLUS, MINUS, STAR, SLASH, PERCENT, SEMI, EQUAL,
     EQEQ, NEQ, LT, LE, GT, GE, SHL, SHR,
     COMMA, AMP, PIPE, CARET, ARROW, LBRACKET, RBRACKET, DOT, COLON, SCOPE,
-    ANDAND, OROR, TILDE, BANG, EOF
+    ANDAND, OROR, TILDE, BANG, HASH, EOF
 }
 
 
@@ -195,6 +195,7 @@ TokenKind punct_kind(u8 c) {
     if (c == '.') { return TokenKind::DOT; }
     if (c == ':') { return TokenKind::COLON; }
     if (c == '~') { return TokenKind::TILDE; }
+    if (c == '#') { return TokenKind::HASH; }
     return TokenKind::EOF;
 }
 
@@ -213,6 +214,7 @@ byte* punct_text(u8 c) {
     if (c == ';') { return ";"; }
     if (c == '=') { return "="; }
     if (c == ',') { return ","; }
+    if (c == '#') { return "#"; }
     return "";
 }
 
@@ -3950,11 +3952,19 @@ struct Parser {
     i64 pending_gt;  
 
     u64 pending_pure; 
+    
+
+
+    Stmt** unroll_stmt;
+    i64* unroll_factor;
+    u64 nunroll;
+    u64 unroll_cap;
 }
 
 Parser* parser_new(Arena* a, VecToken* toks) {
     
-    Parser* p = arena_alloc(a, 128);
+
+    Parser* p = arena_alloc(a, 192);
     p->toks = toks;
     p->pos = 0;
     p->a = a;
@@ -3967,6 +3977,11 @@ Parser* parser_new(Arena* a, VecToken* toks) {
     p->cvals = arena_alloc(a, ccap0 * 8);
     p->nc = 0;
     p->ccap = ccap0;
+    u64 ucap0 = 256;
+    p->unroll_stmt = arena_alloc(a, ucap0 * 8);
+    p->unroll_factor = arena_alloc(a, ucap0 * 8);
+    p->nunroll = 0;
+    p->unroll_cap = ucap0;
     p->used_sizeof = 0;
     p->pending_gt = 0;
     p->err = "";
@@ -4992,6 +5007,37 @@ Stmt* parse_stmt(Parser* p) {
     if (p->failed != 0) { return 0; }
     p->pending_gt = 0;
     Token t = p_peek(p);
+
+    
+
+
+    if (t.kind == TokenKind::HASH) {
+        p_advance(p); 
+        Token dn = p_expect(p, TokenKind::IDENT, "expected directive name after '#'");
+        if (p->failed != 0) { return 0; }
+        if (streq(dn.value, "unroll") == 0) {
+            p_error(p, "unknown directive (only '#unroll(N)' is supported)", dn);
+            return 0;
+        }
+        p_expect(p, TokenKind::LPAREN, "expected '(' after '#unroll'");
+        Expr* fe = parse_expr(p);
+        p_expect(p, TokenKind::RPAREN, "expected ')' after '#unroll' factor");
+        if (p->failed != 0) { return 0; }
+        i64 factor = 0;
+        match (*fe) {
+            Expr::IntLit(v) => { if (v > 0) { factor = v; } }
+            _ => { }
+        }
+        if (factor == 0) { p_error(p, "#unroll factor must be a positive integer literal", dn); return 0; }
+        Stmt* loop = parse_stmt(p);
+        if (p->failed != 0 || loop == 0) { return 0; }
+        if (p->nunroll < p->unroll_cap) {
+            p->unroll_stmt[p->nunroll] = loop;
+            p->unroll_factor[p->nunroll] = factor;
+            p->nunroll = p->nunroll + 1;
+        }
+        return loop;
+    }
 
     
     if (t.kind == TokenKind::STAR) {

@@ -44,11 +44,19 @@ struct Parser {
     i64 pending_gt;  /* Batch 41: a SHR (`>>`) inside generic args supplies one
                       * '>' for the current close and leaves one owed upward. */
     u64 pending_pure; /* Batch 62: next function decl is `pure` */
+    /* Batch 105: #unroll(N) side-table. The parser records (loop Stmt*,
+     * factor); the unroll pass consumes it. Kept OUT of the WhileStmt enum so
+     * the 70+ existing pattern matches stay untouched. */
+    ast::Stmt** unroll_stmt;
+    i64* unroll_factor;
+    u64 nunroll;
+    u64 unroll_cap;
 }
 
 Parser* parser_new(mem::Arena* a, lx::VecToken* toks) {
-    /* Parser carries `depth` plus the const table: 13 words = 104 bytes. */
-    Parser* p = mem::arena_alloc(a, 128);
+    /* Parser carries `depth` plus the const table + Batch 105 unroll table:
+     * 20 words = 160 bytes; allocate 192 for headroom. */
+    Parser* p = mem::arena_alloc(a, 192);
     p->toks = toks;
     p->pos = 0;
     p->a = a;
@@ -61,6 +69,11 @@ Parser* parser_new(mem::Arena* a, lx::VecToken* toks) {
     p->cvals = mem::arena_alloc(a, ccap0 * 8);
     p->nc = 0;
     p->ccap = ccap0;
+    u64 ucap0 = 256;
+    p->unroll_stmt = mem::arena_alloc(a, ucap0 * 8);
+    p->unroll_factor = mem::arena_alloc(a, ucap0 * 8);
+    p->nunroll = 0;
+    p->unroll_cap = ucap0;
     p->used_sizeof = 0;
     p->pending_gt = 0;
     p->err = "";
@@ -1086,6 +1099,37 @@ ast::Stmt* parse_stmt(Parser* p) {
     if (p->failed != 0) { return 0; }
     p->pending_gt = 0;
     lx::Token t = p_peek(p);
+
+    /* Batch 105: `#unroll(N)` directive prefixes a loop statement. Parse the
+     * factor, then the following loop, and record (loop, factor) for the
+     * unroll pass. The loop still parses/behaves normally until step 2. */
+    if (t.kind == lx::TokenKind::HASH) {
+        p_advance(p); /* '#' */
+        lx::Token dn = p_expect(p, lx::TokenKind::IDENT, "expected directive name after '#'");
+        if (p->failed != 0) { return 0; }
+        if (lx::streq(dn.value, "unroll") == 0) {
+            p_error(p, "unknown directive (only '#unroll(N)' is supported)", dn);
+            return 0;
+        }
+        p_expect(p, lx::TokenKind::LPAREN, "expected '(' after '#unroll'");
+        ast::Expr* fe = parse_expr(p);
+        p_expect(p, lx::TokenKind::RPAREN, "expected ')' after '#unroll' factor");
+        if (p->failed != 0) { return 0; }
+        i64 factor = 0;
+        match (*fe) {
+            ast::Expr::IntLit(v) => { if (v > 0) { factor = v; } }
+            _ => { }
+        }
+        if (factor == 0) { p_error(p, "#unroll factor must be a positive integer literal", dn); return 0; }
+        ast::Stmt* loop = parse_stmt(p);
+        if (p->failed != 0 || loop == 0) { return 0; }
+        if (p->nunroll < p->unroll_cap) {
+            p->unroll_stmt[p->nunroll] = loop;
+            p->unroll_factor[p->nunroll] = factor;
+            p->nunroll = p->nunroll + 1;
+        }
+        return loop;
+    }
 
     /* dereference assignment: `*ptr = value;` */
     if (t.kind == lx::TokenKind::STAR) {
