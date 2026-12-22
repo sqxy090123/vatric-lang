@@ -4,6 +4,37 @@ All notable milestones for Vatric, a self-hosting systems language for mining
 workloads. Grouped by major phase; the internal dev log is the `## Batch N`
 sections in `README.md` and `.monkeycode/MEMORY.md`.
 
+## v1.1.0 — technical-debt clearance
+
+Focused hardening: a `.monkeycode/docs/TECH_DEBT.md` register was created and
+the correctness debts were cleared, plus a register-allocation investigation.
+
+### Correctness fixes
+- **x86 pointer arithmetic**: `int + ptr` (commutative) and `ptr - ptr`
+  (element difference) now scale like C (Batch 92).
+- **C-seed VM `u64 >>`**: emits the logical USHR for unsigned kinds (Batch 93).
+- **x86 `as` casts**: integer casts (`i32/u32/u8/i64/u64`) implemented — used to
+  emit garbage (Batch 93).
+- Verified already-correct (stale notes): VM nested-struct field copy and the
+  >255 local-slot limit (bytecode v2, u16 slots) (Batch 94).
+- **`[byte;N]` on the C backend** and **x86 member/indirect call with >6 args**
+  (Batch 95).
+- **VM indirect calls** (`CALL_INDIRECT`, function-table-index fn values) and
+  **argc/argv** to `main` (Batch 96).
+
+### Performance
+- **Memory-operand folding** in the opt-in RA emitter (`VATR_RA=1`): folds
+  operands into x86 memory-operand forms and removes scratch round-trips.
+  SHA hot-loop `mov`s drop 496→357 (below the accumulator's 474); sha256d
+  N=200k 516ms→433ms (accumulator 400–415ms). Near-parity; the default
+  accumulator path remains the shipped codegen (Batch 100).
+
+### Accepted / documented (see TECH_DEBT.md)
+- `#9` software-crypto RA: the accumulator is the shipped codegen; `VATR_RA=1`
+  is an opt-in near-parity path. `#10` module system (flat merge; same-name
+  generics across modules are a clear error). `#11` x86 scalar f64, `#12`
+  C-seed `as` in declarators, `#13`/`#14`/`#15` VM backend gaps.
+
 ## v1.0.0 — self-hosting, mining-oriented (this release)
 
 The compiler compiles itself (three independent bootstrap chains) and runs real
