@@ -170,6 +170,10 @@ add_test(NAME cmp_branch
 add_test(NAME sha256_dispatch
     COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_sha256_dispatch.sh
     $<TARGET_FILE:vatricc>)
+# Batch 118: mixed mining benchmark (randomx+sha256+blake2b+aes+4MiB) C==Vatric.
+add_test(NAME mixed
+    COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_mixed.sh
+    $<TARGET_FILE:vatricc>)
 
 # Batch 95 (#5): [byte;N] small-element arrays on the C backend match x86.
 add_test(NAME byte_array

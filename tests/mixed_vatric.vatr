@@ -1,0 +1,234 @@
+/* mixed_vatric.vatr -- Batch 118 mixed "mining" benchmark (Vatric native).
+ *
+ * Mirrors tests/mixed_c.c EXACTLY (same SplitMix64 stream, randomx ops,
+ * SHA-256 of 128 bytes, BLAKE2b-256 of 64 bytes, AES-128 of one block, 4 MiB
+ * scratchpad, FNV-1a word fold). The C and Vatric checksums must be identical.
+ *
+ * SHA-256 comes from stdlib/sha256 (auto SHA-NI / software -- same digest).
+ * BLAKE2b-256 + AES-128 are the proven single-block implementations from
+ * tests/fixtures/{blake2b,aes}.vatr. C/x86 only (SHA-NI intrinsics in the
+ * stdlib make it un-compilable on the VM).
+ *
+ * usage: mixed_vatric <seed "0x..."> [K]   prints 16-hex checksum; returns
+ * ck & 0xFF.
+ */
+use "../stdlib/sha256.vatr";
+
+/* ---- BLAKE2b-256 single-block (from tests/fixtures/blake2b.vatr) ---- */
+[u64; 16] V;
+[u64; 8]  H;
+[u64; 16] M;
+[i64; 160] SIG;
+u64 rotr(u64 x, u64 n) { return ((x >> n) & ((1 << (64 - n)) - 1)) | (x << (64 - n)); }
+void g(i64 a, i64 b, i64 c, i64 d, u64 x, u64 y) {
+    V[a] = V[a] + V[b] + x;  V[d] = rotr(V[d] ^ V[a], 32);
+    V[c] = V[c] + V[d];      V[b] = rotr(V[b] ^ V[c], 24);
+    V[a] = V[a] + V[b] + y;  V[d] = rotr(V[d] ^ V[a], 16);
+    V[c] = V[c] + V[d];      V[b] = rotr(V[b] ^ V[c], 63);
+}
+void compress(u64 t) {
+    i64 i = 0;
+    while (i < 8) { V[i] = H[i]; i = i + 1; }
+    V[8]=0x6a09e667f3bcc908; V[9]=0xbb67ae8584caa73b; V[10]=0x3c6ef372fe94f82b; V[11]=0xa54ff53a5f1d36f1;
+    V[12]=0x510e527fade682d1; V[13]=0x9b05688c2b3e6c1f; V[14]=0x1f83d9abfb41bd6b; V[15]=0x5be0cd19137e2179;
+    V[12] = V[12] ^ t;
+    V[14] = V[14] ^ 0xFFFFFFFFFFFFFFFF;
+    i64 r = 0;
+    while (r < 12) {
+        i64 bb = (r % 10) * 16;
+        g(0,4,8,12, M[SIG[bb+0]], M[SIG[bb+1]]);
+        g(1,5,9,13, M[SIG[bb+2]], M[SIG[bb+3]]);
+        g(2,6,10,14, M[SIG[bb+4]], M[SIG[bb+5]]);
+        g(3,7,11,15, M[SIG[bb+6]], M[SIG[bb+7]]);
+        g(0,5,10,15, M[SIG[bb+8]], M[SIG[bb+9]]);
+        g(1,6,11,12, M[SIG[bb+10]], M[SIG[bb+11]]);
+        g(2,7,8,13, M[SIG[bb+12]], M[SIG[bb+13]]);
+        g(3,4,9,14, M[SIG[bb+14]], M[SIG[bb+15]]);
+        r = r + 1;
+    }
+    i = 0;
+    while (i < 8) { H[i] = H[i] ^ V[i] ^ V[i + 8]; i = i + 1; }
+}
+void iv256() {
+    H[0]=0x6a09e667f3bcc908 ^ 0x01010020; H[1]=0xbb67ae8584caa73b; H[2]=0x3c6ef372fe94f82b; H[3]=0xa54ff53a5f1d36f1;
+    H[4]=0x510e527fade682d1; H[5]=0x9b05688c2b3e6c1f; H[6]=0x1f83d9abfb41bd6b; H[7]=0x5be0cd19137e2179;
+}
+
+/* ---- AES-128 single-block (from tests/fixtures/aes.vatr) ---- */
+[i64; 44] W;
+[i64; 16] STATE;
+[i64; 16] KEY;
+i64 xtime(i64 a) { a = a & 0xFF; if ((a & 0x80) != 0) { a = ((a << 1) ^ 0x1b) & 0xFF; } else { a = (a << 1) & 0xFF; } return a; }
+i64 gf3(i64 a) { return xtime(a) ^ a; }
+void sub_bytes(i64* sbox) { i64 i = 0; while (i < 16) { STATE[i] = sbox[STATE[i]]; i = i + 1; } }
+void shift_rows() {
+    [i64; 16] tmp; i64 c = 0;
+    while (c < 4) { i64 r = 0; while (r < 4) { tmp[c*4+r] = STATE[((c+r)%4)*4+r]; r = r + 1; } c = c + 1; }
+    i64 i = 0; while (i < 16) { STATE[i] = tmp[i]; i = i + 1; }
+}
+void mix_columns() {
+    i64 c = 0;
+    while (c < 4) {
+        i64 a0=STATE[c*4+0]; i64 a1=STATE[c*4+1]; i64 a2=STATE[c*4+2]; i64 a3=STATE[c*4+3];
+        STATE[c*4+0]=xtime(a0)^gf3(a1)^a2^a3;
+        STATE[c*4+1]=a0^xtime(a1)^gf3(a2)^a3;
+        STATE[c*4+2]=a0^a1^xtime(a2)^gf3(a3);
+        STATE[c*4+3]=gf3(a0)^a1^a2^xtime(a3);
+        c = c + 1;
+    }
+}
+void add_round_key(i64 rnd) {
+    i64 i = 0;
+    while (i < 16) { i64 c=i/4; i64 r=i-c*4; i64 wv=W[rnd*4+c]; STATE[i]=STATE[i]^((wv>>(24-8*r))&0xFF); i = i + 1; }
+}
+void expand_key(i64* sbox) {
+    i64 i = 0;
+    while (i < 4) { W[i]=(KEY[i*4]<<24)|(KEY[i*4+1]<<16)|(KEY[i*4+2]<<8)|KEY[i*4+3]; i = i + 1; }
+    [i64; 11] rcon = { 0x00,0x01,0x02,0x04,0x08,0x10,0x20,0x40,0x80,0x1b,0x36 };
+    i = 4;
+    while (i < 44) {
+        i64 t = W[i-1];
+        if ((i % 4) == 0) {
+            t = ((t << 8) | ((t >> 24) & 0xFF)) & 0xFFFFFFFF;
+            t = (sbox[(t>>24)&0xFF]<<24)|(sbox[(t>>16)&0xFF]<<16)|(sbox[(t>>8)&0xFF]<<8)|sbox[t&0xFF];
+            t = t ^ (rcon[i/4] << 24);
+        }
+        W[i] = W[i-4] ^ t;
+        i = i + 1;
+    }
+}
+void aes_encrypt(i64* sbox) {
+    add_round_key(0);
+    i64 rnd = 1;
+    while (rnd < 10) { sub_bytes(sbox); shift_rows(); mix_columns(); add_round_key(rnd); rnd = rnd + 1; }
+    sub_bytes(sbox); shift_rows(); add_round_key(10);
+}
+
+/* ---- PRNG + fold ---- */
+u64 sm_next(u64* st) {
+    *st = *st + 0x9E3779B97F4A7C15;
+    u64 z = *st;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EB;
+    return z ^ (z >> 31);
+}
+u64 rol64(u64 x, u64 n) { n = n & 63; if (n == 0) { return x; } return (x << n) | (x >> (64 - n)); }
+u64 ror64(u64 x, u64 n) { n = n & 63; if (n == 0) { return x; } return (x >> n) | (x << (64 - n)); }
+u64 le64(byte* h, i64 off) { u64 v = 0; i64 j = 0; while (j < 8) { u64 b = h[off+j]; v = v | (b << (8*j)); j = j + 1; } return v; }
+void fnv(u64* cp, u64 v) { *cp = (*cp ^ v) * 0x100000001b3; }
+u64 parse_num(byte* s) {
+    u64 n = 0; i64 i = 0; u64 base = 10;
+    if (s[0] == 48) { if (s[1] == 120 || s[1] == 88) { base = 16; i = 2; } }
+    while (s[i] != 0) {
+        u64 c = s[i]; u64 d = 0; u8 ok = 1;
+        if (c >= 48 && c <= 57) { d = c - 48; }
+        else if (c >= 97 && c <= 102) { d = c - 87; }
+        else if (c >= 65 && c <= 70) { d = c - 55; }
+        else { ok = 0; }
+        if (ok == 0) { break; }
+        n = n * base + d;
+        i = i + 1;
+    }
+    return n;
+}
+void print_hex(u64 v) {
+    byte* buf = malloc(18);
+    i64 i = 0;
+    while (i < 16) { u64 nib = (v >> (4 * (15 - i))) & 0xF; if (nib < 10) { buf[i] = 48 + nib; } else { buf[i] = 87 + nib; } i = i + 1; }
+    buf[16] = 10; buf[17] = 0;
+    __vatr_print(buf);
+}
+
+i64 main(i64 argc, byte** argv) {
+    if (argc < 2) { __vatr_print("usage: seed [K]\n"); return 2; }
+    u64 seed = parse_num(argv[1]);
+    i64 K = 256; if (argc >= 3) { K = parse_num(argv[2]) as i64; }
+
+    [i64; 160] siglit = {
+        0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15, 14,10,4,8,9,15,13,6,1,12,0,2,11,7,5,3,
+        11,8,12,0,5,2,15,13,10,14,3,6,7,1,9,4, 7,9,3,1,13,12,11,14,2,6,5,10,4,0,15,8,
+        9,0,5,7,2,4,10,15,14,1,11,12,6,8,3,13, 2,12,6,10,0,11,8,3,4,13,7,5,15,14,1,9,
+        12,5,1,15,14,13,4,10,0,7,6,3,9,2,8,11, 13,11,7,14,12,1,3,9,5,0,15,4,8,6,2,10,
+        6,15,14,9,11,3,0,8,12,2,13,7,1,4,10,5, 10,2,8,4,7,6,1,5,15,11,9,14,3,12,13,0 };
+    i64 i = 0;
+    while (i < 160) { SIG[i] = siglit[i]; i = i + 1; }
+    [i64; 256] SBOX = {0x63,0x7c,0x77,0x7b,0xf2,0x6b,0x6f,0xc5,0x30,0x01,0x67,0x2b,0xfe,0xd7,0xab,0x76,0xca,0x82,0xc9,0x7d,0xfa,0x59,0x47,0xf0,0xad,0xd4,0xa2,0xaf,0x9c,0xa4,0x72,0xc0,0xb7,0xfd,0x93,0x26,0x36,0x3f,0xf7,0xcc,0x34,0xa5,0xe5,0xf1,0x71,0xd8,0x31,0x15,0x04,0xc7,0x23,0xc3,0x18,0x96,0x05,0x9a,0x07,0x12,0x80,0xe2,0xeb,0x27,0xb2,0x75,0x09,0x83,0x2c,0x1a,0x1b,0x6e,0x5a,0xa0,0x52,0x3b,0xd6,0xb3,0x29,0xe3,0x2f,0x84,0x53,0xd1,0x00,0xed,0x20,0xfc,0xb1,0x5b,0x6a,0xcb,0xbe,0x39,0x4a,0x4c,0x58,0xcf,0xd0,0xef,0xaa,0xfb,0x43,0x4d,0x33,0x85,0x45,0xf9,0x02,0x7f,0x50,0x3c,0x9f,0xa8,0x51,0xa3,0x40,0x8f,0x92,0x9d,0x38,0xf5,0xbc,0xb6,0xda,0x21,0x10,0xff,0xf3,0xd2,0xcd,0x0c,0x13,0xec,0x5f,0x97,0x44,0x17,0xc4,0xa7,0x7e,0x3d,0x64,0x5d,0x19,0x73,0x60,0x81,0x4f,0xdc,0x22,0x2a,0x90,0x88,0x46,0xee,0xb8,0x14,0xde,0x5e,0x0b,0xdb,0xe0,0x32,0x3a,0x0a,0x49,0x06,0x24,0x5c,0xc2,0xd3,0xac,0x62,0x91,0x95,0xe4,0x79,0xe7,0xc8,0x37,0x6d,0x8d,0xd5,0x4e,0xa9,0x6c,0x56,0xf4,0xea,0x65,0x7a,0xae,0x08,0xba,0x78,0x25,0x2e,0x1c,0xa6,0xb4,0xc6,0xe8,0xdd,0x74,0x1f,0x4b,0xbd,0x8b,0x8a,0x70,0x3e,0xb5,0x66,0x48,0x03,0xf6,0x0e,0x61,0x35,0x57,0xb9,0x86,0xc1,0x1d,0x9e,0xe1,0xf8,0x98,0x11,0x69,0xd9,0x8e,0x94,0x9b,0x1e,0x87,0xe9,0xce,0x55,0x28,0xdf,0x8c,0xa1,0x89,0x0d,0xbf,0xe6,0x42,0x68,0x41,0x99,0x2d,0x0f,0xb0,0x54,0xbb,0x16};
+
+    u64 ST = seed;
+    i64 SPN = 524288;
+    u64* sp = malloc(SPN * 8);
+    i = 0;
+    while (i < SPN) { sp[i] = sm_next(&ST); i = i + 1; }
+    u64 ck = seed;
+
+    [u64; 8] R;
+    [byte; 128] sb;
+    [byte; 32] sdig;
+    [byte; 32] bdig;
+    [byte; 16] ct;
+    i64 round = 0;
+    while (round < K) {
+        i = 0;
+        while (i < 8) { R[i] = sm_next(&ST); i = i + 1; }
+        i64 j = 0;
+        while (j < 256) {
+            u64 x = sm_next(&ST);
+            u64 xm = x & 0x7FFFFFFFFFFFFFFF;
+            u64 op = xm % 12;
+            u64 dst = (x >> 8) & 7; u64 a = (x >> 11) & 7; u64 b = (x >> 14) & 7; u64 im = (x >> 17) & 0xFFFFFFFF;
+            if (op == 0) { R[dst] = R[dst] + R[a]; }
+            else if (op == 1) { R[dst] = R[dst] - R[a]; }
+            else if (op == 2) { R[dst] = R[dst] ^ R[a]; }
+            else if (op == 3) { R[dst] = R[dst] & R[a]; }
+            else if (op == 4) { R[dst] = R[dst] | R[a]; }
+            else if (op == 5) { R[dst] = rol64(R[dst], R[a]); }
+            else if (op == 6) { R[dst] = ror64(R[dst], R[a]); }
+            else if (op == 7) { R[dst] = R[dst] * R[a]; }
+            else if (op == 8) { R[dst] = R[dst] + im; }
+            else if (op == 9) { R[dst] = R[dst] ^ (R[b] + im); }
+            else if (op == 10) { R[dst] = ror64(R[dst], (R[a] & 63) + 1); }
+            else { R[dst] = R[dst] ^ R[a] ^ R[b]; }
+            j = j + 1;
+        }
+        i = 0;
+        while (i < 8) { fnv(&ck, R[i]); i = i + 1; }
+        /* SHA-256 of R[0..7] twice (128 bytes LE) */
+        i = 0;
+        while (i < 16) { u64 v = R[i & 7]; i64 q = 0; while (q < 8) { sb[i*8+q] = (v >> (8*q)) & 0xFF; q = q + 1; } i = i + 1; }
+        sha256(&sb[0], 128, &sdig[0]);
+        i = 0;
+        while (i < 4) { fnv(&ck, le64(&sdig[0], i*8)); i = i + 1; }
+        /* BLAKE2b-256 of R[0..7] (64 bytes LE) */
+        iv256();
+        i = 0;
+        while (i < 8) { M[i] = R[i]; i = i + 1; }
+        i = 8;
+        while (i < 16) { M[i] = 0; i = i + 1; }
+        compress(64);
+        i = 0;
+        while (i < 32) { bdig[i] = (H[i/8] >> (8*(i%8))) & 0xFF; i = i + 1; }
+        i = 0;
+        while (i < 4) { fnv(&ck, le64(&bdig[0], i*8)); i = i + 1; }
+        /* AES-128: key = R0|R1 LE, block = R2|R3 LE */
+        i = 0;
+        while (i < 8) { KEY[i]=(R[0]>>(8*i))&0xFF; KEY[8+i]=(R[1]>>(8*i))&0xFF; STATE[i]=(R[2]>>(8*i))&0xFF; STATE[8+i]=(R[3]>>(8*i))&0xFF; i = i + 1; }
+        expand_key(&SBOX[0]);
+        aes_encrypt(&SBOX[0]);
+        i = 0;
+        while (i < 16) { ct[i] = STATE[i] & 0xFF; i = i + 1; }
+        i = 0;
+        while (i < 2) { fnv(&ck, le64(&ct[0], i*8)); i = i + 1; }
+        /* 4 MiB scratchpad: 1024 random read/write */
+        j = 0;
+        while (j < 1024) {
+            u64 y = sm_next(&ST); i64 idx = (y as i64) & 524287; i64 r = idx & 7;
+            if ((y >> 63) & 1) { sp[idx] = sp[idx] + R[r]; } else { R[r] = R[r] ^ sp[idx]; }
+            j = j + 1;
+        }
+        i = 0;
+        while (i < 8) { fnv(&ck, R[i]); i = i + 1; }
+        round = round + 1;
+    }
+    print_hex(ck);
+    return (ck & 0xFF) as i64;
+}
