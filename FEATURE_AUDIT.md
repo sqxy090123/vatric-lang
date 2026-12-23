@@ -73,3 +73,12 @@
 | 14 | 跳转表 | **DROP** | 最多恢复 ~9ms（≤15%），randomx 瓶颈非分发链 |
 
 结论：**无代码删除**——5 项"摆设"均非死代码（各有正确性/生效测试；RA 被 selfhost 引用且 opt-in）。本批以"标注适用范围 + 准入规则"（见 `TECH_DEBT.md`）固化。
+
+## Batch 120 — 热循环不变量驻留（负面结果，已回退）
+
+思路：`VATR_HOT=1` 时把循环内**只读不变量**标量提升到 callee-saved 寄存器（扩展 Batch 61 提升：不变量用静态 count≥1 即可，因每轮执行 N 次）。原型已实现并基准（min sum/mul 循环，5×10⁷ 迭代，中位 5）：
+- sum（不变量 `n` 喂 `i<n`）：OFF 35ms → HOT **48ms（+37%，更慢）**——`n` 提升到 r8 后比较失去 `cmp rax,[rbp-n]` 折叠，退化为 `mov rbx/rcx` 溢出舞蹈（每轮多 ~4 条）。
+- mul（`m` 喂 imul + `n` 喂 cmp）：OFF 48ms → HOT **59ms（+23%）**。
+- 纯 mul 不变量（常量上界，仅 `m` 提升）：OFF 48ms → HOT 48ms（**中性**）。
+
+结论：accumulator 的 **mem-operand folding（Batch 100/104）已把常见不变量加载折叠进 `cmp/add rax,[mem]`（1 条）**；再提升到寄存器反而禁用折叠、引入溢出。对 foldable 不变量是回归、对 imul 不变量中性。**不采用，代码已回退**（默认路径 == Batch 61）。真正的杠杆仍是通用 accumulator codegen（Batch 116），非热循环寄存器驻留。

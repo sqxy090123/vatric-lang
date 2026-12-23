@@ -68,6 +68,7 @@ Batch 114 审计（`FEATURE_AUDIT.md`）后的冻结决策。原则：每个 fea
 | -O4 迭代 | 保留（安全网） | 有交叉 pass 机会的大程序 | opt3 已不动点时 `-O4==-O3`（当前全部负载） | `test_o4.sh`：-O3==-O4 幂等、收敛 |
 | VATR_RA=1 / folding / coalescing | 保留（opt-in，默认关） | 静态可展开索引的标量循环 | 运行期动态索引（randomx `R[d]`）无法分配寄存器→持平；动态索引无 folding 机会 | `test_ir_ra.sh` / `test_ir_ra_arrays.sh`：off==on==C |
 | 跳转表 (#14) | **DROP** | — | dispatch 仅占 ~9ms（Batch113：55 vs 64ms）；randomx 瓶颈是栈式 codegen 非分发链 | 不实现（无收益） |
+| 热循环不变量驻留 (VATR_HOT) | **DROP (Batch 120)** | — | 不变量喂给可折叠比较/算术时 `cmp/add rax,[mem]` 已折叠为 1 条；提到寄存器反而禁用 mem-fold → sum 35→48ms、mul 48→59ms（回归）；仅喂 imul 的不变量中性 48/48 | 已实现原型并实测后**回退**，不采用（见 FEATURE_AUDIT Batch 120） |
 
 RA 删除与否存在分歧：见 Batch 115 报告。当前建议**保留**（正确性已测、opt-in、
 folding 在 sha256d 上 496→357 mov 有效），删除由用户拍板。
