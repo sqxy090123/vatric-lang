@@ -1,0 +1,33 @@
+/* Batch 117: stdlib/sha256 auto-dispatch parity. Hashes empty/"abc"/1KB/64KB
+ * both via sha256() (auto: SHA-NI on this CPU, software elsewhere) and via
+ * sha256_soft() (forced software); the two must agree (else exit 238) and equal
+ * the Python-hashlib checksum of the four FIPS digests (exit 57). */
+use "../../stdlib/sha256.vatr";
+
+i64 dsum(byte* out) {
+    i64 s = 0; i64 i = 0;
+    while (i < 32) { s = s + out[i]; i = i + 1; }
+    return s & 255;
+}
+
+i64 main() {
+    byte* out = malloc(32);
+    byte* e = malloc(1);
+    byte* b1 = malloc(1024);
+    byte* b2 = malloc(65536);
+    i64 i = 0;
+    while (i < 1024) { b1[i] = 97; i = i + 1; }
+    i = 0;
+    while (i < 65536) { b2[i] = 97; i = i + 1; }
+    i64 c = 0; i64 s = 0;
+    sha256(e, 0, out);        c = (c + dsum(out)) & 255;
+    sha256("abc", 3, out);    c = (c + dsum(out)) & 255;
+    sha256(b1, 1024, out);    c = (c + dsum(out)) & 255;
+    sha256(b2, 65536, out);   c = (c + dsum(out)) & 255;
+    sha256_soft(e, 0, out);        s = (s + dsum(out)) & 255;
+    sha256_soft("abc", 3, out);    s = (s + dsum(out)) & 255;
+    sha256_soft(b1, 1024, out);    s = (s + dsum(out)) & 255;
+    sha256_soft(b2, 65536, out);   s = (s + dsum(out)) & 255;
+    if (c != s) { return 238; }
+    return c;
+}

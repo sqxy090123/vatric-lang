@@ -1,0 +1,175 @@
+/* sha256.vatr -- stdlib SHA-256 with hardware auto-dispatch (Batch 117).
+ *
+ * `sha256(msg, len, out)` hashes `len` bytes at `msg` into the 32-byte digest
+ * `out`, choosing the SHA-NI path at runtime when `cpu_has("sha")` is set and
+ * the pure-software path otherwise. `sha256_soft(...)` always uses software
+ * (for testing both paths on a SHA-NI-capable machine). Both compress the same
+ * padded blocks, so both yield the FIPS 180-4 digest.
+ *
+ * NOTE: the SHA-NI intrinsics (sha256rnds2/msg1/msg2/palignr) make this file
+ * C/x86-only -- the VM backend rejects them at compile time (by design, see
+ * TECH_DEBT #14). VM callers must use a software-only build.
+ *
+ * Thread-safety: K is initialized by init_k() once per sha256() call; call
+ * init_k() before spawning threads and call sha256_compress_* directly in a
+ * parallel loop instead of the sha256() entry points.
+ */
+[i64; 64] K;
+
+i64 sh_rotr(i64 x, i64 n) { return ((x >> n) | (x << (32 - n))) & 0xFFFFFFFF; }
+i64 sh_packd(i64 lo, i64 hi) { return ((hi & 0xFFFFFFFF) << 32) | (lo & 0xFFFFFFFF); }
+
+void sha256_init_k() {
+    K[0]=0x428a2f98; K[1]=0x71374491; K[2]=0xb5c0fbcf; K[3]=0xe9b5dba5;
+    K[4]=0x3956c25b; K[5]=0x59f111f1; K[6]=0x923f82a4; K[7]=0xab1c5ed5;
+    K[8]=0xd807aa98; K[9]=0x12835b01; K[10]=0x243185be; K[11]=0x550c7dc3;
+    K[12]=0x72be5d74; K[13]=0x80deb1fe; K[14]=0x9bdc06a7; K[15]=0xc19bf174;
+    K[16]=0xe49b69c1; K[17]=0xefbe4786; K[18]=0x0fc19dc6; K[19]=0x240ca1cc;
+    K[20]=0x2de92c6f; K[21]=0x4a7484aa; K[22]=0x5cb0a9dc; K[23]=0x76f988da;
+    K[24]=0x983e5152; K[25]=0xa831c66d; K[26]=0xb00327c8; K[27]=0xbf597fc7;
+    K[28]=0xc6e00bf3; K[29]=0xd5a79147; K[30]=0x06ca6351; K[31]=0x14292967;
+    K[32]=0x27b70a85; K[33]=0x2e1b2138; K[34]=0x4d2c6dfc; K[35]=0x53380d13;
+    K[36]=0x650a7354; K[37]=0x766a0abb; K[38]=0x81c2c92e; K[39]=0x92722c85;
+    K[40]=0xa2bfe8a1; K[41]=0xa81a664b; K[42]=0xc24b8b70; K[43]=0xc76c51a3;
+    K[44]=0xd192e819; K[45]=0xd6990624; K[46]=0xf40e3585; K[47]=0x106aa070;
+    K[48]=0x19a4c116; K[49]=0x1e376c08; K[50]=0x2748774c; K[51]=0x34b0bcb5;
+    K[52]=0x391c0cb3; K[53]=0x4ed8aa4a; K[54]=0x5b9cca4f; K[55]=0x682e6ff3;
+    K[56]=0x748f82ee; K[57]=0x78a5636f; K[58]=0x84c87814; K[59]=0x8cc70208;
+    K[60]=0x90befffa; K[61]=0xa4506ceb; K[62]=0xbef9a3f7; K[63]=0xc67178f2;
+}
+
+void sha256_iv(i64* h) {
+    h[0]=0x6a09e667; h[1]=0xbb67ae85; h[2]=0x3c6ef372; h[3]=0xa54ff53a;
+    h[4]=0x510e527f; h[5]=0x9b05688c; h[6]=0x1f83d9ab; h[7]=0x5be0cd19;
+}
+
+/* Software block compress: state h[0..7] <- compress(h, w16[0..15]). */
+void sha256_compress_soft(i64* h, i64* w16) {
+    [i64; 64] W;
+    i64 t = 0;
+    while (t < 16) { W[t] = w16[t] & 0xFFFFFFFF; t = t + 1; }
+    while (t < 64) {
+        i64 w15 = W[t-15]; i64 w2 = W[t-2];
+        i64 s0 = sh_rotr(w15,7) ^ sh_rotr(w15,18) ^ (w15 >> 3);
+        i64 s1 = sh_rotr(w2,17) ^ sh_rotr(w2,19) ^ (w2 >> 10);
+        W[t] = (W[t-16] + s0 + W[t-7] + s1) & 0xFFFFFFFF;
+        t = t + 1;
+    }
+    i64 a=h[0]; i64 b=h[1]; i64 c=h[2]; i64 d=h[3];
+    i64 e=h[4]; i64 f=h[5]; i64 g=h[6]; i64 hh=h[7];
+    i64 ri = 0;
+    while (ri < 64) {
+        i64 S1 = sh_rotr(e,6) ^ sh_rotr(e,11) ^ sh_rotr(e,25);
+        i64 ch = (e & f) ^ ((~e) & g);
+        i64 t1 = (hh + S1 + ch + K[ri] + W[ri]) & 0xFFFFFFFF;
+        i64 S0 = sh_rotr(a,2) ^ sh_rotr(a,13) ^ sh_rotr(a,22);
+        i64 maj = (a & b) ^ (a & c) ^ (b & c);
+        i64 t2 = (S0 + maj) & 0xFFFFFFFF;
+        hh=g; g=f; f=e; e=(d + t1) & 0xFFFFFFFF; d=c; c=b; b=a; a=(t1 + t2) & 0xFFFFFFFF;
+        ri = ri + 1;
+    }
+    h[0]=(h[0]+a)&0xFFFFFFFF; h[1]=(h[1]+b)&0xFFFFFFFF; h[2]=(h[2]+c)&0xFFFFFFFF; h[3]=(h[3]+d)&0xFFFFFFFF;
+    h[4]=(h[4]+e)&0xFFFFFFFF; h[5]=(h[5]+f)&0xFFFFFFFF; h[6]=(h[6]+g)&0xFFFFFFFF; h[7]=(h[7]+hh)&0xFFFFFFFF;
+}
+
+/* SHA-NI block compress: same h[0..7] <- compress(h, w16) contract. */
+void sha256_compress_shani(i64* h, i64* w16) {
+    [i64; 64] W;
+    i64 i = 0;
+    while (i < 16) { W[i] = w16[i] & 0xFFFFFFFF; i = i + 1; }
+    [i64;2] b0; [i64;2] b1; [i64;2] b2; [i64;2] b3;
+    b0[0]=sh_packd(W[0],W[1]); b0[1]=sh_packd(W[2],W[3]);
+    b1[0]=sh_packd(W[4],W[5]); b1[1]=sh_packd(W[6],W[7]);
+    b2[0]=sh_packd(W[8],W[9]); b2[1]=sh_packd(W[10],W[11]);
+    b3[0]=sh_packd(W[12],W[13]); b3[1]=sh_packd(W[14],W[15]);
+    v4 m0; v4 m1; v4 m2; v4 m3; v4 tmp; v4 pal; [i64;2] wb;
+    i64 g = 0;
+    while (g < 12) {
+        vload16(&m0,&b0[0]); vload16(&m1,&b1[0]); vload16(&m2,&b2[0]); vload16(&m3,&b3[0]);
+        vload16(&tmp,&m0[0]);
+        sha256msg1(&tmp, &m1);
+        palignr(&pal, &m3, &m2, 4);
+        paddd(&tmp, &tmp, &pal);
+        sha256msg2(&tmp, &m3);
+        vstore16(&wb[0], &tmp);
+        W[16+g*4+0] = wb[0] & 0xFFFFFFFF;
+        W[16+g*4+1] = (wb[0] >> 32) & 0xFFFFFFFF;
+        W[16+g*4+2] = wb[1] & 0xFFFFFFFF;
+        W[16+g*4+3] = (wb[1] >> 32) & 0xFFFFFFFF;
+        b0[0]=b1[0]; b0[1]=b1[1]; b1[0]=b2[0]; b1[1]=b2[1]; b2[0]=b3[0]; b2[1]=b3[1];
+        b3[0]=wb[0]; b3[1]=wb[1];
+        g = g + 1;
+    }
+    i64 h0=h[0]; i64 h1=h[1]; i64 h2=h[2]; i64 h3=h[3];
+    i64 h4=h[4]; i64 h5=h[5]; i64 h6=h[6]; i64 h7=h[7];
+    [i64; 2] S0; [i64; 2] S1; [i64; 2] MSG; [i64; 2] MSG2;
+    S0[0]=sh_packd(h5,h4); S0[1]=sh_packd(h1,h0);
+    S1[0]=sh_packd(h7,h6); S1[1]=sh_packd(h3,h2);
+    i64 grp = 0;
+    while (grp < 16) {
+        i64 wk0=(W[4*grp]+K[4*grp])&0xFFFFFFFF;
+        i64 wk1=(W[4*grp+1]+K[4*grp+1])&0xFFFFFFFF;
+        i64 wk2=(W[4*grp+2]+K[4*grp+2])&0xFFFFFFFF;
+        i64 wk3=(W[4*grp+3]+K[4*grp+3])&0xFFFFFFFF;
+        MSG[0]=sh_packd(wk0,wk1); MSG[1]=sh_packd(wk2,wk3);
+        sha256rnds2(&S1, &S0, &MSG);
+        MSG2[0]=MSG[1]; MSG2[1]=0;
+        sha256rnds2(&S0, &S1, &MSG2);
+        grp = grp + 1;
+    }
+    i64 s00=S0[0]&0xFFFFFFFF; i64 s01=(S0[0]>>32)&0xFFFFFFFF; i64 s02=S0[1]&0xFFFFFFFF; i64 s03=(S0[1]>>32)&0xFFFFFFFF;
+    i64 s10=S1[0]&0xFFFFFFFF; i64 s11=(S1[0]>>32)&0xFFFFFFFF; i64 s12=S1[1]&0xFFFFFFFF; i64 s13=(S1[1]>>32)&0xFFFFFFFF;
+    h[0]=(s03+h0)&0xFFFFFFFF; h[1]=(s02+h1)&0xFFFFFFFF; h[2]=(s13+h2)&0xFFFFFFFF; h[3]=(s12+h3)&0xFFFFFFFF;
+    h[4]=(s01+h4)&0xFFFFFFFF; h[5]=(s00+h5)&0xFFFFFFFF; h[6]=(s11+h6)&0xFFFFFFFF; h[7]=(s10+h7)&0xFFFFFFFF;
+}
+
+/* Pad msg into 64-byte blocks, compress each, emit the big-endian digest.
+ * use_ni != 0 selects SHA-NI, else software. */
+void sha256_core(byte* msg, i64 len, byte* out, i64 use_ni) {
+    sha256_init_k();
+    i64 nblocks = (len + 9 + 63) / 64;
+    i64 total = nblocks * 64;
+    byte* m = malloc(total);
+    i64 i = 0;
+    while (i < len) { m[i] = msg[i]; i = i + 1; }
+    m[len] = 0x80;
+    i = len + 1;
+    while (i < total) { m[i] = 0; i = i + 1; }
+    i64 bits = len * 8;
+    i64 bi = 0;
+    while (bi < 8) { m[total - 8 + bi] = (bits >> (8 * (7 - bi))) & 0xFF; bi = bi + 1; }
+    [i64; 8] h; sha256_iv(&h[0]);
+    [i64; 16] w16;
+    i64 blk = 0;
+    while (blk < nblocks) {
+        i64 w = 0;
+        while (w < 16) {
+            i64 o = blk * 64 + w * 4;
+            w16[w] = ((m[o] << 24) | (m[o+1] << 16) | (m[o+2] << 8) | m[o+3]) & 0xFFFFFFFF;
+            w = w + 1;
+        }
+        if (use_ni != 0) { sha256_compress_shani(&h[0], &w16[0]); }
+        else { sha256_compress_soft(&h[0], &w16[0]); }
+        blk = blk + 1;
+    }
+    i64 ow = 0;
+    while (ow < 8) {
+        out[ow*4] = (h[ow] >> 24) & 0xFF;
+        out[ow*4+1] = (h[ow] >> 16) & 0xFF;
+        out[ow*4+2] = (h[ow] >> 8) & 0xFF;
+        out[ow*4+3] = h[ow] & 0xFF;
+        ow = ow + 1;
+    }
+    free(m);
+}
+
+/* Auto-dispatch: SHA-NI when the CPU advertises it, else software. */
+void sha256(byte* msg, i64 len, byte* out) {
+    if (cpu_has("sha") != 0) { sha256_core(msg, len, out, 1); }
+    else { sha256_core(msg, len, out, 0); }
+}
+
+/* Force the software path (for testing parity with the SHA-NI path). */
+void sha256_soft(byte* msg, i64 len, byte* out) {
+    sha256_core(msg, len, out, 0);
+}

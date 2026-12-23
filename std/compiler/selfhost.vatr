@@ -14616,28 +14616,39 @@ void emit_x86_expr(Out* o, XLocals* t, Expr* e, u64 nparams) {
                 
 
 
-                i64 leaf = 1;
-                i64 bit = 25;
-                byte* reg = "ecx";
+
+
+
+
+                i64 leaf = 1; i64 bit = 25; byte* reg = "ecx"; u64 slot = 1;
                 if (nargs >= 1) {
                     match (*args[0]) {
                         Expr::StrLit(s) => {
                             
 
-                            if (streq(s, "sha") != 0 || streq(s, "sha_ni") != 0) { leaf = 7; bit = 29; reg = "ebx"; }
-                            else if (streq(s, "ssse3") != 0) { leaf = 1; bit = 9; reg = "ecx"; }
-                            else { leaf = 1; bit = 25; reg = "ecx"; }
+                            if (streq(s, "sha") != 0 || streq(s, "sha_ni") != 0) { leaf = 7; bit = 29; reg = "ebx"; slot = 0; }
+                            else if (streq(s, "ssse3") != 0) { leaf = 1; bit = 9; reg = "ecx"; slot = 2; }
+                            else { leaf = 1; bit = 25; reg = "ecx"; slot = 1; }
                         }
                         _ => {}
                     }
                 }
-                out_str(o, "    push rbx\n    mov eax, ");
+                u64 hit = x_next_label(o);
+                out_str(o, "    mov rax, [rip + .LVFEAT + ");
+                out_u64(o, slot * 8);
+                out_str(o, "]\n    test rax, rax\n    jnz .L");
+                out_u64(o, hit);
+                out_str(o, "\n    push rbx\n    mov eax, ");
                 out_i64(o, leaf);
                 out_str(o, "\n    xor ecx, ecx\n    cpuid\n    bt ");
                 out_str(o, reg);
                 out_str(o, ", ");
                 out_i64(o, bit);
-                out_str(o, "\n    setc al\n    movzx eax, al\n    pop rbx\n");
+                out_str(o, "\n    setc al\n    movzx eax, al\n    pop rbx\n    add rax, 1\n    mov [rip + .LVFEAT + ");
+                out_u64(o, slot * 8);
+                out_str(o, "], rax\n.L");
+                out_u64(o, hit);
+                out_str(o, ":\n    sub rax, 1\n");
             } else if (streq(name, "alloc_huge") != 0) {
                 
 
@@ -17476,6 +17487,13 @@ void emit_x86_peephole(Out* o) {
     o->cap = len + 8;
 }
 
+
+
+
+void emit_x86_featcache(Out* o) {
+    out_str(o, ".section .data\n.LVFEAT:\n    .quad 0\n    .quad 0\n    .quad 0\n");
+}
+
 void emit_x86_program(Out* o, Program* prog, u8 ra) {
     emit_start(o);
     u64 i = 0;
@@ -17497,6 +17515,7 @@ void emit_x86_program(Out* o, Program* prog, u8 ra) {
     emit_x86_print_runtime(o);
     emit_x86_rodata(o);
     emit_x86_data(o, prog);
+    emit_x86_featcache(o);
     emit_x86_peephole(o);
 }
 

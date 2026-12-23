@@ -2368,31 +2368,42 @@ void emit_x86_expr(ce::Out* o, XLocals* t, ast::Expr* e, u64 nparams) {
         }
         ast::Expr::Call(name, args, nargs) => {
             if (lx::streq(name, "cpu_has") != 0) {
-                /* Batch 45: cpu_has("aes"|"sha") -> 0/1 via CPUID. AES-NI is
-                 * leaf1 ECX bit25; SHA-NI is leaf7 subleaf0 ECX bit29. Save rbx
-                 * (cpuid clobbers it; the backend uses rbx as d0). */
-                i64 leaf = 1;
-                i64 bit = 25;
-                byte* reg = "ecx";
+                /* Batch 117: cpu_has("aes"|"sha"|"ssse3") -> 0/1, CACHED.
+                 * First call per feature runs CPUID and stores result+1 in the
+                 * .LVFEAT table (slot = feature index: 0 sha, 1 aes, 2 ssse3;
+                 * value 0 = uninit, 1 = absent, 2 = present); later calls skip
+                 * CPUID entirely (zero overhead). leaf/bit/reg/slot are chosen
+                 * at compile time. rbx is saved around CPUID (it clobbers rbx;
+                 * the backend uses rbx as d0). */
+                i64 leaf = 1; i64 bit = 25; byte* reg = "ecx"; u64 slot = 1;
                 if (nargs >= 1) {
                     match (*args[0]) {
                         ast::Expr::StrLit(s) => {
                             /* SHA-NI is CPUID.(7,0).EBX bit29; AES-NI is (1,0).ECX bit25;
                              * SSSE3 is (1,0).ECX bit9. */
-                            if (lx::streq(s, "sha") != 0 || lx::streq(s, "sha_ni") != 0) { leaf = 7; bit = 29; reg = "ebx"; }
-                            else if (lx::streq(s, "ssse3") != 0) { leaf = 1; bit = 9; reg = "ecx"; }
-                            else { leaf = 1; bit = 25; reg = "ecx"; }
+                            if (lx::streq(s, "sha") != 0 || lx::streq(s, "sha_ni") != 0) { leaf = 7; bit = 29; reg = "ebx"; slot = 0; }
+                            else if (lx::streq(s, "ssse3") != 0) { leaf = 1; bit = 9; reg = "ecx"; slot = 2; }
+                            else { leaf = 1; bit = 25; reg = "ecx"; slot = 1; }
                         }
                         _ => {}
                     }
                 }
-                ce::out_str(o, "    push rbx\n    mov eax, ");
+                u64 hit = x_next_label(o);
+                ce::out_str(o, "    mov rax, [rip + .LVFEAT + ");
+                ce::out_u64(o, slot * 8);
+                ce::out_str(o, "]\n    test rax, rax\n    jnz .L");
+                ce::out_u64(o, hit);
+                ce::out_str(o, "\n    push rbx\n    mov eax, ");
                 ce::out_i64(o, leaf);
                 ce::out_str(o, "\n    xor ecx, ecx\n    cpuid\n    bt ");
                 ce::out_str(o, reg);
                 ce::out_str(o, ", ");
                 ce::out_i64(o, bit);
-                ce::out_str(o, "\n    setc al\n    movzx eax, al\n    pop rbx\n");
+                ce::out_str(o, "\n    setc al\n    movzx eax, al\n    pop rbx\n    add rax, 1\n    mov [rip + .LVFEAT + ");
+                ce::out_u64(o, slot * 8);
+                ce::out_str(o, "], rax\n.L");
+                ce::out_u64(o, hit);
+                ce::out_str(o, ":\n    sub rax, 1\n");
             } else if (lx::streq(name, "alloc_huge") != 0) {
                 /* Batch 44: alloc_huge(n) -> mmap with MAP_HUGETLB, fall back to
                  * a normal anonymous mapping, else return 0. Linux mmap is
@@ -5231,6 +5242,13 @@ void emit_x86_peephole(ce::Out* o) {
     o->cap = len + 8;
 }
 
+/* Batch 117: the .LVFEAT feature-cache table read/written by cached cpu_has.
+ * Emitted unconditionally (32 dead bytes when unused) so cpu_has emission never
+ * needs to know at code-gen time whether the table exists yet. */
+void emit_x86_featcache(ce::Out* o) {
+    ce::out_str(o, ".section .data\n.LVFEAT:\n    .quad 0\n    .quad 0\n    .quad 0\n");
+}
+
 void emit_x86_program(ce::Out* o, ast::Program* prog, u8 ra) {
     emit_start(o);
     u64 i = 0;
@@ -5252,6 +5270,7 @@ void emit_x86_program(ce::Out* o, ast::Program* prog, u8 ra) {
     emit_x86_print_runtime(o);
     emit_x86_rodata(o);
     emit_x86_data(o, prog);
+    emit_x86_featcache(o);
     emit_x86_peephole(o);
 }
 

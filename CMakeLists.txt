@@ -166,6 +166,10 @@ add_test(NAME randomx
 add_test(NAME cmp_branch
     COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_cmp_branch.sh
     $<TARGET_FILE:vatricc> $<TARGET_FILE:vatrvm>)
+# Batch 117: stdlib/sha256 auto-dispatch (SHA-NI vs software) parity + FIPS.
+add_test(NAME sha256_dispatch
+    COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_sha256_dispatch.sh
+    $<TARGET_FILE:vatricc>)
 
 # Batch 95 (#5): [byte;N] small-element arrays on the C backend match x86.
 add_test(NAME byte_array
