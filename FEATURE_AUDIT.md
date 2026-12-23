@@ -92,3 +92,16 @@
 反汇编根因：accumulator 全程经 **`rax` 串行求值**——`mov rax,r11; add rax,[rbp-a]; add rax,[rbp-b]; add rax,[rbp-c];…` 每条都依赖上一条的 `rax`，且子表达式结果溢出到栈。AST 形状（左倾 vs 平衡）不同，但发射序列仍是一条串行 `rax` 依赖链；乱序执行无法恢复 ILP（寄存器重命名被单 `rax`/栈复用打断）。同理 list scheduling 也无空间（所有指令都依赖 rax）。
 
 结论：Reassociate / List scheduling 对 accumulator **无收益（0%）**。据 Batch 122/123 gate（≥5% 否则回退）与「不为噪音增加复杂度」，**未实现指令列表重构(121)/Reassociate(122)/List sched(123)**，止损。根因同 Batch 116：真正杠杆是**打破 `rax` 串行 / 减少栈溢出**（通用寄存器分配或 accumulator 重构），而非指令重排。
+
+## Batch 124–126 — 多寄存器表达式求值（分析 + 方案；本会话未实施，留给专用大批次）
+
+这是 120–123 反复指向的"真正杠杆"：**打破 `rax` 串行**。本批做前置分析（只读），未实施（理由见末）。
+
+**P0 temp 流向**：`emit_x86_expr` 的结果恒进 `rax`；中间操作数存 `rbx`(edepth0)/`r12`(edepth1)，`edepth≥2` 走机器 `push/pop`。SHA round 的 `S1`、`ch` 各算进 rax 再存 rbx/r12 → 串行。
+**P1 寄存器池**：rax=acc；rbx+r12=op 栈；r10/r11=循环提升；r13/r14/r15=pins/vbase/resident；rcx=scratch+`cl`(shift)；rdx=`cqo/idiv`。空闲 **rsi/rdi/r8/r9（4）**，均 caller-saved，跨 `call` 会被破坏 → 仅 **call-free** 可用（`sha256_compress_soft` 无 call，正合适）。
+**P2 need**：SHA round 各子表达式 Sethi-Ullman need ≈2–3；多数表达式 need ≤4，4 深寄存器栈够用，少数 spill。
+**P3 风险/代价**：`emit_x86_expr` **1200 行、340 处 `rax` 硬编码**；参数化为"目标寄存器"波及所有表达式/全部 CTest；跨 call 需回退或 save/restore；`VATR_MULTIACC=1` 需成立新自举定点（stage2==stage3）。
+
+**最小方案（若实施）**：对 call-free 函数，用 rsi/rdi/r8/r9 作 4 深寄存器累加栈；`Binary` 先求 need 大的一侧到 `rX`、另一侧到 `rY`、二地址合并（释放一个）；栈满 spill 到 `[rbp-]`；含 call 表达式回退单累加器。门控 `VATR_MULTIACC=1`，默认路径完全不变。
+
+**为何本会话未实施**：这是 1200 行 / 340 处 rax 的参数化重写 + 跨 call/div/shift 特判 + 新自举定点，属**专用大批次**工作量。按纪律「自举链失败→最高优先级回退」「gate 不过回退」，不做半途重写以免破坏 BOOT/NAT/OPT3；默认路径零改动。列为后续 roadmap 头号项。

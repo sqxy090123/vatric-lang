@@ -70,6 +70,7 @@ Batch 114 审计（`FEATURE_AUDIT.md`）后的冻结决策。原则：每个 fea
 | 跳转表 (#14) | **DROP** | — | dispatch 仅占 ~9ms（Batch113：55 vs 64ms）；randomx 瓶颈是栈式 codegen 非分发链 | 不实现（无收益） |
 | 热循环不变量驻留 (VATR_HOT) | **DROP (Batch 120)** | — | 不变量喂给可折叠比较/算术时 `cmp/add rax,[mem]` 已折叠为 1 条；提到寄存器反而禁用 mem-fold → sum 35→48ms、mul 48→59ms（回归）；仅喂 imul 的不变量中性 48/48 | 已实现原型并实测后**回退**，不采用（见 FEATURE_AUDIT Batch 120） |
 | 指令调度 (Reassociate / List sched, VATR_SCHED) | **DROP (Batch 121-123)** | — | accumulator 全程经 `rax` 串行求值（`add rax,[a]; add rax,[b];…` 每条依赖上一条 rax）+ 栈溢出；AST 重排/指令重排造不出 ILP。实测 left vs balanced：SHA-like 63→64ms、additive 98→99ms（均 0%，噪声内）| 未实现 121 指令列表/122 Reassociate/123 List sched（止损）；见 FEATURE_AUDIT |
+| 多寄存器表达式求值 (VATR_MULTIACC) | **PLANNED (Batch 124-126, 未实现)** | — | 真正根因：所有 temp 经 `rax`+栈溢出，单寄存器复用打断重命名→无 ILP。方案：call-free 函数用 rsi/rdi/r8/r9 作寄存器累加栈、Binary 先求 need 大侧到不同寄存器、满则 spill、含 call 回退。代价：`emit_x86_expr` 1200 行/340 处 rax 硬编码需参数化 + 跨 call/div/shift 特判 + VATR_MULTIACC=1 新自举定点 = 专用大批次 | 未在本会话实施（避免半途重写破坏 BOOT/NAT/OPT3）；分析+方案见 FEATURE_AUDIT Batch 124 |
 
 RA 删除与否存在分歧：见 Batch 115 报告。当前建议**保留**（正确性已测、opt-in、
 folding 在 sha256d 上 496→357 mov 有效），删除由用户拍板。
