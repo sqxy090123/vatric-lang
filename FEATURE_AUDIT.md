@@ -82,3 +82,13 @@
 - 纯 mul 不变量（常量上界，仅 `m` 提升）：OFF 48ms → HOT 48ms（**中性**）。
 
 结论：accumulator 的 **mem-operand folding（Batch 100/104）已把常见不变量加载折叠进 `cmp/add rax,[mem]`（1 条）**；再提升到寄存器反而禁用折叠、引入溢出。对 foldable 不变量是回归、对 imul 不变量中性。**不采用，代码已回退**（默认路径 == Batch 61）。真正的杠杆仍是通用 accumulator codegen（Batch 116），非热循环寄存器驻留。
+
+## Batch 121–123 — 指令调度（Reassociate / List scheduling，负面结果，止损）
+
+假设：AST 链平衡化 + 基本块指令重排缩短关键路径（对 SHA round 串行依赖可能有实质收益）。实测（min 微基准，中位 5，opt3，先验证 left-assoc vs balanced 树等价：校验和一致）：
+- additive 链 `s+i+(i+1)+(i+2)+(i+3)+(i+4)`：left **98ms** vs balanced **99ms**（0%，噪声内）。
+- SHA-round-like 链 `hh+S1+ch+k+w`：left **63ms** vs balanced **64ms**（0%，噪声内）。
+
+反汇编根因：accumulator 全程经 **`rax` 串行求值**——`mov rax,r11; add rax,[rbp-a]; add rax,[rbp-b]; add rax,[rbp-c];…` 每条都依赖上一条的 `rax`，且子表达式结果溢出到栈。AST 形状（左倾 vs 平衡）不同，但发射序列仍是一条串行 `rax` 依赖链；乱序执行无法恢复 ILP（寄存器重命名被单 `rax`/栈复用打断）。同理 list scheduling 也无空间（所有指令都依赖 rax）。
+
+结论：Reassociate / List scheduling 对 accumulator **无收益（0%）**。据 Batch 122/123 gate（≥5% 否则回退）与「不为噪音增加复杂度」，**未实现指令列表重构(121)/Reassociate(122)/List sched(123)**，止损。根因同 Batch 116：真正杠杆是**打破 `rax` 串行 / 减少栈溢出**（通用寄存器分配或 accumulator 重构），而非指令重排。
