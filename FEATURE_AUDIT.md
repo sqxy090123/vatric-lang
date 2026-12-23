@@ -105,3 +105,14 @@
 **最小方案（若实施）**：对 call-free 函数，用 rsi/rdi/r8/r9 作 4 深寄存器累加栈；`Binary` 先求 need 大的一侧到 `rX`、另一侧到 `rY`、二地址合并（释放一个）；栈满 spill 到 `[rbp-]`；含 call 表达式回退单累加器。门控 `VATR_MULTIACC=1`，默认路径完全不变。
 
 **为何本会话未实施**：这是 1200 行 / 340 处 rax 的参数化重写 + 跨 call/div/shift 特判 + 新自举定点，属**专用大批次**工作量。按纪律「自举链失败→最高优先级回退」「gate 不过回退」，不做半途重写以免破坏 BOOT/NAT/OPT3；默认路径零改动。列为后续 roadmap 头号项。
+
+## Batch 125 — operand-stack 扩容（edepth 2-5→rsi/rdi/r8/r9）：实测 SHA 无溢出，止损
+
+**纠正确认**：edepth 的存/取确实**局部集中**在 3 个函数（`emit_op_save`/`emit_op_restore_rax`/`emit_op_restore_rcx`，x86_64.vatr:1054-1074），非 340 处——Batch 124 的"340 处"是针对**多累加器（改 emit_x86_expr 目标寄存器）**，两者不同，此点判断收回。
+
+**但实测数据否决了本方案对 SHA 的作用**（sha256_bench.s，opt3，VATR_MULTIACC 不涉及，仅做只读反汇编）：
+- SHA round 热循环（`cmp rax,64` 界定的 917–1079 行）：**push/pop = 0**，操作数深度始终在 rbx(d0)/r12(d1)，从未达 edepth≥2。
+- 全文件 6 个 `push rax` 全部紧跟 `pop rdi; call malloc/free`（传参），**`pop rax` = 0** → **SHA 完全没有操作数栈机器溢出**。扩 edepth（只影响 edepth≥2 的机器 push/pop）对 SHA 移除量 = 0 → **SHA 0%（gate ≥15% 未达）**。
+- 对照：randomx 有 17 个真实 `pop rax`（确有溢出），但其热循环被 loop promotion 占满 6 个池寄存器（r10,r11,r8,r9,rsi,rdi）→ 无空闲；且 rsi/rdi/r8/r9 被 SSE/SHA-NI 内建当指针用，非加 guard 不能安全复用。
+
+**结论**：Batch 125 对目标（SHA）为 0%（无溢出可移除），通用化又需内建/寄存器 guard 且被 promotion 饱和——按「未达也报告数据」+「不为噪音增加复杂度」**止损，未实施**（默认路径零改动）。真解仍是 Batch 126 的**多累加器（打破 rax 串行）**，而非操作数栈深度。
