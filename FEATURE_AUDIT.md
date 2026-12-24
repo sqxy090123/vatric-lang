@@ -116,3 +116,24 @@
 - 对照：randomx 有 17 个真实 `pop rax`（确有溢出），但其热循环被 loop promotion 占满 6 个池寄存器（r10,r11,r8,r9,rsi,rdi）→ 无空闲；且 rsi/rdi/r8/r9 被 SSE/SHA-NI 内建当指针用，非加 guard 不能安全复用。
 
 **结论**：Batch 125 对目标（SHA）为 0%（无溢出可移除），通用化又需内建/寄存器 guard 且被 promotion 饱和——按「未达也报告数据」+「不为噪音增加复杂度」**止损，未实施**（默认路径零改动）。真解仍是 Batch 126 的**多累加器（打破 rax 串行）**，而非操作数栈深度。
+
+## Batch 126 — SHA-256 compress 指令级对照（只读）：差距=mov 主导（结构性）
+
+同一 SHA-256 算法（u32 状态 / K / W / 64 轮）：Vatric native opt3（`sha256_bench.s` round 循环 1080–1308）vs gcc 12 `-O3 -fno-unroll-loops -fno-tree-vectorize`（round 循环 .L4→.L8）。**每轮一次**统计：
+
+| 类别/轮 | Vatric opt3 | gcc -O3 |
+|---|---|---|
+| 总指令 | **229** | **38** |
+| 算术 (add/xor/and/or/shl/shr/sar/rol/ror) | 47 | 24 |
+| mov 家族 | **174（75%）** | 10（26%） |
+| 其中 reg-reg / 带内存 | 156 / 18 | ~0 / (addl (%r14,%r8) 折叠) |
+| 控制 (cmp/jcc/jmp) | 2 | 2 |
+| 旋转实现 | `shl+sar+or`（18 条）| `ror`/`rol`（6 条）|
+
+**3–5 个差异模式**：
+1. **mov 主导（决定性）**：Vatric 174 vs gcc 10，多出 ~164 mov/轮 —— 全部来自「每操作经 rax 中转 + rbx/rcx 溢出舞蹈」。这是 6× 指令差距的主体。
+2. **状态落栈 vs 驻寄存器**：Vatric 状态/临时经 `[rbp-]`/rax；gcc 全在 r8–r13/esi/edi（状态 0 次 load/store）。
+3. **旋转指令选择**：Vatric 的 maskless `rotr=(x>>n)|(x<<(32-n))` 命中不了现有「带 mask」旋转 peephole → 发 `shl+sar+or`(3)；gcc 发 `ror`(1)。差 ~12 条/轮（≈5%，次要）。
+4. **u32 截断开销**：Vatric 额外 `and`/`movabs`（u32 掩码 + 64-bit 常数）。
+
+**结论（数据说话）**：差距**主要由 mov 主导**（75%），根因是「所有 temp 经 rax 中转」的结构性设计 → 针对性修复只能是 **Batch 124 多累加器（目标寄存器直写，减 mov）**，即那个大改。**非**调度（122：0%）、**非**操作数栈深度（125：0%）、**非**寄存器容量（load/store 仅 18 vs mov 156）。旋转指令选择是独立的次要 ~5% micro-win（maskless rotate 风险中，未做）。故本批**不改代码**（真解是大改，且 <15%），数据记入 `TECH_DEBT`（结构性上限已证）。
