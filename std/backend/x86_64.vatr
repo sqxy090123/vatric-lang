@@ -649,6 +649,8 @@ struct XLocals {
     u64 loop_depth;
     byte** prom_names; /* registers holding the promoted loop locals (innermost) */
     u64 prom_n;        /* how many are promoted in the current loop (0 = none) */
+    u8 multiacc;       /* Batch 127: VATR_MULTIACC=1 multi-register eval (spike) */
+    u8 in_dual;        /* re-entrancy guard: nested fallback must not re-enter dual */
     byte** cand_names; /* frequency-tally scratch used by x_prom_analyze */
     u64* cand_counts;
     u64 cand_n;
@@ -717,6 +719,8 @@ void xloc_init(XLocals* t) {
     t->cont_lab = malloc(x_loop_max() * 8);
     t->loop_depth = 0;
     t->prom_n = 0;
+    t->multiacc = 0;
+    t->in_dual = 0;
     t->prom_names = malloc(x_prom_max() * 8);
     t->cand_names = malloc(x_prom_cand_cap() * 8);
     t->cand_counts = malloc(x_prom_cand_cap() * 8);
@@ -2283,6 +2287,59 @@ void x_emit_as(ce::Out* o, byte* ty) {
     if (lx::streq(ty, "bool") != 0) { ce::out_str(o, "    test rax, rax\n    setne al\n    movzx rax, al\n"); return; }
 }
 
+
+/* ---- Batch 127: multi-register expression eval (VATR_MULTIACC=1, spike) ----
+ * Computes an arithmetic expression tree into a small register pool (r10,r11,
+ * r8,r9) with 2-address ops, so independent sub-results no longer funnel through
+ * rax (the Batch-126-diagnosed mov overhead). Only ADD/SUB/AND/OR/XOR; every
+ * other node falls back to emit_x86_expr (rax) then a single mov. Loop promotion
+ * is disabled when multiacc is on (x_prom_analyze skipped) so the pool is free;
+ * the pool avoids rsi/rdi (used by SSE/SHA-NI intrinsics as pointers). */
+byte* x_reg64(u64 d) { if (d == 0) { return "r10"; } if (d == 1) { return "r11"; } if (d == 2) { return "r8"; } return "r9"; }
+byte* x_reg32(u64 d) { if (d == 0) { return "r10d"; } if (d == 1) { return "r11d"; } if (d == 2) { return "r8d"; } return "r9d"; }
+u8 x_ma_op(ast::BinOp op) {
+    if (op == ast::BinOp::OP_ADD) { return 1; }
+    if (op == ast::BinOp::OP_SUB) { return 1; }
+    if (op == ast::BinOp::OP_BITAND) { return 1; }
+    if (op == ast::BinOp::OP_BITOR) { return 1; }
+    if (op == ast::BinOp::OP_BITXOR) { return 1; }
+    return 0;
+}
+void emit_binop_rr(ce::Out* o, ast::BinOp op, byte* rd, byte* rs) {
+    byte* ins = "xor";
+    if (op == ast::BinOp::OP_ADD) { ins = "add"; }
+    else if (op == ast::BinOp::OP_SUB) { ins = "sub"; }
+    else if (op == ast::BinOp::OP_BITAND) { ins = "and"; }
+    else if (op == ast::BinOp::OP_BITOR) { ins = "or"; }
+    else { ins = "xor"; }
+    ce::out_str(o, "    "); ce::out_str(o, ins); ce::out_str(o, " ");
+    ce::out_str(o, rd); ce::out_str(o, ", "); ce::out_str(o, rs); ce::out_str(o, "\n");
+}
+void emit_into(ce::Out* o, XLocals* t, ast::Expr* e, u64 d, u64 nparams) {
+    u8 sv = t->in_dual;
+    t->in_dual = 1;
+    u8 handled = 0;
+    match (*e) {
+        ast::Expr::Binary(lhs, op, rhs) => {
+            if (x_ma_op(op) != 0 && d < 3) {
+                emit_into(o, t, lhs, d, nparams);
+                emit_into(o, t, rhs, d + 1, nparams);
+                emit_binop_rr(o, op, x_reg64(d), x_reg64(d + 1));
+                if ((x_expr_is_u32(t, lhs) != 0 || x_expr_is_u32(t, rhs) != 0) && x_u32_op_needs_mask(op) != 0) {
+                    ce::out_str(o, "    mov "); ce::out_str(o, x_reg32(d)); ce::out_str(o, ", "); ce::out_str(o, x_reg32(d)); ce::out_str(o, "\n");
+                }
+                handled = 1;
+            }
+        }
+        _ => { }
+    }
+    if (handled == 0) {
+        emit_x86_expr(o, t, e, nparams);
+        ce::out_str(o, "    mov "); ce::out_str(o, x_reg64(d)); ce::out_str(o, ", rax\n");
+    }
+    t->in_dual = sv;
+}
+
 void emit_x86_expr(ce::Out* o, XLocals* t, ast::Expr* e, u64 nparams) {
     /* Null-expression guard: statements like `return;` (no value) and some
      * statement forms carry a null Expr*. The C backend guards `if (e == 0)`
@@ -2738,6 +2795,11 @@ void emit_x86_expr(ce::Out* o, XLocals* t, ast::Expr* e, u64 nparams) {
                         }
                         handled = 1;
                     }
+                }
+                if (handled == 0 && t->multiacc != 0 && x_ma_op(op) != 0 && x_prom_expr_bad(e) == 0 && t->in_dual == 0) {
+                    emit_into(o, t, e, 0, nparams);
+                    ce::out_str(o, "    mov rax, r10\n");
+                    handled = 2;
                 }
                 if (handled == 0) {
                     emit_x86_expr(o, t, lhs, nparams);
@@ -3806,7 +3868,8 @@ void emit_x86_stmt(ce::Out* o, XLocals* t, ast::Stmt* s, u64 nparams) {
              * the loop is unsafe to promote (Call/AddrOf/EnumConstruct/nested
              * loop present), in which case both loops below are no-ops. */
             u64 saved_pn = t->prom_n;
-            x_prom_analyze(t, cond, body, nbody);
+            if (t->multiacc == 0) { x_prom_analyze(t, cond, body, nbody); }
+            else { t->prom_n = 0; }
             u64 pi = 0;
             while (pi < t->prom_n) {
                 u64 pidx = xloc_idx(t, t->prom_names[pi]);
@@ -4136,6 +4199,7 @@ void emit_x86_func(ce::Out* o, ast::FuncDecl* fd, ast::Program* prog) {
      * incoming SysV register args here), then locals fill the next slots. */
     XLocals locals;
     xloc_init(&locals);
+    locals.multiacc = o->multiacc;
     /* Register every struct so member/field addressing can resolve offsets and
      * sizes (mirrors codegen's register_struct over the whole program). */
     u64 si = 0;

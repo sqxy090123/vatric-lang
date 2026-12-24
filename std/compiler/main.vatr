@@ -184,6 +184,7 @@ i32 run_x86_target(ast::Program* prog, byte* out_path) {
     out.len = 0;
     out.cap = 65536;
     out.has_narrow_err = 0;
+    out.multiacc = 0;
     out.label_n = 0;
     u64 strcap = 1024;
     strcap = strcap * 8;
@@ -196,6 +197,9 @@ i32 run_x86_target(ast::Program* prog, byte* out_path) {
     byte* ra_flag = getenv("VATR_RA");
     u8 ra = 0;
     if (ra_flag != 0) { ra = streq_lit(ra_flag, "1"); }
+    /* Batch 127: VATR_MULTIACC=1 -> multi-register expression eval (spike). */
+    byte* ma_flag = getenv("VATR_MULTIACC");
+    if (ma_flag != 0) { out.multiacc = streq_lit(ma_flag, "1"); }
     x86::emit_x86_program(&out, prog, ra);
 
     /* Write the .s file. out_path already ends in ".s" (the shell sets it). */
