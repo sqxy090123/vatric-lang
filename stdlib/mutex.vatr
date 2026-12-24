@@ -1,0 +1,27 @@
+/* Batch 129 Task 3: a spinlock built on the atomic builtins (no language
+ * change, C/x86 only -- the VM rejects atomics). `state` is 0 = unlocked,
+ * 1 = locked.
+ *
+ * This is a pure spinlock: under contention it busy-waits. On a single core or
+ * when threads outnumber cores it burns CPU; callers that expect long critical
+ * sections should add their own backoff. There is no deadlock detection --
+ * whoever locks a Mutex must unlock it. */
+
+struct Mutex {
+    i64 state;
+}
+
+i64 mutex_lock(Mutex* m) {
+    while (atomic_cas(&m->state, 0, 1) != 0) { }
+    return 0;
+}
+
+i64 mutex_unlock(Mutex* m) {
+    atomic_xchg(&m->state, 0);
+    return 0;
+}
+
+/* 0 = acquired (was unlocked), non-zero = busy. */
+i64 mutex_trylock(Mutex* m) {
+    return atomic_cas(&m->state, 0, 1);
+}

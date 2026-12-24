@@ -1657,6 +1657,22 @@ void emit_expr(VecU8* c, Ctx* ctx, ast::Expr* e) {
                 emit_u64(c, 0);
                 return;
             }
+            if (lx::streq(name, "cpu_count") != 0) {
+                /* Batch 129: the VM is a single-threaded sandbox -> report 1. */
+                emit_u8(c, op_push_u64());
+                emit_u64(c, 1);
+                return;
+            }
+            if (lx::streq(name, "atomic_add") != 0 || lx::streq(name, "atomic_cas") != 0
+                || lx::streq(name, "atomic_xchg") != 0) {
+                /* Batch 129: atomics need real multi-threaded hardware; the VM
+                 * is single-threaded, so reject rather than fake them. */
+                if (ctx->has_error == 0) {
+                    ctx->has_error = 1;
+                    ctx->error_msg = "atomic_* builtins are not supported on the VM backend; compile with --target=c or x86";
+                }
+                return;
+            }
             if (lx::streq(name, "alloc_huge") != 0) {
                 if (ctx->has_error == 0) {
                     ctx->has_error = 1;

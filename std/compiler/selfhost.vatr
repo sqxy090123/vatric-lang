@@ -8601,6 +8601,22 @@ void emit_expr(VecU8* c, Ctx* ctx, Expr* e) {
                 emit_u64(c, 0);
                 return;
             }
+            if (streq(name, "cpu_count") != 0) {
+                
+                emit_u8(c, op_push_u64());
+                emit_u64(c, 1);
+                return;
+            }
+            if (streq(name, "atomic_add") != 0 || streq(name, "atomic_cas") != 0
+                || streq(name, "atomic_xchg") != 0) {
+                
+
+                if (ctx->has_error == 0) {
+                    ctx->has_error = 1;
+                    ctx->error_msg = "atomic_* builtins are not supported on the VM backend; compile with --target=c or x86";
+                }
+                return;
+            }
             if (streq(name, "alloc_huge") != 0) {
                 if (ctx->has_error == 0) {
                     ctx->has_error = 1;
@@ -10998,6 +11014,10 @@ void emit_c_expr(CEmitCtx* cx, Out* o, Expr* e) {
                 } else {
                     out_str(o, "(0)");
                 }
+            } else if (streq_eq(name, "cpu_count") != 0) {
+                
+
+                out_str(o, "(long)sysconf(84)");
             } else if (streq_eq(name, "alloc_huge") != 0) {
                 out_str(o, "__vatr_alloc_huge(");
                 if (nargs >= 1) { emit_c_expr(cx, o, args[0]); } else { out_str(o, "0"); }
@@ -11019,6 +11039,24 @@ void emit_c_expr(CEmitCtx* cx, Out* o, Expr* e) {
                 out_str(o, "))");
                 if (streq_eq(name, "umulhi") != 0) { out_str(o, ") >> 64)"); }
                 else { out_str(o, ")"); }
+            } else if (streq_eq(name, "atomic_add") != 0 || streq_eq(name, "atomic_xchg") != 0) {
+                
+
+                if (streq_eq(name, "atomic_add") != 0) { out_str(o, "__atomic_fetch_add((long*)("); }
+                else { out_str(o, "__atomic_exchange_n((long*)("); }
+                if (nargs >= 1) { emit_c_expr(cx, o, args[0]); } else { out_str(o, "0"); }
+                out_str(o, "), (long)(");
+                if (nargs >= 2) { emit_c_expr(cx, o, args[1]); } else { out_str(o, "0"); }
+                out_str(o, "), 5)");
+            } else if (streq_eq(name, "atomic_cas") != 0) {
+                
+                out_str(o, "__vatr_atomic_cas((long*)(");
+                if (nargs >= 1) { emit_c_expr(cx, o, args[0]); } else { out_str(o, "0"); }
+                out_str(o, "), (long)(");
+                if (nargs >= 2) { emit_c_expr(cx, o, args[1]); } else { out_str(o, "0"); }
+                out_str(o, "), (long)(");
+                if (nargs >= 3) { emit_c_expr(cx, o, args[2]); } else { out_str(o, "0"); }
+                out_str(o, "))");
             } else if (c_is_vintrin(name) != 0) {
                 emit_c_vintrin(cx, o, name, args, nargs);
             } else {
@@ -11607,6 +11645,17 @@ void emit_c_program(Out* o, Program* prog) {
     out_str(o, "extern unsigned long fread(void*, unsigned long, unsigned long, void*);\n");
     out_str(o, "extern unsigned long fwrite(const void*, unsigned long, unsigned long, void*);\n");
     out_str(o, "extern char* getenv(const char*);\n");
+    
+
+
+    out_str(o, "extern long sysconf(int);\n");
+    out_str(o, "static long __vatr_atomic_cas(long* p, long e, long n) {\n");
+    out_str(o, "    long old = __atomic_load_n(p, 5);\n");
+    out_str(o, "    while (1) {\n");
+    out_str(o, "        if (old != e) { return old; }\n");
+    out_str(o, "        if (__atomic_compare_exchange_n(p, &old, n, 0, 5, 5)) { return e; }\n");
+    out_str(o, "    }\n");
+    out_str(o, "}\n");
     
 
 
@@ -13323,6 +13372,13 @@ void emit_op_restore_rcx(Out* o, XLocals* t) {
     else if (d == 1) { out_str(o, "    mov rcx, r12\n"); }
     else { out_str(o, "    pop rcx\n"); t->pending_stack = t->pending_stack - 8; }
 }
+void emit_op_restore_rdx(Out* o, XLocals* t) {
+    t->edepth = t->edepth - 1;
+    u64 d = t->edepth;
+    if (d == 0) { out_str(o, "    mov rdx, rbx\n"); }
+    else if (d == 1) { out_str(o, "    mov rdx, r12\n"); }
+    else { out_str(o, "    pop rdx\n"); t->pending_stack = t->pending_stack - 8; }
+}
 
 
 
@@ -14769,6 +14825,41 @@ void emit_x86_expr(Out* o, XLocals* t, Expr* e, u64 nparams) {
                 out_str(o, "], rax\n.L");
                 out_u64(o, hit);
                 out_str(o, ":\n    sub rax, 1\n");
+            } else if (streq(name, "cpu_count") != 0) {
+                
+
+                out_str(o, "    mov edi, 84\n");
+                emit_aligned_call(o, t, "sysconf");
+            } else if (streq(name, "atomic_add") != 0 || streq(name, "atomic_xchg") != 0) {
+                
+
+                if (nargs >= 1) { emit_x86_expr(o, t, args[0], nparams); }
+                else { out_str(o, "    xor eax, eax\n"); }
+                emit_op_save(o, t);
+                if (nargs >= 2) { emit_x86_expr(o, t, args[1], nparams); }
+                else { out_str(o, "    xor eax, eax\n"); }
+                out_str(o, "    mov rcx, rax\n");
+                emit_op_restore_rax(o, t);
+                if (streq(name, "atomic_add") != 0) { out_str(o, "    lock xadd [rax], rcx\n"); }
+                else { out_str(o, "    xchg [rax], rcx\n"); }
+                out_str(o, "    mov rax, rcx\n");
+            } else if (streq(name, "atomic_cas") != 0) {
+                
+
+
+
+                if (nargs >= 1) { emit_x86_expr(o, t, args[0], nparams); }
+                else { out_str(o, "    xor eax, eax\n"); }
+                emit_op_save(o, t);
+                if (nargs >= 2) { emit_x86_expr(o, t, args[1], nparams); }
+                else { out_str(o, "    xor eax, eax\n"); }
+                emit_op_save(o, t);
+                if (nargs >= 3) { emit_x86_expr(o, t, args[2], nparams); }
+                else { out_str(o, "    xor eax, eax\n"); }
+                out_str(o, "    mov rcx, rax\n");
+                emit_op_restore_rax(o, t);
+                emit_op_restore_rdx(o, t);
+                out_str(o, "    lock cmpxchg [rdx], rcx\n");
             } else if (streq(name, "alloc_huge") != 0) {
                 
 

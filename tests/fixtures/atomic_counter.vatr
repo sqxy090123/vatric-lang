@@ -1,0 +1,33 @@
+/* Batch 129 Task 2: atomic_add race-freedom. Two pthreads each perform M
+ * atomic_add(+1) on one shared counter; the final value must be exactly 2*M
+ * (a plain read-modify-write would lose updates). Returns 0 on success, 99 on
+ * a lost update. C/x86 only (the VM rejects atomics). */
+use "../../stdlib/thread.vatr";
+
+struct AC { i64* ctr; i64 m; }
+
+i64 ac_run(AC* a) {
+    i64 k = 0;
+    while (k < a->m) { atomic_add(a->ctr, 1); k = k + 1; }
+    return 0;
+}
+
+i64 main() {
+    i64* ctr = malloc(8);
+    ctr[0] = 0;
+    i64 nthreads = 2;
+    i64 m = 100000;
+    [AC; 8] jobs;
+    [i64; 8] tids;
+    i64 k = 0;
+    while (k < nthreads) {
+        jobs[k].ctr = ctr;
+        jobs[k].m = m;
+        pthread_create(&tids[k], 0, ac_run, &jobs[k]);
+        k = k + 1;
+    }
+    k = 0;
+    while (k < nthreads) { pthread_join(tids[k], 0); k = k + 1; }
+    if (ctr[0] != nthreads * m) { return 99; }
+    return 0;
+}

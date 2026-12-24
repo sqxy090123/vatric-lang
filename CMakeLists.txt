@@ -215,6 +215,26 @@ add_test(NAME miner_demo
     COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_miner_demo.sh
     $<TARGET_FILE:vatricc>)
 
+# Batch 129: cpu_count() + parallel_for auto-thread selection (auto == serial).
+add_test(NAME parallel_auto
+    COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_parallel_auto.sh
+    $<TARGET_FILE:vatricc> $<TARGET_FILE:vatrvm>)
+
+# Batch 129: atomic_add/cas/xchg (semantics + race-free; VM rejects).
+add_test(NAME atomic
+    COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_atomic.sh
+    $<TARGET_FILE:vatricc>)
+
+# Batch 129: stdlib/mutex.vatr spinlock mutual exclusion (native == C).
+add_test(NAME mutex
+    COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_mutex.sh
+    $<TARGET_FILE:vatricc>)
+
+# Batch 129: parallel_for_tid per-thread scratchpads (deterministic; native == C).
+add_test(NAME mt_scratchpads
+    COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_mt_scratchpads.sh
+    $<TARGET_FILE:vatricc>)
+
 # Top-level named constants (`const NAME = <expr>;`) on the self-hosted
 # compiler: the value is inlined to an IntLit, so consts.vatr must exit 42 on
 # the native, C and VM backends. (The LLVM seed only supports local `const`.)

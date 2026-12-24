@@ -8,6 +8,8 @@
 use "thread.vatr";
 
 i64 parallel_for(i64 threads, i64* arr, i64 n, fn(i64) -> i64 f) {
+    /* Batch 129: threads < 1 -> auto-detect the online CPU count. */
+    if (threads < 1) { threads = cpu_count(); }
     if (threads < 1) { threads = 1; }
     if (threads > 8) { threads = 8; }
     if (n < threads) { threads = n; }
@@ -26,6 +28,59 @@ i64 parallel_for(i64 threads, i64* arr, i64 n, fn(i64) -> i64 f) {
         jobs[k].hi = hi;
         tids[k] = 0;
         pthread_create(&tids[k], 0, thread_job_run, &jobs[k]);
+        k = k + 1;
+    }
+    k = 0;
+    while (k < threads) {
+        pthread_join(tids[k], 0);
+        k = k + 1;
+    }
+    return 0;
+}
+
+/* Batch 129 Task 4: per-thread work with the thread index. Same static
+ * contiguous sharding as parallel_for, but the worker also receives its tid
+ * (0..threads-1) and, via the `i64** arr` pointer array, its OWN per-thread
+ * scratchpad (arr[i]). Used for the "each thread owns a large scratchpad"
+ * mining pattern. Up to PAR_MAX threads; C/x86 only (pthreads). */
+struct ThreadJobTid {
+    fn(i64, i64*) -> i64 fn;
+    i64** arr;
+    i64 lo;
+    i64 hi;
+    i64 tid;
+}
+
+i64 thread_job_run_tid(ThreadJobTid* j) {
+    i64 i = j->lo;
+    while (i < j->hi) {
+        i64 r = j->fn(j->tid, j->arr[i]);
+        i = i + 1;
+    }
+    return 0;
+}
+
+i64 parallel_for_tid(i64 threads, i64** arr, i64 n, fn(i64, i64*) -> i64 f) {
+    if (threads < 1) { threads = cpu_count(); }
+    if (threads < 1) { threads = 1; }
+    if (threads > 8) { threads = 8; }
+    if (n < threads) { threads = n; }
+    if (threads < 1) { return 0; }
+    [ThreadJobTid; 8] jobs;
+    [i64; 8] tids;
+    i64 per = n / threads;
+    i64 k = 0;
+    while (k < threads) {
+        i64 lo = k * per;
+        i64 hi = lo + per;
+        if (k + 1 == threads) { hi = n; }
+        jobs[k].fn = f;
+        jobs[k].arr = arr;
+        jobs[k].lo = lo;
+        jobs[k].hi = hi;
+        jobs[k].tid = k;
+        tids[k] = 0;
+        pthread_create(&tids[k], 0, thread_job_run_tid, &jobs[k]);
         k = k + 1;
     }
     k = 0;

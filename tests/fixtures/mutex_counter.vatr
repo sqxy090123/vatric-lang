@@ -1,0 +1,42 @@
+/* Batch 129 Task 3: mutex mutual-exclusion test. Two pthreads each lock the
+ * shared Mutex, do a NON-atomic read-modify-write on a counter, then unlock.
+ * With correct mutual exclusion the final counter is exactly 2*M (no lost
+ * updates). Returns 0 on success, 99 otherwise. C/x86 only. */
+use "../../stdlib/thread.vatr";
+use "../../stdlib/mutex.vatr";
+
+struct MC { Mutex* mu; i64* ctr; i64 m; }
+
+i64 mc_run(MC* a) {
+    i64 k = 0;
+    while (k < a->m) {
+        mutex_lock(a->mu);
+        a->ctr[0] = a->ctr[0] + 1;
+        mutex_unlock(a->mu);
+        k = k + 1;
+    }
+    return 0;
+}
+
+i64 main() {
+    Mutex* mu = malloc(8);
+    mu->state = 0;
+    i64* ctr = malloc(8);
+    ctr[0] = 0;
+    i64 nthreads = 2;
+    i64 m = 50000;
+    [MC; 8] jobs;
+    [i64; 8] tids;
+    i64 k = 0;
+    while (k < nthreads) {
+        jobs[k].mu = mu;
+        jobs[k].ctr = ctr;
+        jobs[k].m = m;
+        pthread_create(&tids[k], 0, mc_run, &jobs[k]);
+        k = k + 1;
+    }
+    k = 0;
+    while (k < nthreads) { pthread_join(tids[k], 0); k = k + 1; }
+    if (ctr[0] != nthreads * m) { return 99; }
+    return 0;
+}

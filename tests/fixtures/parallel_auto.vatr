@@ -1,0 +1,57 @@
+/* Batch 129 Task 1: parallel_for auto-thread selection (threads < 1 -> cpu_count).
+ *
+ * Env MODE:
+ *   (unset/other) -> check mode: parallel_for result must equal a serial map
+ *                    (returns 0 on match, 99 on mismatch).
+ *   p             -> timing mode: run parallel_for only, return sum & 255.
+ *   s             -> timing mode: run the same map serially, return sum & 255.
+ * Env PAR_TH (first byte '1') forces 1 thread (serial), else auto (cpu_count).
+ */
+use "../../stdlib/parallel.vatr";
+
+i64 heavy(i64 x) {
+    i64 s = 0;
+    i64 k = 0;
+    while (k < 1000) { s = s + (x * 7 + k * 3); k = k + 1; }
+    return s;
+}
+
+i64 main() {
+    i64 n = 20000;
+    i64* a = malloc(n * 8);
+    i64 i = 0;
+    while (i < n) { a[i] = i + 1; i = i + 1; }
+
+    i64 th = 0;
+    byte* t = getenv("PAR_TH");
+    if (t != 0) { if (t[0] == 49) { th = 1; } }
+
+    i64 mode = 0;
+    byte* m = getenv("MODE");
+    if (m != 0) {
+        if (m[0] == 112) { mode = 1; }
+        else { if (m[0] == 115) { mode = 2; } }
+    }
+
+    if (mode == 1) {
+        parallel_for(th, a, n, heavy);
+        i64 s = serial_sum(a, n);
+        return s & 255;
+    }
+    if (mode == 2) {
+        i = 0;
+        while (i < n) { a[i] = heavy(a[i]); i = i + 1; }
+        i64 s = serial_sum(a, n);
+        return s & 255;
+    }
+
+    i64* b = malloc(n * 8);
+    i = 0;
+    while (i < n) { b[i] = i + 1; i = i + 1; }
+    parallel_for(th, a, n, heavy);
+    i = 0;
+    while (i < n) { b[i] = heavy(b[i]); i = i + 1; }
+    i = 0;
+    while (i < n) { if (a[i] != b[i]) { return 99; } i = i + 1; }
+    return 0;
+}

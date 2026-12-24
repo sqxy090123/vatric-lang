@@ -1076,6 +1076,13 @@ void emit_op_restore_rcx(ce::Out* o, XLocals* t) {
     else if (d == 1) { ce::out_str(o, "    mov rcx, r12\n"); }
     else { ce::out_str(o, "    pop rcx\n"); t->pending_stack = t->pending_stack - 8; }
 }
+void emit_op_restore_rdx(ce::Out* o, XLocals* t) {
+    t->edepth = t->edepth - 1;
+    u64 d = t->edepth;
+    if (d == 0) { ce::out_str(o, "    mov rdx, rbx\n"); }
+    else if (d == 1) { ce::out_str(o, "    mov rdx, r12\n"); }
+    else { ce::out_str(o, "    pop rdx\n"); t->pending_stack = t->pending_stack - 8; }
+}
 
 /* Emit `call <name>` with rsp forced 16-byte aligned, per the SysV ABI. The
  * frame baseline is 16-aligned (prologue rounds the frame up to a multiple of
@@ -2522,6 +2529,41 @@ void emit_x86_expr(ce::Out* o, XLocals* t, ast::Expr* e, u64 nparams) {
                 ce::out_str(o, "], rax\n.L");
                 ce::out_u64(o, hit);
                 ce::out_str(o, ":\n    sub rax, 1\n");
+            } else if (lx::streq(name, "cpu_count") != 0) {
+                /* Batch 129: cpu_count() -> sysconf(_SC_NPROCESSORS_ONLN=84).
+                 * sysconf returns long in rax; the native binary links libc. */
+                ce::out_str(o, "    mov edi, 84\n");
+                emit_aligned_call(o, t, "sysconf");
+            } else if (lx::streq(name, "atomic_add") != 0 || lx::streq(name, "atomic_xchg") != 0) {
+                /* Batch 129: atomic_add(p,v)/atomic_xchg(p,v) -> old value. p=arg0,
+                 * v=arg1. `lock xadd`/`xchg [mem],reg` leave the old value in rcx. */
+                if (nargs >= 1) { emit_x86_expr(o, t, args[0], nparams); }
+                else { ce::out_str(o, "    xor eax, eax\n"); }
+                emit_op_save(o, t);
+                if (nargs >= 2) { emit_x86_expr(o, t, args[1], nparams); }
+                else { ce::out_str(o, "    xor eax, eax\n"); }
+                ce::out_str(o, "    mov rcx, rax\n");
+                emit_op_restore_rax(o, t);
+                if (lx::streq(name, "atomic_add") != 0) { ce::out_str(o, "    lock xadd [rax], rcx\n"); }
+                else { ce::out_str(o, "    xchg [rax], rcx\n"); }
+                ce::out_str(o, "    mov rax, rcx\n");
+            } else if (lx::streq(name, "atomic_cas") != 0) {
+                /* Batch 129: atomic_cas(p,expected,new) -> old. cmpxchg uses
+                 * rax=expected, rcx=new, [rdx]=p: on success [rdx]=rcx and rax
+                 * stays expected; on failure rax=current [rdx]. Either way rax
+                 * ends holding the observed old value. */
+                if (nargs >= 1) { emit_x86_expr(o, t, args[0], nparams); }
+                else { ce::out_str(o, "    xor eax, eax\n"); }
+                emit_op_save(o, t);
+                if (nargs >= 2) { emit_x86_expr(o, t, args[1], nparams); }
+                else { ce::out_str(o, "    xor eax, eax\n"); }
+                emit_op_save(o, t);
+                if (nargs >= 3) { emit_x86_expr(o, t, args[2], nparams); }
+                else { ce::out_str(o, "    xor eax, eax\n"); }
+                ce::out_str(o, "    mov rcx, rax\n");
+                emit_op_restore_rax(o, t);
+                emit_op_restore_rdx(o, t);
+                ce::out_str(o, "    lock cmpxchg [rdx], rcx\n");
             } else if (lx::streq(name, "alloc_huge") != 0) {
                 /* Batch 44: alloc_huge(n) -> mmap with MAP_HUGETLB, fall back to
                  * a normal anonymous mapping, else return 0. Linux mmap is

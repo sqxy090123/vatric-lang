@@ -1,0 +1,12 @@
+/* Batch 129 Task 2: single-thread atomic semantics. atomic_add/xchg/cas must
+ * each return the OLD value and store correctly. Checksum of the observed old
+ * values + final memory = 138 (10+15+99+7+7). C/x86 only (VM rejects atomics). */
+i64 main() {
+    i64* c = malloc(8);
+    c[0] = 10;
+    i64 o1 = atomic_add(c, 5);
+    i64 o2 = atomic_xchg(c, 99);
+    i64 o3 = atomic_cas(c, 99, 7);
+    i64 o4 = atomic_cas(c, 100, 8);
+    return (o1 + o2 + o3 + o4 + c[0]) & 255;
+}
