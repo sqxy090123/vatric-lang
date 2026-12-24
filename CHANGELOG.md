@@ -35,6 +35,46 @@ the correctness debts were cleared, plus a register-allocation investigation.
   generics across modules are a clear error). `#11` x86 scalar f64, `#12`
   C-seed `as` in declarators, `#13`/`#14`/`#15` VM backend gaps.
 
+## v1.1.x — post-v1.1.0 hardening & mining runtime (Batches 101–129)
+
+### Performance (opt-in / gated; default codegen unchanged unless noted)
+- **cmp→branch peephole** (Batch 116): `cmp;setcc;movzx;test;jz` rewritten to
+  `cmp;j<inv>` — randomx −13%, aes −9% (default path).
+- **`cpu_has` cache + `stdlib/sha256.vatr`** (Batch 117): `.LVFEAT` table caches
+  CPUID; SHA-256 auto-dispatches to SHA-NI (1.68x), `sha256_soft()` forces SW.
+- **Multi-register expression eval** (Batches 124–128, `VATR_MULTIACC=1`):
+  breaks the single-`rax` serialization by evaluating ADD/SUB/BITAND/BITOR/
+  BITXOR trees into r10/r11/r8/r9. Scoped to deep call-free loops (depth≥6) so
+  shallow/promotion-heavy loops keep loop promotion. SHA-256 −18%, randomx −6%;
+  sum/aes/blake2b/scrypt/mixed no regression; **rsa +16% (known caveat, opt-in
+  only; default MA=0 byte-identical)**. See TECH_DEBT.
+- **Investigated & rejected** (documented, reverted): hot-loop invariant
+  residency (Batch 120, +37%), instruction scheduling / reassociation
+  (Batches 121–123, 0%), operand-stack expansion (Batch 125, 0% on SHA).
+
+### Benchmarks
+- **`tests/mixed_c.c` + `tests/mixed_vatric.vatr`** (Batch 118): randomx-like +
+  SHA-256 + BLAKE2b + AES + 4 MiB scratchpad; C -O3 and Vatric native produce
+  identical checksums for two seeds (CTest `mixed`).
+- **`FEATURE_AUDIT.md`** (Batches 114–115): 18-feature audit matrix (effective /
+  placebo / harmful) + feature admission rules (each new feature ships with a
+  correctness AND activation test).
+
+### Mining runtime (Batch 129)
+- **`cpu_count()` builtin**: C/x86 `sysconf(_SC_NPROCESSORS_ONLN)`, VM=1;
+  `parallel_for(threads<1, ...)` auto-selects it.
+- **Atomic builtins** `atomic_add` / `atomic_cas` / `atomic_xchg` (i64*,
+  seq_cst, return old value): C `__atomic_*`, x86 `lock xadd`/`xchg`/
+  `lock cmpxchg`; the VM rejects them (single-threaded sandbox).
+- **`stdlib/mutex.vatr`** spinlock (lock/unlock/trylock) built on the atomics.
+- **`parallel_for_tid` + `examples/mt_scratchpads.vatr`**: each thread gets its
+  tid and its own 2 MiB scratchpad via an `i64**` pointer array; deterministic.
+
+### Known limitation carried forward
+- Full GPR register allocation with coalescing (ROADMAP #1 / TECH_DEBT #9) —
+  the accumulator is still the shipped codegen; `VATR_MULTIACC=1`/`VATR_RA=1`
+  are opt-in. x86 unsigned `%`/`/` emit signed `cqo;idiv` (TECH_DEBT #17).
+
 ## v1.0.0 — self-hosting, mining-oriented (this release)
 
 The compiler compiles itself (three independent bootstrap chains) and runs real
