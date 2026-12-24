@@ -14587,6 +14587,67 @@ void emit_into(Out* o, XLocals* t, Expr* e, u64 d, u64 nparams) {
     t->in_dual = sv;
 }
 
+
+
+
+
+
+u64 x_expr_depth(Expr* e) {
+    if (e == 0) { return 0; }
+    match (*e) {
+        Expr::Binary(l, op, r) => { u64 a = x_expr_depth(l); u64 b = x_expr_depth(r); if (b > a) { a = b; } return 1 + a; }
+        Expr::Index(b, i) => { u64 a = x_expr_depth(b); u64 c = x_expr_depth(i); if (c > a) { a = c; } return 1 + a; }
+        Expr::Member(b, f, dot) => { return 1 + x_expr_depth(b); }
+        Expr::Deref(inner) => { return 1 + x_expr_depth(inner); }
+        Expr::Neg(inner) => { return 1 + x_expr_depth(inner); }
+        Expr::BitNot(inner) => { return 1 + x_expr_depth(inner); }
+        Expr::LogNot(inner) => { return 1 + x_expr_depth(inner); }
+        Expr::AsCast(inner, ty) => { return 1 + x_expr_depth(inner); }
+        _ => { return 0; }
+    }
+}
+u8 x_expr_deep_ok(Expr* e) {
+    if (x_prom_expr_bad(e) != 0) { return 0; }
+    if (x_expr_depth(e) >= 6) { return 1; }
+    return 0;
+}
+u8 x_stmt_deep(Stmt* s) {
+    if (s == 0) { return 0; }
+    match (*s) {
+        Stmt::VarDecl(name, ty, init) => { return x_expr_deep_ok(init); }
+        Stmt::AssignStmt(name, value) => { return x_expr_deep_ok(value); }
+        Stmt::ReturnStmt(value) => { return x_expr_deep_ok(value); }
+        Stmt::ExprStmt(expr) => { return x_expr_deep_ok(expr); }
+        Stmt::DerefAssign(t, v) => { return x_bad_or(x_expr_deep_ok(t), x_expr_deep_ok(v)); }
+        Stmt::MemberAssign(b, f, d, v) => { return x_bad_or(x_expr_deep_ok(b), x_expr_deep_ok(v)); }
+        Stmt::IndexStore(b, idx, v) => { return x_bad_or(x_bad_or(x_expr_deep_ok(b), x_expr_deep_ok(idx)), x_expr_deep_ok(v)); }
+        Stmt::IfStmt(c, tb, nt, eb, ne) => {
+            u8 b = x_expr_deep_ok(c); u64 i = 0;
+            while (i < nt) { b = x_bad_or(b, x_stmt_deep(tb[i])); i = i + 1; }
+            i = 0; while (i < ne) { b = x_bad_or(b, x_stmt_deep(eb[i])); i = i + 1; }
+            return b;
+        }
+        Stmt::WhileStmt(c, body, n) => {
+            u8 b = x_expr_deep_ok(c); u64 i = 0;
+            while (i < n) { b = x_bad_or(b, x_stmt_deep(body[i])); i = i + 1; }
+            return b;
+        }
+        Stmt::BlockStmt(body, n) => {
+            u8 b = 0; u64 i = 0;
+            while (i < n) { b = x_bad_or(b, x_stmt_deep(body[i])); i = i + 1; }
+            return b;
+        }
+        _ => { return 0; }
+    }
+}
+u8 x_loop_deep(Expr* cond, Stmt** body, u64 nbody) {
+    if (x_expr_deep_ok(cond) != 0) { return 1; }
+    u64 i = 0;
+    while (i < nbody) { if (x_stmt_deep(body[i]) != 0) { return 1; } i = i + 1; }
+    return 0;
+}
+
+
 void emit_x86_expr(Out* o, XLocals* t, Expr* e, u64 nparams) {
     
 
@@ -15043,7 +15104,7 @@ void emit_x86_expr(Out* o, XLocals* t, Expr* e, u64 nparams) {
                         handled = 1;
                     }
                 }
-                if (handled == 0 && t->multiacc != 0 && x_ma_op(op) != 0 && x_prom_expr_bad(e) == 0 && t->in_dual == 0) {
+                if (handled == 0 && t->multiacc != 0 && x_ma_op(op) != 0 && x_prom_expr_bad(e) == 0 && t->in_dual == 0 && t->prom_n == 0) {
                     emit_into(o, t, e, 0, nparams);
                     out_str(o, "    mov rax, r10\n");
                     handled = 2;
@@ -16115,7 +16176,9 @@ void emit_x86_stmt(Out* o, XLocals* t, Stmt* s, u64 nparams) {
 
 
             u64 saved_pn = t->prom_n;
-            if (t->multiacc == 0) { x_prom_analyze(t, cond, body, nbody); }
+            u8 xdual = 0;
+            if (t->multiacc != 0 && x_loop_deep(cond, body, nbody) != 0 && x_loop_callfree(cond, body, nbody) != 0) { xdual = 1; }
+            if (xdual == 0) { x_prom_analyze(t, cond, body, nbody); }
             else { t->prom_n = 0; }
             u64 pi = 0;
             while (pi < t->prom_n) {
