@@ -1245,9 +1245,10 @@ void emit_x86_load_imm(ce::Out* o, i64 v) {
 }
 
 /* Emit one binary op combining rax (lhs) with rcx (rhs); result stays in rax.
- * Division/modulo sign-extend rax into rdx:rax with `cqo` then `idiv rcx`
- * (signed division, as Vatric's `/` and `%` are signed). Shifts take their
- * count in cl (low byte of rcx), which is where the rhs already sits. */
+ * `u_lhs` is the static unsignedness of the lhs: `>>` becomes logical (shr vs
+ * sar) and `/`,`%` use unsigned `div` (xor edx,edx) instead of signed `idiv`
+ * (cqo) -- matching the C backend and VM. Shifts take their count in cl (low
+ * byte of rcx), which is where the rhs already sits. */
 /* 1 if `ty` is an unsigned integer type (u64/u32/u8/byte); `>>` on these must
  * be logical (shr). Signed ints and pointers -> 0 (arithmetic sar). */
 u8 x_ty_is_unsigned(byte* ty) {
@@ -1268,18 +1269,18 @@ u8 x_expr_unsigned(XLocals* t, ast::Expr* e) {
     }
 }
 
-void emit_x86_binop(ce::Out* o, ast::BinOp op, u8 u_shr) {
+void emit_x86_binop(ce::Out* o, ast::BinOp op, u8 u_lhs) {
     match (op) {
         ast::BinOp::OP_ADD     => { ce::out_str(o, "    add rax, rcx\n"); }
         ast::BinOp::OP_SUB     => { ce::out_str(o, "    sub rax, rcx\n"); }
         ast::BinOp::OP_MUL     => { ce::out_str(o, "    imul rax, rcx\n"); }
         ast::BinOp::OP_DIV     => {
-            ce::out_str(o, "    cqo\n");
-            ce::out_str(o, "    idiv rcx\n");
+            if (u_lhs != 0) { ce::out_str(o, "    xor edx, edx\n    div rcx\n"); }
+            else { ce::out_str(o, "    cqo\n    idiv rcx\n"); }
         }
         ast::BinOp::OP_MOD     => {
-            ce::out_str(o, "    cqo\n");
-            ce::out_str(o, "    idiv rcx\n");
+            if (u_lhs != 0) { ce::out_str(o, "    xor edx, edx\n    div rcx\n"); }
+            else { ce::out_str(o, "    cqo\n    idiv rcx\n"); }
             ce::out_str(o, "    mov rax, rdx\n");
         }
         ast::BinOp::OP_BITAND  => { ce::out_str(o, "    and rax, rcx\n"); }
@@ -1290,7 +1291,7 @@ void emit_x86_binop(ce::Out* o, ast::BinOp op, u8 u_shr) {
          * for a signed one -- matching the C backend (uint64_t vs int64_t).
          * `u_shr` is set from the lhs static type at the call site. */
         ast::BinOp::OP_SHR     => {
-            if (u_shr != 0) { ce::out_str(o, "    shr rax, cl\n"); }
+            if (u_lhs != 0) { ce::out_str(o, "    shr rax, cl\n"); }
             else { ce::out_str(o, "    sar rax, cl\n"); }
         }
         /* Comparisons produce 0 or 1 in rax (signed, matching Vatric's i64
@@ -4614,14 +4615,14 @@ void ir_st(ce::Out* o, u64 off, byte* ty) {
     if (ir_tu32(ty) != 0) { ce::out_str(o, "eax"); } else { ce::out_str(o, "rax"); }
     ce::out_str(o, "\n");
 }
-void ir_emit_binop(ce::Out* o, u64 c, u8 u_shr) {
+void ir_emit_binop(ce::Out* o, u64 c, u8 u_lhs) {
     if (c == 1) { ce::out_str(o, "    add rax, rcx\n"); }
     else if (c == 2) { ce::out_str(o, "    sub rax, rcx\n"); }
     else if (c == 3) { ce::out_str(o, "    imul rax, rcx\n"); }
-    else if (c == 4) { ce::out_str(o, "    cqo\n    idiv rcx\n"); }
-    else if (c == 5) { ce::out_str(o, "    cqo\n    idiv rcx\n    mov rax, rdx\n"); }
+    else if (c == 4) { if (u_lhs != 0) { ce::out_str(o, "    xor edx, edx\n    div rcx\n"); } else { ce::out_str(o, "    cqo\n    idiv rcx\n"); } }
+    else if (c == 5) { if (u_lhs != 0) { ce::out_str(o, "    xor edx, edx\n    div rcx\n"); } else { ce::out_str(o, "    cqo\n    idiv rcx\n"); } ce::out_str(o, "    mov rax, rdx\n"); }
     else if (c == 8) { ce::out_str(o, "    shl rax, cl\n"); }
-    else if (c == 9) { if (u_shr != 0) { ce::out_str(o, "    shr rax, cl\n"); } else { ce::out_str(o, "    sar rax, cl\n"); } }
+    else if (c == 9) { if (u_lhs != 0) { ce::out_str(o, "    shr rax, cl\n"); } else { ce::out_str(o, "    sar rax, cl\n"); } }
     else if (c == 10) { ce::out_str(o, "    and rax, rcx\n"); }
     else if (c == 11) { ce::out_str(o, "    xor rax, rcx\n"); }
     else if (c == 12) { ce::out_str(o, "    or rax, rcx\n"); }
@@ -4788,7 +4789,7 @@ void emit_x86_ir_func(ce::Out* o, ir::IRFunc* f, ast::FuncDecl* fd) {
             ir_ld(o, soff[np + nl + a], st[np + nl + a], "rax", "eax");
             ir_ld(o, soff[np + nl + b], st[np + nl + b], "rcx", "ecx");
             u8 us = 0;
-            if (o2 == 9) { us = x_ty_is_unsigned(st[np + nl + a]); }
+            if (o2 == 9 || o2 == 4 || o2 == 5) { us = x_ty_is_unsigned(st[np + nl + a]); }
             ir_emit_binop(o, o2, us);
             ir_st(o, soff[np + nl + d], st[np + nl + d]);
         } else if (op == 4) {
@@ -5143,9 +5144,11 @@ void emit_x86_ir_func_ra(ce::Out* o, ir::IRFunc* f, ast::FuncDecl* fd) {
                     ce::out_str(o, "    mov [rbp - "); ce::out_u64(o, doff); ce::out_str(o, "], rdx\n");
                 }
             } else if (o2 == 4 || o2 == 5) {
+                u8 us = x_ty_is_unsigned(st[np + nl + a]);
                 ce::out_str(o, "    mov rax, "); ir_pop(o, ra, aoff);
                 ce::out_str(o, "\n    mov rcx, "); ir_pop(o, rb2, boff);
-                ce::out_str(o, "\n    cqo\n    idiv rcx\n");
+                if (us != 0) { ce::out_str(o, "\n    xor edx, edx\n    div rcx\n"); }
+                else { ce::out_str(o, "\n    cqo\n    idiv rcx\n"); }
                 if (o2 == 4) { ce::out_str(o, "    mov rax, rax\n"); } else { ce::out_str(o, "    mov rax, rdx\n"); }
                 if (tu != 0) { ce::out_str(o, "    mov eax, eax\n"); }
                 if (rd < 11) { ce::out_str(o, "    mov "); ir_pop(o, rd, 0); ce::out_str(o, ", rax\n"); }

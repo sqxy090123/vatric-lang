@@ -1,0 +1,15 @@
+/* Batch 133 (TECH_DEBT #17): unsigned `/` and `%` on high-bit-set u64.
+ * Dividends are built via arithmetic (u64 literals > i64 max don't parse).
+ * Returns a fold of high bytes of the quotients + the remainders so a signed
+ * `idiv` (which would make q negative) is detected regardless of print format.
+ * C, x86 and VM must all return the same value == the unsigned reference. */
+i64 main() {
+    u64 a = 0; a = a - 16;          /* 0xFFFFFFFFFFFFFFF0 */
+    u64 q = a / 12;
+    u64 r = a % 12;
+    u64 b = 0; b = b - 100;         /* 0xFFFFFFFFFFFFFF9C */
+    u64 q2 = b / 7;
+    u64 r2 = b % 7;
+    u64 h = (q >> 56) ^ (q2 >> 56) ^ (r << 4) ^ (r2 << 2) ^ ((q >> 40) & 255);
+    return h & 255;
+}

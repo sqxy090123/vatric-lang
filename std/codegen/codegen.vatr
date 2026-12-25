@@ -61,7 +61,9 @@ u8 op_add()      { return 0x0A; }
 u8 op_sub()      { return 0x0B; }
 u8 op_mul()      { return 0x0C; }
 u8 op_idiv()     { return 0x0D; }
+u8 op_udiv()     { return 0x0E; }   /* UDIV   -            a,b -> a / b unsigned */
 u8 op_mod()      { return 0x0F; }   /* IMOD   -            a,b -> a % b signed (C-truncated) */
+u8 op_umod()     { return 0x10; }   /* UMOD   -            a,b -> a % b unsigned */
 u8 op_eq()       { return 0x11; }
 u8 op_dup()      { return 0x08; }   /* DUP    -            a -> a,a               */
 u8 op_ne()       { return 0x12; }
@@ -1635,6 +1637,11 @@ void emit_expr(VecU8* c, Ctx* ctx, ast::Expr* e) {
             }
             u8 bop = binop_opcode(op);
             if (op == ast::BinOp::OP_SHR && expr_unsigned(ctx, lhs) != 0) { bop = op_ushr(); }
+            /* Batch 133 (TECH_DEBT #17): `/` and `%` on an unsigned lhs use the
+             * unsigned opcodes (UDIV/UMOD), matching the C and native backends;
+             * signed operands keep IDIV/IMOD (C truncation). */
+            if (op == ast::BinOp::OP_DIV && expr_unsigned(ctx, lhs) != 0) { bop = op_udiv(); }
+            if (op == ast::BinOp::OP_MOD && expr_unsigned(ctx, lhs) != 0) { bop = op_umod(); }
             emit_u8(c, bop);
             /* u32 auto-truncation: the VM stores a u32 in an 8-byte slot as a
              * masked i64, so after an arithmetic op that can exceed 32 bits we

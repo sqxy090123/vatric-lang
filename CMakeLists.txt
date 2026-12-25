@@ -244,6 +244,11 @@ add_test(NAME mt_scratchpads
     COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_mt_scratchpads.sh
     $<TARGET_FILE:vatricc>)
 
+# Batch 133 (TECH_DEBT #17): u64 `/` and `%` are unsigned on C, x86 and VM.
+add_test(NAME u64_div
+    COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_u64_div.sh
+    $<TARGET_FILE:vatricc> $<TARGET_FILE:vatrvm>)
+
 # Top-level named constants (`const NAME = <expr>;`) on the self-hosted
 # compiler: the value is inlined to an IntLit, so consts.vatr must exit 42 on
 # the native, C and VM backends. (The LLVM seed only supports local `const`.)

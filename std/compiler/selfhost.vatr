@@ -7005,7 +7005,9 @@ u8 op_add()      { return 0x0A; }
 u8 op_sub()      { return 0x0B; }
 u8 op_mul()      { return 0x0C; }
 u8 op_idiv()     { return 0x0D; }
+u8 op_udiv()     { return 0x0E; }   
 u8 op_mod()      { return 0x0F; }   
+u8 op_umod()     { return 0x10; }   
 u8 op_eq()       { return 0x11; }
 u8 op_dup()      { return 0x08; }   
 u8 op_ne()       { return 0x12; }
@@ -8579,6 +8581,11 @@ void emit_expr(VecU8* c, Ctx* ctx, Expr* e) {
             }
             u8 bop = binop_opcode(op);
             if (op == BinOp::OP_SHR && expr_unsigned(ctx, lhs) != 0) { bop = op_ushr(); }
+            
+
+
+            if (op == BinOp::OP_DIV && expr_unsigned(ctx, lhs) != 0) { bop = op_udiv(); }
+            if (op == BinOp::OP_MOD && expr_unsigned(ctx, lhs) != 0) { bop = op_umod(); }
             emit_u8(c, bop);
             
 
@@ -13546,6 +13553,7 @@ void emit_x86_load_imm(Out* o, i64 v) {
 
 
 
+
 u8 x_ty_is_unsigned(byte* ty) {
     if (ty == 0) { return 0; }
     if (ty[0] == 'u') { return 1; }
@@ -13564,18 +13572,18 @@ u8 x_expr_unsigned(XLocals* t, Expr* e) {
     }
 }
 
-void emit_x86_binop(Out* o, BinOp op, u8 u_shr) {
+void emit_x86_binop(Out* o, BinOp op, u8 u_lhs) {
     match (op) {
         BinOp::OP_ADD     => { out_str(o, "    add rax, rcx\n"); }
         BinOp::OP_SUB     => { out_str(o, "    sub rax, rcx\n"); }
         BinOp::OP_MUL     => { out_str(o, "    imul rax, rcx\n"); }
         BinOp::OP_DIV     => {
-            out_str(o, "    cqo\n");
-            out_str(o, "    idiv rcx\n");
+            if (u_lhs != 0) { out_str(o, "    xor edx, edx\n    div rcx\n"); }
+            else { out_str(o, "    cqo\n    idiv rcx\n"); }
         }
         BinOp::OP_MOD     => {
-            out_str(o, "    cqo\n");
-            out_str(o, "    idiv rcx\n");
+            if (u_lhs != 0) { out_str(o, "    xor edx, edx\n    div rcx\n"); }
+            else { out_str(o, "    cqo\n    idiv rcx\n"); }
             out_str(o, "    mov rax, rdx\n");
         }
         BinOp::OP_BITAND  => { out_str(o, "    and rax, rcx\n"); }
@@ -13586,7 +13594,7 @@ void emit_x86_binop(Out* o, BinOp op, u8 u_shr) {
 
 
         BinOp::OP_SHR     => {
-            if (u_shr != 0) { out_str(o, "    shr rax, cl\n"); }
+            if (u_lhs != 0) { out_str(o, "    shr rax, cl\n"); }
             else { out_str(o, "    sar rax, cl\n"); }
         }
         
@@ -16910,14 +16918,14 @@ void ir_st(Out* o, u64 off, byte* ty) {
     if (ir_tu32(ty) != 0) { out_str(o, "eax"); } else { out_str(o, "rax"); }
     out_str(o, "\n");
 }
-void ir_emit_binop(Out* o, u64 c, u8 u_shr) {
+void ir_emit_binop(Out* o, u64 c, u8 u_lhs) {
     if (c == 1) { out_str(o, "    add rax, rcx\n"); }
     else if (c == 2) { out_str(o, "    sub rax, rcx\n"); }
     else if (c == 3) { out_str(o, "    imul rax, rcx\n"); }
-    else if (c == 4) { out_str(o, "    cqo\n    idiv rcx\n"); }
-    else if (c == 5) { out_str(o, "    cqo\n    idiv rcx\n    mov rax, rdx\n"); }
+    else if (c == 4) { if (u_lhs != 0) { out_str(o, "    xor edx, edx\n    div rcx\n"); } else { out_str(o, "    cqo\n    idiv rcx\n"); } }
+    else if (c == 5) { if (u_lhs != 0) { out_str(o, "    xor edx, edx\n    div rcx\n"); } else { out_str(o, "    cqo\n    idiv rcx\n"); } out_str(o, "    mov rax, rdx\n"); }
     else if (c == 8) { out_str(o, "    shl rax, cl\n"); }
-    else if (c == 9) { if (u_shr != 0) { out_str(o, "    shr rax, cl\n"); } else { out_str(o, "    sar rax, cl\n"); } }
+    else if (c == 9) { if (u_lhs != 0) { out_str(o, "    shr rax, cl\n"); } else { out_str(o, "    sar rax, cl\n"); } }
     else if (c == 10) { out_str(o, "    and rax, rcx\n"); }
     else if (c == 11) { out_str(o, "    xor rax, rcx\n"); }
     else if (c == 12) { out_str(o, "    or rax, rcx\n"); }
@@ -17084,7 +17092,7 @@ void emit_x86_ir_func(Out* o, IRFunc* f, FuncDecl* fd) {
             ir_ld(o, soff[np + nl + a], st[np + nl + a], "rax", "eax");
             ir_ld(o, soff[np + nl + b], st[np + nl + b], "rcx", "ecx");
             u8 us = 0;
-            if (o2 == 9) { us = x_ty_is_unsigned(st[np + nl + a]); }
+            if (o2 == 9 || o2 == 4 || o2 == 5) { us = x_ty_is_unsigned(st[np + nl + a]); }
             ir_emit_binop(o, o2, us);
             ir_st(o, soff[np + nl + d], st[np + nl + d]);
         } else if (op == 4) {
@@ -17439,9 +17447,11 @@ void emit_x86_ir_func_ra(Out* o, IRFunc* f, FuncDecl* fd) {
                     out_str(o, "    mov [rbp - "); out_u64(o, doff); out_str(o, "], rdx\n");
                 }
             } else if (o2 == 4 || o2 == 5) {
+                u8 us = x_ty_is_unsigned(st[np + nl + a]);
                 out_str(o, "    mov rax, "); ir_pop(o, ra, aoff);
                 out_str(o, "\n    mov rcx, "); ir_pop(o, rb2, boff);
-                out_str(o, "\n    cqo\n    idiv rcx\n");
+                if (us != 0) { out_str(o, "\n    xor edx, edx\n    div rcx\n"); }
+                else { out_str(o, "\n    cqo\n    idiv rcx\n"); }
                 if (o2 == 4) { out_str(o, "    mov rax, rax\n"); } else { out_str(o, "    mov rax, rdx\n"); }
                 if (tu != 0) { out_str(o, "    mov eax, eax\n"); }
                 if (rd < 11) { out_str(o, "    mov "); ir_pop(o, rd, 0); out_str(o, ", rax\n"); }
