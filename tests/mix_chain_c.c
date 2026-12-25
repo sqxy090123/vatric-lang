@@ -139,8 +139,13 @@ int main(int argc, char **argv) {
     u64 S[4]; for(int k=0;k<4;k++) S[k]=sm_next();
     RN[0]=0x9E3779B97F4A7C15ULL; RN[1]=0xBF58476D1CE4E5B9ULL; RN[2]=0x94D049BB133111EBULL; RN[3]=0x8000000000000001ULL;
     uint8_t sb[32], dg[32];
+    const char* mode = (argc >= 4) ? argv[3] : "r"; char md = mode[0];
     for (long step=0; step<STEPS; step++) {
-        u64 op = sm_next() % 3;
+        u64 rr = sm_next(); u64 op;
+        if (md=='s') op=0; else if (md=='b') op=1; else if (md=='x') op=2;
+        else if (md=='m'){ u64 m10=rr%10; op = (m10<5)?0:((m10<9)?1:2); }
+        else if (md=='h'){ u64 m10=rr%10; op = (m10<5)?0:1; }
+        else op = rr%3;
         for(int k=0;k<4;k++) wr64(sb+8*k, S[k]);
         if (op == 0) { sha256(sb,32,dg); }
         else if (op == 1) { blake2b256(sb,32,dg); }
