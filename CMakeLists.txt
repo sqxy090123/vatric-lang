@@ -9,11 +9,20 @@ if(NOT CMAKE_BUILD_TYPE)
     set(CMAKE_BUILD_TYPE Debug)
 endif()
 
-# Locate LLVM (LLVM 14) via llvm-config-14.
-find_program(LLVM_CONFIG llvm-config-14)
-if(NOT LLVM_CONFIG)
-    message(FATAL_ERROR "llvm-config-14 not found; install llvm-14-dev")
+# Locate LLVM (14-21) via llvm-config. Prefer the newest llvm-config-N on PATH;
+# override with -DLLVM_CONFIG=/path/to/llvm-config-N (e.g. llvm-config-21).
+if(NOT DEFINED LLVM_CONFIG)
+    find_program(LLVM_CONFIG NAMES
+        llvm-config-21 llvm-config-20 llvm-config-19 llvm-config-18
+        llvm-config-17 llvm-config-16 llvm-config-15 llvm-config-14
+        llvm-config)
 endif()
+if(NOT LLVM_CONFIG)
+    message(FATAL_ERROR "No llvm-config found (need LLVM 14-21); install llvm-dev or pass -DLLVM_CONFIG=/path/to/llvm-config-N")
+endif()
+execute_process(COMMAND ${LLVM_CONFIG} --version
+    OUTPUT_VARIABLE LLVM_VERSION OUTPUT_STRIP_TRAILING_WHITESPACE)
+message(STATUS "Vatric: using LLVM ${LLVM_VERSION} via ${LLVM_CONFIG}")
 execute_process(COMMAND ${LLVM_CONFIG} --includedir
     OUTPUT_VARIABLE LLVM_INCLUDE_DIR OUTPUT_STRIP_TRAILING_WHITESPACE)
 execute_process(COMMAND ${LLVM_CONFIG} --libs core

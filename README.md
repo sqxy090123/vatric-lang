@@ -4,7 +4,7 @@
 
 ## 构建
 
-依赖：`llvm-config-14`（头文件 `/usr/lib/llvm-14/include`、库 `-lLLVM-14`）、C11、CMake。
+依赖：LLVM 14–21（`llvm-config`，头文件 + `-lLLVM`）、C11、CMake。CMake 会自动选 PATH 上最新的 `llvm-config-N`（21→14），也可显式指定：`cmake -S . -B build -DLLVM_CONFIG=$(command -v llvm-config-21)`。代码对 LLVM 17+ 的 opaque pointer 已适配（`LLVMPointerTypeInContext`/`LLVMArrayType2`），14–16 走旧 typed API。
 
 ```bash
 cmake -S . -B build

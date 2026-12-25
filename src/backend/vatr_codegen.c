@@ -13,6 +13,19 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* Batch 131: LLVM 21 compatibility. Opaque pointers are mandatory from LLVM 17
+ * on; the typed-pointer/array C APIs are deprecated there. LLVMPointerTypeInContext
+ * and LLVMArrayType2 exist from LLVM 17; keep the typed forms for LLVM 14-16 so
+ * both branches build. LLVM_VERSION_MAJOR comes from llvm/Config/llvm-config.h. */
+#include <llvm/Config/llvm-config.h>
+#if LLVM_VERSION_MAJOR >= 17
+#define VATR_PTRTYPE(cg, ...) LLVMPointerTypeInContext((cg)->ctx, 0)
+#define VATR_ARRTYPE(...)     LLVMArrayType2(__VA_ARGS__)
+#else
+#define VATR_PTRTYPE(cg, ...) LLVMPointerType(__VA_ARGS__)
+#define VATR_ARRTYPE(...)     LLVMArrayType(__VA_ARGS__)
+#endif
+
 /* ======================================================================= */
 /* Codegen state                                                           */
 /* ======================================================================= */
@@ -214,7 +227,7 @@ static void build_struct_body(CG *cg, StructEntry *se) {
     for (size_t i = 0; i < def->field_count; i++) {
         const VatrFieldInfo *fi = &def->fields[i];
         if (fi->offset > cur) {
-            elems[n++] = LLVMArrayType(i8, fi->offset - cur);
+            elems[n++] = VATR_ARRTYPE(i8, fi->offset - cur);
             cur = fi->offset;
         }
         field_elem[i] = n;
@@ -222,7 +235,7 @@ static void build_struct_body(CG *cg, StructEntry *se) {
         cur += fi->size;
     }
     if (def->size > cur) {
-        elems[n++] = LLVMArrayType(i8, def->size - cur);
+        elems[n++] = VATR_ARRTYPE(i8, def->size - cur);
     }
     LLVMStructSetBody(se->llvm, elems, (unsigned)n, 1 /* packed */);
 
@@ -265,16 +278,16 @@ static void build_enum_body(CG *cg, EnumEntry *ee) {
     elems[n++] = i32; /* tag */
     cur = def->tag_size;
     if (def->union_offset > cur) {
-        elems[n++] = LLVMArrayType(i8, def->union_offset - cur);
+        elems[n++] = VATR_ARRTYPE(i8, def->union_offset - cur);
         cur = def->union_offset;
     }
     if (def->union_size > 0) {
         ee->union_elem = (int)n;
-        elems[n++] = LLVMArrayType(i8, def->union_size);
+        elems[n++] = VATR_ARRTYPE(i8, def->union_size);
         cur = def->union_offset + def->union_size;
     }
     if (def->size > cur) {
-        elems[n++] = LLVMArrayType(i8, def->size - cur);
+        elems[n++] = VATR_ARRTYPE(i8, def->size - cur);
     }
     LLVMStructSetBody(ee->llvm, elems, (unsigned)n, 1 /* packed */);
 }
@@ -296,9 +309,9 @@ static LLVMTypeRef type_of(CG *cg, const VatrType *t) {
     case VATR_TYPE_USIZE: return LLVMInt64TypeInContext(cg->ctx);
     case VATR_TYPE_F32: return LLVMFloatTypeInContext(cg->ctx);
     case VATR_TYPE_F64: return LLVMDoubleTypeInContext(cg->ctx);
-    case VATR_TYPE_PTR: return LLVMPointerType(type_of(cg, t->elem), 0);
+    case VATR_TYPE_PTR: return VATR_PTRTYPE(cg, type_of(cg, t->elem), 0);
     case VATR_TYPE_ARRAY:
-        return LLVMArrayType(type_of(cg, t->elem), (unsigned)t->array_len);
+        return VATR_ARRTYPE(type_of(cg, t->elem), (unsigned)t->array_len);
     case VATR_TYPE_STRUCT: {
         if (!t->struct_def) return LLVMInt8TypeInContext(cg->ctx);
         StructEntry *se = get_struct_entry(cg, t->struct_def);
@@ -415,12 +428,12 @@ static const VatrEnumVariantInfo *enum_variant_info(CG *cg,
 static LLVMValueRef enum_field_ptr(CG *cg, LLVMValueRef base, size_t byte_off,
                                    const VatrType *ft) {
     LLVMTypeRef i8 = LLVMInt8TypeInContext(cg->ctx);
-    LLVMValueRef p0 = LLVMBuildBitCast(cg->b, base, LLVMPointerType(i8, 0), "");
+    LLVMValueRef p0 = LLVMBuildBitCast(cg->b, base, VATR_PTRTYPE(cg, i8, 0), "");
     LLVMValueRef idx = LLVMConstInt(LLVMInt32TypeInContext(cg->ctx),
                                     (uint64_t)byte_off, 0);
     LLVMValueRef pp = LLVMBuildGEP2(cg->b, i8, p0, &idx, 1, "");
     return LLVMBuildBitCast(cg->b, pp,
-                            LLVMPointerType(type_of(cg, ft), 0), "");
+                            VATR_PTRTYPE(cg, type_of(cg, ft), 0), "");
 }
 
 /* Build an enum value `Enum::Variant(a, b, ...)`: a packed struct whose tag is
@@ -593,7 +606,7 @@ static LLVMValueRef gen_ident(CG *cg, Scope *scope, const VatrNode *node) {
     LLVMValueRef slot = b->alloca;
     if (b->indirect) {
         /* slot holds a pointer to the real slot; deref once for the address */
-        slot = LLVMBuildLoad2(cg->b, LLVMPointerType(ty, 0), slot, "");
+        slot = LLVMBuildLoad2(cg->b, VATR_PTRTYPE(cg, ty, 0), slot, "");
     }
     return LLVMBuildLoad2(cg->b, ty, slot, "");
 }
@@ -624,7 +637,7 @@ static LLVMValueRef gen_binary(CG *cg, Scope *scope, const VatrNode *node) {
                 if (b->indirect) {
                     /* deref the captured pointer to reach the real slot */
                     dst = LLVMBuildLoad2(cg->b,
-                                         LLVMPointerType(type_of(cg, ltype), 0),
+                                         VATR_PTRTYPE(cg, type_of(cg, ltype), 0),
                                          dst, "");
                 }
             }
@@ -855,7 +868,7 @@ static LLVMValueRef gen_call(CG *cg, Scope *scope, const VatrNode *node) {
      * string plus a newline; `malloc(u64)` allocates heap memory; `free(ptr)`
      * releases it. Each maps to the identically-named C runtime function. */
     if (sig->is_builtin) {
-        LLVMTypeRef i8p = LLVMPointerType(LLVMInt8TypeInContext(cg->ctx), 0);
+        LLVMTypeRef i8p = VATR_PTRTYPE(cg, LLVMInt8TypeInContext(cg->ctx), 0);
         LLVMTypeRef i32 = LLVMInt32TypeInContext(cg->ctx);
         LLVMTypeRef i64 = LLVMInt64TypeInContext(cg->ctx);
         LLVMTypeRef vo = LLVMVoidTypeInContext(cg->ctx);
@@ -926,8 +939,8 @@ static int block_terminated(LLVMBasicBlockRef bb);
 static void declare_parallel_runtime(CG *cg) {
     LLVMTypeRef i64 = LLVMInt64TypeInContext(cg->ctx);
     LLVMTypeRef i32 = LLVMInt32TypeInContext(cg->ctx);
-    LLVMTypeRef i8p = LLVMPointerType(LLVMInt8TypeInContext(cg->ctx), 0);
-    LLVMTypeRef i64p = LLVMPointerType(i64, 0);
+    LLVMTypeRef i8p = VATR_PTRTYPE(cg, LLVMInt8TypeInContext(cg->ctx), 0);
+    LLVMTypeRef i64p = VATR_PTRTYPE(cg, i64, 0);
     /* int pthread_create(pthread_t*, const pthread_attr_t*,
      *                    void*(*)(void*), void*); */
     if (!LLVMGetNamedFunction(cg->mod, "pthread_create")) {
@@ -964,7 +977,7 @@ static void declare_parallel_runtime(CG *cg) {
 static LLVMValueRef gen_spawn(CG *cg, Scope *scope, const VatrNode *node) {
     declare_parallel_runtime(cg);
     LLVMTypeRef i64 = LLVMInt64TypeInContext(cg->ctx);
-    LLVMTypeRef i8p = LLVMPointerType(LLVMInt8TypeInContext(cg->ctx), 0);
+    LLVMTypeRef i8p = VATR_PTRTYPE(cg, LLVMInt8TypeInContext(cg->ctx), 0);
 
     const VatrNode *call = node->u.spawn.call;
     if (call->kind != VATR_NODE_CALL ||
@@ -1001,7 +1014,7 @@ static LLVMValueRef gen_spawn(CG *cg, Scope *scope, const VatrNode *node) {
     LLVMPositionBuilderAtEnd(cg->b, wbb);
     LLVMValueRef warg = LLVMGetParam(wrapper, 0);
     LLVMValueRef sp =
-        LLVMBuildBitCast(cg->b, warg, LLVMPointerType(st, 0), "");
+        LLVMBuildBitCast(cg->b, warg, VATR_PTRTYPE(cg, st, 0), "");
 
     LLVMValueRef *cargs = vatr_arena_calloc(cg->scratch, nargs ? nargs : 1,
                                             sizeof(LLVMValueRef));
@@ -1031,7 +1044,7 @@ static LLVMValueRef gen_spawn(CG *cg, Scope *scope, const VatrNode *node) {
         cg->b, mallocfty, mallocfn,
         (LLVMValueRef[]){LLVMConstInt(i64, (uint64_t)sz, 0)}, 1, "");
     LLVMValueRef sp2 =
-        LLVMBuildBitCast(cg->b, slot, LLVMPointerType(st, 0), "");
+        LLVMBuildBitCast(cg->b, slot, VATR_PTRTYPE(cg, st, 0), "");
     for (size_t i = 0; i < nargs; i++) {
         const VatrNode *a = call->u.call.args.items[i];
         LLVMValueRef av = gen_expr(cg, scope, a);
@@ -1055,7 +1068,7 @@ static LLVMValueRef gen_spawn(CG *cg, Scope *scope, const VatrNode *node) {
 static LLVMValueRef gen_sync(CG *cg, Scope *scope, const VatrNode *node) {
     declare_parallel_runtime(cg);
     LLVMValueRef h = gen_expr(cg, scope, node->u.sync.handle);
-    LLVMTypeRef i8p = LLVMPointerType(LLVMInt8TypeInContext(cg->ctx), 0);
+    LLVMTypeRef i8p = VATR_PTRTYPE(cg, LLVMInt8TypeInContext(cg->ctx), 0);
     LLVMValueRef pjoin = LLVMGetNamedFunction(cg->mod, "pthread_join");
     LLVMTypeRef pfty = LLVMGetElementType(LLVMTypeOf(pjoin));
     (void)LLVMBuildCall2(cg->b, pfty, pjoin,
@@ -1253,7 +1266,7 @@ static void gen_parallel_for(CG *cg, Scope *scope, const VatrNode *node) {
     declare_parallel_runtime(cg);
     LLVMTypeRef i64 = LLVMInt64TypeInContext(cg->ctx);
     LLVMTypeRef i32 = LLVMInt32TypeInContext(cg->ctx);
-    LLVMTypeRef i8p = LLVMPointerType(LLVMInt8TypeInContext(cg->ctx), 0);
+    LLVMTypeRef i8p = VATR_PTRTYPE(cg, LLVMInt8TypeInContext(cg->ctx), 0);
 
     /* 1. collect captures (outer vars referenced by the body) */
     CapturedList cl;
@@ -1273,7 +1286,7 @@ static void gen_parallel_for(CG *cg, Scope *scope, const VatrNode *node) {
     elems[0] = i64;
     elems[1] = i64;
     for (size_t i = 0; i < cl.n; i++)
-        elems[2 + i] = LLVMPointerType(type_of(cg, cl.v[i].type), 0);
+        elems[2 + i] = VATR_PTRTYPE(cg, type_of(cg, cl.v[i].type), 0);
     LLVMTypeRef st = LLVMStructTypeInContext(cg->ctx, elems, (unsigned)nf, 0);
 
     /* 3. worker function (built with its own insert point; the parent code
@@ -1287,7 +1300,7 @@ static void gen_parallel_for(CG *cg, Scope *scope, const VatrNode *node) {
         LLVMAppendBasicBlockInContext(cg->ctx, wfn, "entry");
     LLVMPositionBuilderAtEnd(cg->b, wbb);
     LLVMValueRef warg = LLVMGetParam(wfn, 0);
-    LLVMValueRef sp = LLVMBuildBitCast(cg->b, warg, LLVMPointerType(st, 0), "");
+    LLVMValueRef sp = LLVMBuildBitCast(cg->b, warg, VATR_PTRTYPE(cg, st, 0), "");
 
     LLVMValueRef g0 = LLVMBuildStructGEP2(cg->b, st, sp, 0, "");
     LLVMValueRef g1 = LLVMBuildStructGEP2(cg->b, st, sp, 1, "");
@@ -1306,9 +1319,9 @@ static void gen_parallel_for(CG *cg, Scope *scope, const VatrNode *node) {
         LLVMValueRef gp = LLVMBuildStructGEP2(cg->b, st, sp, (unsigned)(2 + i),
                                               "");
         LLVMValueRef cap_ptr = LLVMBuildLoad2(
-            cg->b, LLVMPointerType(type_of(cg, cl.v[i].type), 0), gp, "");
+            cg->b, VATR_PTRTYPE(cg, type_of(cg, cl.v[i].type), 0), gp, "");
         LLVMValueRef pslot =
-            LLVMBuildAlloca(cg->b, LLVMPointerType(type_of(cg, cl.v[i].type), 0),
+            LLVMBuildAlloca(cg->b, VATR_PTRTYPE(cg, type_of(cg, cl.v[i].type), 0),
                             "");
         LLVMBuildStore(cg->b, cap_ptr, pslot);
         scope_declare_indirect(cg, &wscope, &cl.v[i].name, pslot);
@@ -1376,7 +1389,7 @@ static void gen_parallel_for(CG *cg, Scope *scope, const VatrNode *node) {
                         "");
     LLVMValueRef rem = LLVMBuildSRem(cg->b, n, m, "");
     /* threads array: alloca i64[Mmax] where Mmax=16 (loop bound is runtime m) */
-    LLVMValueRef threads = LLVMBuildAlloca(cg->b, LLVMArrayType(i64, 16), "pf_threads");
+    LLVMValueRef threads = LLVMBuildAlloca(cg->b, VATR_ARRTYPE(i64, 16), "pf_threads");
 
     LLVMValueRef pcreat = LLVMGetNamedFunction(cg->mod, "pthread_create");
     LLVMTypeRef pfty = LLVMGetElementType(LLVMTypeOf(pcreat));
@@ -1418,7 +1431,7 @@ static void gen_parallel_for(CG *cg, Scope *scope, const VatrNode *node) {
     LLVMValueRef kend2 = LLVMBuildSelect(cg->b, last, hi, kend, "");
     /* slot = malloc(st); store start/end/caps */
     LLVMValueRef slot = LLVMBuildCall2(cg->b, mallocfty, mallocfn, (LLVMValueRef[]){LLVMConstInt(i64, (uint64_t)sz, 0)}, 1, "");
-    LLVMValueRef sp3 = LLVMBuildBitCast(cg->b, slot, LLVMPointerType(st, 0), "");
+    LLVMValueRef sp3 = LLVMBuildBitCast(cg->b, slot, VATR_PTRTYPE(cg, st, 0), "");
     LLVMValueRef sg0 = LLVMBuildStructGEP2(cg->b, st, sp3, 0, "");
     LLVMValueRef sg1 = LLVMBuildStructGEP2(cg->b, st, sp3, 1, "");
     LLVMBuildStore(cg->b, kstart, sg0);
@@ -1434,7 +1447,7 @@ static void gen_parallel_for(CG *cg, Scope *scope, const VatrNode *node) {
         LLVMBuildStore(cg->b, cb->alloca, cg_);
     }
     /* pthread_create(&threads[k], NULL, wrapper, slot) */
-    LLVMValueRef tslot = LLVMBuildGEP2(cg->b, LLVMArrayType(i64, 16), threads, (LLVMValueRef[]){zero, kv}, 2, "");
+    LLVMValueRef tslot = LLVMBuildGEP2(cg->b, VATR_ARRTYPE(i64, 16), threads, (LLVMValueRef[]){zero, kv}, 2, "");
     LLVMValueRef wptr = LLVMBuildBitCast(cg->b, wfn, i8p, "");
     (void)LLVMBuildCall2(cg->b, pfty, pcreat, (LLVMValueRef[]){tslot, LLVMConstNull(i8p), wptr, slot}, 4, "");
     /* k++ */
@@ -1457,7 +1470,7 @@ static void gen_parallel_for(CG *cg, Scope *scope, const VatrNode *node) {
     LLVMValueRef jlt = LLVMBuildICmp(cg->b, LLVMIntSLT, jv, m, "");
     LLVMBuildCondBr(cg->b, jlt, jbody, jdone);
     LLVMPositionBuilderAtEnd(cg->b, jbody);
-    LLVMValueRef jt = LLVMBuildGEP2(cg->b, LLVMArrayType(i64, 16), threads, (LLVMValueRef[]){zero, jv}, 2, "");
+    LLVMValueRef jt = LLVMBuildGEP2(cg->b, VATR_ARRTYPE(i64, 16), threads, (LLVMValueRef[]){zero, jv}, 2, "");
     LLVMValueRef jh = LLVMBuildLoad2(cg->b, i64, jt, "");
     (void)LLVMBuildCall2(cg->b, jfty, pjoin, (LLVMValueRef[]){jh, LLVMConstNull(i8p)}, 2, "");
     LLVMValueRef jv2 = LLVMBuildLoad2(cg->b, i64, j, "");
@@ -1475,7 +1488,7 @@ static LLVMValueRef gen_base_addr(CG *cg, Scope *scope, const VatrNode *base,
         Bind *b = scope_find(cg, scope, &base->u.ident.name);
         if (b) {
             if (b->indirect) {
-                return LLVMBuildLoad2(cg->b, LLVMPointerType(slot_type, 0),
+                return LLVMBuildLoad2(cg->b, VATR_PTRTYPE(cg, slot_type, 0),
                                       b->alloca, "");
             }
             return b->alloca;
@@ -1505,7 +1518,7 @@ static LLVMValueRef gen_lvalue(CG *cg, Scope *scope, const VatrNode *node) {
              * address of the captured variable. */
             LLVMTypeRef ty =
                 type_of(cg, (const VatrType *)node->resolved);
-            return LLVMBuildLoad2(cg->b, LLVMPointerType(ty, 0), b->alloca, "");
+            return LLVMBuildLoad2(cg->b, VATR_PTRTYPE(cg, ty, 0), b->alloca, "");
         }
         return b->alloca;
     }
@@ -1599,7 +1612,7 @@ static LLVMValueRef gen_expr(CG *cg, Scope *scope, const VatrNode *node) {
         const char *sval = node->u.string_lit.tok.str_value;
         size_t len = strlen(sval) + 1;
         LLVMTypeRef i8 = LLVMInt8TypeInContext(cg->ctx);
-        LLVMTypeRef aty = LLVMArrayType(i8, (unsigned)len);
+        LLVMTypeRef aty = VATR_ARRTYPE(i8, (unsigned)len);
         LLVMValueRef g = LLVMAddGlobal(cg->mod, aty, ".str");
         LLVMSetInitializer(
             g, LLVMConstStringInContext(cg->ctx, sval, (unsigned)len, 1));
