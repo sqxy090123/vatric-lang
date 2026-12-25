@@ -249,6 +249,11 @@ add_test(NAME u64_div
     COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_u64_div.sh
     $<TARGET_FILE:vatricc> $<TARGET_FILE:vatrvm>)
 
+# Batch 134: chained mixed benchmark (SHA-256/BLAKE2b/RSA, re-SHA'd; C==Vatric).
+add_test(NAME mix_chain
+    COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_mix_chain.sh
+    $<TARGET_FILE:vatricc>)
+
 # Top-level named constants (`const NAME = <expr>;`) on the self-hosted
 # compiler: the value is inlined to an IntLit, so consts.vatr must exit 42 on
 # the native, C and VM backends. (The LLVM seed only supports local `const`.)
