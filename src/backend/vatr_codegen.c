@@ -19,10 +19,10 @@
  * both branches build. LLVM_VERSION_MAJOR comes from llvm/Config/llvm-config.h. */
 #include <llvm/Config/llvm-config.h>
 #if LLVM_VERSION_MAJOR >= 17
-#define VATR_PTRTYPE(cg, ...) LLVMPointerTypeInContext((cg)->ctx, 0)
+#define VATR_PTRTYPE(cg, ty, ...) ((void)sizeof(ty), LLVMPointerTypeInContext((cg)->ctx, 0))
 #define VATR_ARRTYPE(...)     LLVMArrayType2(__VA_ARGS__)
 #else
-#define VATR_PTRTYPE(cg, ...) LLVMPointerType(__VA_ARGS__)
+#define VATR_PTRTYPE(cg, ty, ...) LLVMPointerType(ty, __VA_ARGS__)
 #define VATR_ARRTYPE(...)     LLVMArrayType(__VA_ARGS__)
 #endif
 
@@ -854,7 +854,7 @@ static LLVMValueRef gen_call(CG *cg, Scope *scope, const VatrNode *node) {
             cg_error(cg, node, "codegen: intrinsic has no LLVM declaration");
             return NULL;
         }
-        LLVMTypeRef fnty = LLVMGetElementType(LLVMTypeOf(fn));
+        LLVMTypeRef fnty = LLVMGlobalGetValueType(fn);
         return LLVMBuildCall2(cg->b, fnty, fn, NULL, 0, "");
     }
     const VatrFuncSig *sig =
@@ -902,7 +902,7 @@ static LLVMValueRef gen_call(CG *cg, Scope *scope, const VatrNode *node) {
                                 sig->params[i]);
             args[i] = av;
         }
-        LLVMTypeRef fnty = LLVMGetElementType(LLVMTypeOf(libc));
+        LLVMTypeRef fnty = LLVMGlobalGetValueType(libc);
         return LLVMBuildCall2(cg->b, fnty, libc, args, (unsigned)n, "");
     }
     LLVMValueRef fn = LLVMGetNamedFunction(cg->mod,
@@ -923,9 +923,9 @@ static LLVMValueRef gen_call(CG *cg, Scope *scope, const VatrNode *node) {
         }
         args[i] = av;
     }
-    /* LLVMTypeOf(fn) yields pointer-to-function; LLVMBuildCall2 needs the
-     * FunctionType itself (LLVMGetElementType unwraps the pointer). */
-    LLVMTypeRef fnty = LLVMGetElementType(LLVMTypeOf(fn));
+    /* Batch 132: derive the FunctionType via LLVMGlobalGetValueType (opaque-ptr
+     * safe; LLVMGetElementType(LLVMTypeOf(fn)) returns opaque ptr on LLVM 21). */
+    LLVMTypeRef fnty = LLVMGlobalGetValueType(fn);
     return LLVMBuildCall2(cg->b, fnty, fn, args, (unsigned)n, "");
 }
 
@@ -1027,17 +1027,17 @@ static LLVMValueRef gen_spawn(CG *cg, Scope *scope, const VatrNode *node) {
         cg_error(cg, node, "spawn: function has no LLVM declaration");
         return LLVMConstNull(i64);
     }
-    LLVMTypeRef fnty = LLVMGetElementType(LLVMTypeOf(fn));
+    LLVMTypeRef fnty = LLVMGlobalGetValueType(fn);
     (void)LLVMBuildCall2(cg->b, fnty, fn, cargs, (unsigned)nargs, "");
     LLVMValueRef freefn = LLVMGetNamedFunction(cg->mod, "free");
-    LLVMTypeRef freefty = LLVMGetElementType(LLVMTypeOf(freefn));
+    LLVMTypeRef freefty = LLVMGlobalGetValueType(freefn);
     (void)LLVMBuildCall2(cg->b, freefty, freefn, (LLVMValueRef[]){warg}, 1, "");
     LLVMBuildRet(cg->b, LLVMConstNull(i8p));
 
     /* parent: malloc args struct, store evaluated args, create the thread */
     LLVMPositionBuilderAtEnd(cg->b, saved_block);
     LLVMValueRef mallocfn = LLVMGetNamedFunction(cg->mod, "malloc");
-    LLVMTypeRef mallocfty = LLVMGetElementType(LLVMTypeOf(mallocfn));
+    LLVMTypeRef mallocfty = LLVMGlobalGetValueType(mallocfn);
     size_t sz = (size_t)LLVMStoreSizeOfType(LLVMGetModuleDataLayout(cg->mod),
                                             st);
     LLVMValueRef slot = LLVMBuildCall2(
@@ -1056,7 +1056,7 @@ static LLVMValueRef gen_spawn(CG *cg, Scope *scope, const VatrNode *node) {
     }
     LLVMValueRef th = LLVMBuildAlloca(cg->b, i64, "spawn_handle");
     LLVMValueRef pcreat = LLVMGetNamedFunction(cg->mod, "pthread_create");
-    LLVMTypeRef pfty = LLVMGetElementType(LLVMTypeOf(pcreat));
+    LLVMTypeRef pfty = LLVMGlobalGetValueType(pcreat);
     LLVMValueRef wptr = LLVMBuildBitCast(cg->b, wrapper, i8p, "");
     (void)LLVMBuildCall2(
         cg->b, pfty, pcreat,
@@ -1070,7 +1070,7 @@ static LLVMValueRef gen_sync(CG *cg, Scope *scope, const VatrNode *node) {
     LLVMValueRef h = gen_expr(cg, scope, node->u.sync.handle);
     LLVMTypeRef i8p = VATR_PTRTYPE(cg, LLVMInt8TypeInContext(cg->ctx), 0);
     LLVMValueRef pjoin = LLVMGetNamedFunction(cg->mod, "pthread_join");
-    LLVMTypeRef pfty = LLVMGetElementType(LLVMTypeOf(pjoin));
+    LLVMTypeRef pfty = LLVMGlobalGetValueType(pjoin);
     (void)LLVMBuildCall2(cg->b, pfty, pjoin,
                          (LLVMValueRef[]){h, LLVMConstNull(i8p)}, 2, "");
     return LLVMConstNull(LLVMInt32TypeInContext(cg->ctx));
@@ -1349,7 +1349,7 @@ static void gen_parallel_for(CG *cg, Scope *scope, const VatrNode *node) {
     }
     LLVMPositionBuilderAtEnd(cg->b, done_b);
     LLVMValueRef freefn0 = LLVMGetNamedFunction(cg->mod, "free");
-    LLVMTypeRef freefty0 = LLVMGetElementType(LLVMTypeOf(freefn0));
+    LLVMTypeRef freefty0 = LLVMGlobalGetValueType(freefn0);
     (void)LLVMBuildCall2(cg->b, freefty0, freefn0,
                          (LLVMValueRef[]){warg}, 1, "");
     LLVMBuildRet(cg->b, LLVMConstNull(i8p));
@@ -1369,7 +1369,7 @@ static void gen_parallel_for(CG *cg, Scope *scope, const VatrNode *node) {
 
     /* M = clamp(sysconf(_SC_NPROCESSORS_ONLN=84), 1, 16), then cap by N */
     LLVMValueRef sysconf_fn = LLVMGetNamedFunction(cg->mod, "sysconf");
-    LLVMTypeRef sysfty = LLVMGetElementType(LLVMTypeOf(sysconf_fn));
+    LLVMTypeRef sysfty = LLVMGlobalGetValueType(sysconf_fn);
     LLVMValueRef ncpu = LLVMBuildCall2(
         cg->b, sysfty, sysconf_fn,
         (LLVMValueRef[]){LLVMConstInt(i32, 84, 0)}, 1, "");
@@ -1392,9 +1392,9 @@ static void gen_parallel_for(CG *cg, Scope *scope, const VatrNode *node) {
     LLVMValueRef threads = LLVMBuildAlloca(cg->b, VATR_ARRTYPE(i64, 16), "pf_threads");
 
     LLVMValueRef pcreat = LLVMGetNamedFunction(cg->mod, "pthread_create");
-    LLVMTypeRef pfty = LLVMGetElementType(LLVMTypeOf(pcreat));
+    LLVMTypeRef pfty = LLVMGlobalGetValueType(pcreat);
     LLVMValueRef mallocfn = LLVMGetNamedFunction(cg->mod, "malloc");
-    LLVMTypeRef mallocfty = LLVMGetElementType(LLVMTypeOf(mallocfn));
+    LLVMTypeRef mallocfty = LLVMGlobalGetValueType(mallocfn);
     size_t sz = (size_t)LLVMStoreSizeOfType(LLVMGetModuleDataLayout(cg->mod), st);
 
     /* for (k = 0; k < m; k++) { spawn chunk k } */
@@ -1458,7 +1458,7 @@ static void gen_parallel_for(CG *cg, Scope *scope, const VatrNode *node) {
 
     /* join all */
     LLVMValueRef pjoin = LLVMGetNamedFunction(cg->mod, "pthread_join");
-    LLVMTypeRef jfty = LLVMGetElementType(LLVMTypeOf(pjoin));
+    LLVMTypeRef jfty = LLVMGlobalGetValueType(pjoin);
     LLVMValueRef j = LLVMBuildAlloca(cg->b, i64, "pf_j");
     LLVMBuildStore(cg->b, zero, j);
     LLVMBasicBlockRef jcond = LLVMAppendBasicBlockInContext(cg->ctx, cg->cur_fn, "pf.jcond");
