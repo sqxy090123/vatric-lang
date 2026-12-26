@@ -319,6 +319,23 @@ u64 ir_lower_stmt(IRFunc* f, TypeEnv* env, ast::Stmt* s, ast::Program* prog) {
             while (i < n) { if (ir_lower_stmt(f, env, body[i], prog) == ir_bad()) { return ir_bad(); } i = i + 1; }
             return 0;
         }
+        /* Batch 138: if/else. br jumps to the else label when cond == 0; the
+         * then-body is followed by jmp to the end label (emitter already has
+         * op 6/7/8). Lets RA-applicable functions contain branches. */
+        ast::Stmt::IfStmt(cond, tb, ntb, eb, neb) => {
+            u64 lelse = ir_label(f); u64 lend = ir_label(f);
+            u64 c = ir_lower_expr(f, env, cond, prog);
+            if (c == ir_bad()) { return ir_bad(); }
+            ir_emit(f, ir_op_br(), 0, c, 0, 0, lelse, 0);
+            u64 i = 0;
+            while (i < ntb) { if (ir_lower_stmt(f, env, tb[i], prog) == ir_bad()) { return ir_bad(); } i = i + 1; }
+            ir_emit(f, ir_op_jmp(), 0, 0, 0, 0, lend, 0);
+            ir_emit(f, ir_op_label(), 0, 0, 0, 0, lelse, 0);
+            i = 0;
+            while (i < neb) { if (ir_lower_stmt(f, env, eb[i], prog) == ir_bad()) { return ir_bad(); } i = i + 1; }
+            ir_emit(f, ir_op_label(), 0, 0, 0, 0, lend, 0);
+            return 0;
+        }
         _ => { return ir_bad(); }
     }
 }

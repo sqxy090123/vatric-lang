@@ -254,6 +254,11 @@ add_test(NAME mix_chain
     COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_mix_chain.sh
     $<TARGET_FILE:vatricc>)
 
+# Batch 138 (ra-unified): IR/RA path handles if/else (acc==RA==70, IR used).
+add_test(NAME ir_if
+    COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_ir_if.sh
+    $<TARGET_FILE:vatricc>)
+
 # Top-level named constants (`const NAME = <expr>;`) on the self-hosted
 # compiler: the value is inlined to an IntLit, so consts.vatr must exit 42 on
 # the native, C and VM backends. (The LLVM seed only supports local `const`.)
